@@ -1,7 +1,7 @@
 # Two OS disks in one machine: the design
 
-Status: the owner approved the 13 states on 2026-12-26. The steps in [two-os-disks-scenarios.md](two-os-disks-scenarios.md) wait for the owner's approval.
-Nothing of it is built yet.
+Status: designed, nothing of it is built yet. The 13 states, the steps in [two-os-disks-scenarios.md](two-os-disks-scenarios.md) and the workflows were written down with the owner on 2026-12-26.
+The work is on the branch `blue-green`, here and in ec2-memory-os.
 
 One convention for every machine. A machine with one OS disk uses `disk1` only. With a second OS disk it can install the next OS
 beside the one that runs, switch to it, and go back.
@@ -235,7 +235,14 @@ It is a required test of every stage 1 image: with `hold` in S3 the machine must
 Both OS share `/data`. Going back does not undo what the other OS changed there. Take a snapshot first when an upgrade changes a database.
 The machine is down while it installs. Measured on a t3.small with one OS disk: 67 to 79 seconds from a running OS to SSM. A switch without an install is about 50 seconds, an estimate.
 
-## 13. Order of the work
+## 13. What this does not solve
+- A stage 1 that does not load, or hangs before it reads S3. GRUB has no fallback. The machine must be built again.
+- An OS that starts and then hangs. Nobody on the machine sees it. `workflow repair` brings the machine back to the memory OS.
+- An OS disk whose volume somebody replaces. Disk 0 and the status still name the old OS. `workflow deploy` to that disk repairs it.
+- Two people who change the same machine at the same moment. There is no lock.
+- One workflow for many machines. A workflow takes one machine. The `instance` commands take many.
+
+## 14. Order of the work
 1. ec2-memory-os: `grub.cfg` with the two disks, its test and README.
 2. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests: all 160 combinations of the files, with the 13 states of section 2 as the only valid ones. E4 to E7 have their own tests.
 3. Stage 0 and stage 1: disks, `boot/`, `nextboot`, the status. QEMU tests with the life cycle: install 1, install 2 beside it, switch, go back, both at once, a failed install, an OS that cannot start.
