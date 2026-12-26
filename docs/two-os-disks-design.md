@@ -1,10 +1,50 @@
 # Two OS disks in one machine: the design
 
-Status: designed, nothing of it is built yet. The 13 states, the steps in [two-os-disks-scenarios.md](two-os-disks-scenarios.md) and the workflows were written down with the owner on 2026-12-26.
-The work is on the branch `blue-green`, here and in ec2-memory-os.
+Status on 2026-12-26: designed with the owner, nothing of it is built yet. This document is enough to build it from. Every way from a start to an end,
+step by step, is in [two-os-disks-scenarios.md](two-os-disks-scenarios.md). The branch is `blue-green`, here and, when the work starts, in ec2-memory-os.
 
-One convention for every machine. A machine with one OS disk uses `disk1` only. With a second OS disk it can install the next OS
-beside the one that runs, switch to it, and go back.
+## The goal
+Manage EC2 machines from one place, by files in S3 and one Go utility. Nobody needs the serial console.
+- One machine holds two installed operating systems. Install one beside the other, switch, and go back.
+- An OS is never repaired in place by this tool. It is wiped and installed again from an OCI image.
+- Whatever happens to an installed OS, the machine can always be sent back to the memory OS, where SSM works.
+
+## The parts
+```
+GO UTILITY      ec2-install-boot. On the operator's computer it writes S3 and reboots machines. The same program is inside the memory OS, and a small build of it inside stage 1
+DISK 0          the small disk of the AMI: GRUB, the memory OS, and one stage 1 for each OS disk. Never holds an installed OS
+MEMORY OS       stage 0. A whole Ubuntu that runs from RAM, with SSM. The only one that installs
+STAGE 1         a small system in RAM, made from the image of the OS it starts, with the kernel of that OS. Reads S3 at every boot, then starts the OS or goes back
+OS 1, OS 2      stage 2. The installed operating systems, on disk 1 and disk 2
+```
+The normal boot, every time:
+```
+GRUB on disk 0 -> stage 1 of disk N, in RAM -> reads S3 -> switch root -> OS N on disk N
+```
+And with `hold`, or when something is wrong:
+```
+GRUB on disk 0 -> stage 1 of disk N -> reads S3 -> points GRUB at the memory OS, reboots -> memory OS, with SSM
+```
+
+## What is there today, and what changes
+Today there is one OS disk, labelled `TARGET_ROOT`. S3 has `instances/<id>/{definition.env,hold,install,local}`, GRUB looks at the flag `/stage0.true`, and disk 0 has one stage 1.
+This design replaces that layout. Nothing has to stay compatible: there are no machines to move over, so the old files, flag, label and commands are removed, not kept beside the new ones.
+
+- ec2-memory-os, the base of the memory OS and of disk 0 with GRUB: `grub/grub.cfg`, `pack.sh`, `test/`, README.
+- ec2-install-boot, the Go program, the boot scripts and the QEMU test: nearly everything, see below.
+- ec2-boot-image-ubuntu and ec2-boot-image-rocky, sample OS images and the stage 1 made from them: built again at the end, README and tests with the new labels.
+
+In this repository:
+- `convention.go`, `definitions.go`: the files in S3 and the lookup of the settings. `check.go`: becomes the function of section 3. `machine.go`, `report.go`: `self ...`. `commands.go`, `instances.go`: the CLI. `ui*.go`, `ui/`: the API and the UI.
+- `rootfs/`: `boot.sh`, shared by the memory OS and stage 1. `stage0/rootfs/`: what the memory OS does. `stage1/`: what stage 1 does, `slim.sh` makes it small.
+- `test/boot.sh`: the QEMU cases, against the fake AWS in `test/fake`.
+
+## Rules for whoever builds this
+- Everything runs through `task`, see `task --list`. `task unit` runs the Go tests, `task qemu CASES="1 2a"` boots machines in QEMU against a fake AWS. No bare `go` or `docker build`.
+- No call to a real AWS account, no new AMI, and no real EC2 machine without the owner. No image is pushed from a computer: the GitHub Action publishes them.
+- Build what is written here. When it does not work as written, stop and ask the owner. Do not change the design on the way.
+- GRUB gets no fallback and no counting of failed boots. That was decided.
+- Section 14 has the order. Each step ends with its tests green.
 
 ## 1. The bucket
 ```
@@ -25,6 +65,7 @@ instances/<instance id>/
 ```
 - Each disk has its own lookup, with the rules as before: `instances/<id>/disk<N>/definition.env`, then the definition it names or else that of the
   group-id tag, then `default`. So a machine that takes everything from its tag needs no `definition.env` of its own.
+- `KERNEL_OPTIONS` is a new key of a definition, for one line of extra kernel options, such as `isolcpus=2-7 nohz_full=2-7`. Section 5 says how it reaches the kernel.
 - S3 has no folders. An empty `boot/` or `disk2/` does not exist, and no placeholder is needed.
 
 ## 2. The 13 valid states
@@ -81,32 +122,52 @@ S3 enforces nothing. The Go utility does, with one function that takes one machi
 - The machine does not trust the bucket either: when nothing matches it installs nothing, ends in the memory OS, and the status says why. It lists `boot/`, so it sees a wrong name there.
 
 ## 4. Disks
-| Disk | EBS name | Label | |
-|---|---|---|---|
-| 0 | /dev/xvda | BOOT_CTRL | GRUB, stage 0, a stage 1 for each OS disk |
-| 1 | /dev/sdb | DISK1 | in the AMI already |
-| 2 | /dev/sdc | DISK2 | not in the AMI. The operator attaches it, no reboot is needed |
-| 3 | any other name, such as /dev/sdf | PERSISTENT | data, on /data as before. Never installed on |
-
+```
+disk 0    /dev/xvda                        label BOOT_CTRL     GRUB, the memory OS, a stage 1 for each OS disk
+disk 1    /dev/sdb                         label DISK1         in the AMI already
+disk 2    /dev/sdc                         label DISK2         not in the AMI. The operator attaches it, no reboot is needed
+data      any other name, as /dev/sdf      label PERSISTENT    on /data as before. Never installed on
+```
 - Disk N is the disk with the label of its number, `DISK1` or `DISK2`. If no disk has it: the blank disk with that EBS name (xvdb and xvdc count too). Never a disk with data and another label.
 - `DISK1` and `DISK2` take the place of `TARGET_ROOT` everywhere: the format, fstab, switch root and the kexec command line.
 - Without a readable EBS name, as in QEMU, disk 1 may be the only blank disk, and disk 2 is found by its label only. So the way from a blank /dev/sdc is unit-tested, and proven only on EC2.
 - The name inside Linux (`nvme1n1`) can differ. The README says so.
 
 ## 5. Disk 0 and GRUB
-`/disk1/` and `/disk2/` on disk 0 each hold `stage1-vmlinuz`, `stage1-initrd.img`, `transition` (switch root or kexec) and `image`. `image` is the name of the installed OS. It is deleted before
-the first write of an install and written last, so it is also the sign that the install of that disk is complete.
+`/disk1/` and `/disk2/` on disk 0 each hold `stage1-vmlinuz`, `stage1-initrd.img`, `transition` (switch root or kexec), `options.cfg` (the kernel options) and `image`. `image` is the name of the
+installed OS. It is deleted before the first write of an install and written last, so it is also the sign that the install of that disk is complete.
 ```
-if   [ -e /grub-disk1 ]; then      /disk1/stage1-*   eib.disk=1
-elif [ -e /grub-disk2 ]; then      /disk2/stage1-*   eib.disk=2
-else                               the memory OS
+common="console=ttyS0 kho=off selinux=0 systemd.journald.forward_to_console=1 systemd.tty.term.console=dumb"
+if   [ -e /grub-disk1 ]; then      source /disk1/options.cfg
+                                   linux /disk1/stage1-vmlinuz $common rd.systemd.unit=multi-user.target eib.disk=1 $kernel_options
+                                   initrd /disk1/stage1-initrd.img
+elif [ -e /grub-disk2 ]; then      the same with disk2 and eib.disk=2
+else                               linux /stage0-vmlinuz $common
+                                   initrd /stage0-initrd.img
 fi
 ```
+- `systemd.tty.term.console=dumb` is new, for the memory OS and both stage 1: section 15, risk 1. It also goes into the kexec command line.
+- `rd.systemd.unit` is new: section 6. systemd reads it only while it runs as an initramfs, so the OS on the disk does not see it.
+
 Nobody points GRUB at a disk before it has seen that `/diskN/image` and the two stage 1 files are there.
 "Points GRUB at diskN" means: make the file `/grub-diskN` on disk 0 and remove the other one. "At disk0" means: remove both. Nothing rewrites `grub.cfg`.
 
 GRUB cannot read S3. An OS never starts before stage 1 of its disk, which lives on disk 0, has read S3. So S3 and GRUB can differ only until the next reboot, or while the memory OS stays because of `hold` or an error.
 A stage 1 that does not load cannot be repaired from S3. That machine must be built again.
+
+### Kernel options
+After a switch root the OS runs on the kernel that GRUB on disk 0 started. So kernel options that somebody sets in the GRUB of the installed OS do nothing, and nothing warns about it. They are set in S3:
+```
+KERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7        in the definition of the disk, looked up as every other key, no quotes
+/disk1/options.cfg on disk 0                      set kernel_options="isolcpus=2-7 nohz_full=2-7"
+```
+- The memory OS writes `options.cfg` when it installs the disk, and again each time it points GRUB at that disk. When it cannot read the definition then, it keeps the file and says so in the log: a mistake in a definition never stops a boot.
+- So a change needs no install: `instance set ID --disk N --kernel-options "..."`, then `workflow boot ID --disk 0`, then `workflow boot ID --disk N`. A switch from OS 1 to OS 2 without the memory OS uses the file that is there.
+- The Go utility refuses a value with `"`, `$`, `\` or a line break, which GRUB would read as its own language. It does not judge the options.
+- With `TRANSITION=kexec` the same options are added to the kexec command line.
+- A wrong option can stop stage 1 itself, for example huge pages that leave no memory for it. S3 cannot repair that, see the line above. Try new options on a machine that can be thrown away. Huge pages can also be set by the running OS.
+
+This part was added last. The key, the file and the moments it is written are a proposal that the owner has not looked at in detail.
 
 ## 6. Stage 1
 ```
@@ -117,6 +178,26 @@ its OS cannot start                                    write the reason into /no
 S3 cannot be read for 5 minutes                        point GRUB at disk0, reboot
 ```
 It never installs and changes no request file in S3. It reads no definition, so a mistake in a definition never stops a boot.
+
+### Stage 1 becomes an initramfs from the start
+Today stage 1 boots as an ordinary system. Just before the switch it writes `/etc/initrd-release` and runs `systemctl daemon-reexec`, because PID 1 switches root only when it runs as an initramfs.
+systemd documents an initramfs with that file in it. It does not document turning a running system into one. So:
+1. `slim.sh` puts `/etc/initrd-release` into the image, a copy of `/etc/os-release`.
+2. GRUB passes `rd.systemd.unit=multi-user.target`. Without it an initramfs starts `initrd.target`, and `ec2-install-boot.service` would not run.
+3. `switch_root` in `stage1.sh` loses the copy, the `daemon-reexec` and the loop that waits for it.
+4. What stays: `ec2-install-boot-switch-root.target`, `switch-root.sh` with its clean-up of processes, network and udev, and the hand-over when the switch fails.
+
+Not tried yet. Look out for units that systemd skips or adds in an initramfs (`ConditionPathExists=!/etc/initrd-release`), and for the network on both: NetworkManager on Rocky, systemd-networkd on Ubuntu.
+If it does not work with `multi-user.target`, use an own target that wants the same units. If that fails too, keep the way of today and tell the owner.
+
+### A refused switch must go back to the memory OS
+`stage1.sh` removes its EXIT trap before it asks systemd for the switch, and also before `systemctl kexec`. When systemd refuses, nothing points GRUB back and the machine waits in stage 1, without SSM.
+Remove the trap only after the command was accepted:
+```
+systemctl --no-block isolate ec2-install-boot-switch-root.target || die "systemd refused the switch root"
+trap - EXIT
+```
+A QEMU case proves it, with a target that is not there.
 
 ## 7. The memory OS
 ```
@@ -150,7 +231,8 @@ The newest status says what runs: the memory OS, or OS N. That is how the utilit
 `instance show` and `instance list` say `needs a reboot` when S3 asks for something else than what runs, or when `hold`, `install` or `boot/` is newer than the status. Else `in sync`.
 
 ## 9. What the Go program gives the boot scripts
-This is the seam between the two. `self show` reads definitions only for a disk that has `install`, and never fails for a mistake in the bucket.
+This is the seam between the two. `self show` reads definitions only for a disk that has `install`, and in the memory OS also
+for the disk that it boots next, for its kernel options. It never fails for a mistake in the bucket.
 ```
 INSTANCE_ID=i-0abc123
 HOLD=yes|no               with yes, the lines below may be empty
@@ -160,6 +242,7 @@ NEXTBOOT=disk1|disk2      empty when there is none
 DISK1_INSTALL=yes|no
 DISK1_BROKEN=             why this disk cannot be installed: the lookup fails or an image is missing
 DISK1_STAGE0_SCRIPTS=     DISK1_STAGE2_SCRIPTS=  DISK1_STAGE1_IMAGE=  DISK1_STAGE2_IMAGE=  DISK1_TRANSITION=
+DISK1_KERNEL_OPTIONS=
 DISK2_...                 the same
 ```
 `self status runs|stays|starts [BOOT DISK1 DISK2]` writes the status. The stage 1 build has it too.
@@ -239,16 +322,44 @@ The machine is down while it installs. Measured on a t3.small with one OS disk: 
 - A stage 1 that does not load, or hangs before it reads S3. GRUB has no fallback. The machine must be built again.
 - An OS that starts and then hangs. Nobody on the machine sees it. `workflow repair` brings the machine back to the memory OS.
 - An OS disk whose volume somebody replaces. Disk 0 and the status still name the old OS. `workflow deploy` to that disk repairs it.
+- `KERNEL_OPTIONS` that stop stage 1. The machine must be built again.
 - Two people who change the same machine at the same moment. There is no lock.
 - One workflow for many machines. A workflow takes one machine. The `instance` commands take many.
 
 ## 14. Order of the work
-1. ec2-memory-os: `grub.cfg` with the two disks, its test and README.
-2. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests: all 160 combinations of the files, with the 13 states of section 2 as the only valid ones. E4 to E7 have their own tests.
-3. Stage 0 and stage 1: disks, `boot/`, `nextboot`, the status. QEMU tests with the life cycle: install 1, install 2 beside it, switch, go back, both at once, a failed install, an OS that cannot start.
-4. The CLI, then the workflows, and the README.
-5. The API and the UI.
-6. New stage 1 images of Ubuntu and Rocky, whose README and tests use the new label.
+1. Stage 1 on today's layout: an initramfs from the start, the refused switch, and `systemd.tty.term.console=dumb` (section 6 and 15). It needs `grub.cfg` of ec2-memory-os too.
+   Done when the QEMU cases `2a 2b 2c 3 10` pass, the new case of section 6 passes, and 50 boots in a row of each of the three systems reach the OS. Only this step needs repeats: its faults would be a matter of timing.
+2. ec2-memory-os: `grub.cfg` with the two disks and `options.cfg`, its test and README.
+3. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests: all 160 combinations of the files, with the 13 states of section 2 as the only valid ones. E4 to E7 have their own tests.
+4. Stage 0 and stage 1: disks, `boot/`, `nextboot`, the kernel options, the status. QEMU tests with the life cycle: install 1, install 2 beside it, switch, go back, both at once, a failed install, an OS that cannot start, `hold` from each disk.
+5. The CLI, then the workflows, and the README.
+6. The API and the UI.
+7. New stage 1 images of Ubuntu and Rocky, whose README and tests use the new label.
 ec2-memory-os and this repository go together: this repository builds from the published images of ec2-memory-os, and the new `grub.cfg` does not work with the old stage 0. So the images of
 ec2-memory-os are built locally for the tests, and the two are merged one after the other when everything passes. Then the Ubuntu and Rocky images.
 Later, only when the owner says so: a new AMI and one run on EC2.
+
+## 15. The switch root: is it safe, and what can go wrong
+Checked on 2026-12-26 in the systemd source, in bug reports, by a second reviewer, and with 400 boots in QEMU. All of them reached the OS. On EC2 it ran on one `t3.small`. No machine has run for days under load yet.
+
+**It is the switch of an ordinary boot.** An ordinary initramfs also runs from RAM, mounts the disk, and lets PID 1 replace itself with the systemd on the disk. The kernel goes on running. Flatcar and Fedora CoreOS bring up the
+network in their initramfs and read their settings before the switch, at the first boot.
+
+**The faults found all happen during the boot.** No report was found of a machine that switched root and panicked hours or days later because of it. After the switch no process and no file of stage 1 is left. What stays for the life of
+the OS: the kernel and the command line of disk 0, and so SELinux off (`selinux=0`).
+
+**Why not GRUB and the initramfs of the OS alone?** GRUB cannot read S3. With a broken OS nothing would read `hold`. The same check inside the initramfs of each distribution would have to be built and kept twice, for dracut and for initramfs-tools.
+
+**Why not kexec by default?** A new kernel starts on hardware that the old one was using. On Nitro [repeated kexecs damaged memory](https://bugs.launchpad.net/ubuntu/focal/+source/linux/+bug/1869948), because the network card went on writing. It stays an option, `TRANSITION=kexec`.
+
+Known risks:
+1. **The boot waits for a key press.** systemd 257 and later asks the console for its size when PID 1 starts, and now and then waits for ever: [systemd 35499](https://github.com/systemd/systemd/issues/35499),
+   [Fedora 2439826](https://bugzilla.redhat.com/show_bug.cgi?id=2439826). Rare, one in 400 boots in one test, more with a splash screen. Rocky 10 has 257 and Ubuntu 26.04 has 259. Rocky 9 has 252 and does not ask. Ordinary boots have it too.
+   Our boots do send the question. `systemd.tty.term.console=dumb` stops PID 1 from asking, seen in the source of 257 and 259, and it [ended the fault for another project](https://github.com/omacom/omarchy-iso/pull/220). Not tried here yet. Until then: reboot through EC2.
+2. **Two versions of systemd.** PID 1 of stage 1 hands its state to the systemd on the disk. An old one in RAM and a newer one on the disk [broke RHEL 7.8](https://access.redhat.com/solutions/4973191), since repaired.
+   So stage 1 and the OS are always made from the same image, and a new systemd comes with a new image, not with an upgrade on the disk.
+3. **PID 1 stops when it cannot restore its state** after `daemon-reexec`: [systemd-devel](https://lists.freedesktop.org/archives/systemd-devel/2020-November/045626.html). Section 6 removes that step. The switch itself hands over state as well, as in every ordinary boot.
+4. **The network is lost after the switch**, when one network manager [takes over from another](https://bugzilla.redhat.com/show_bug.cgi?id=1829461). `switch-root.sh` clears addresses and state, and the OS asks for its own.
+5. **PID 1 accepts the switch and then fails**, for example with a damaged OS disk. Nobody on the machine sees that. `workflow repair` brings back the memory OS.
+
+Before a machine that matters runs on this: one machine for about a week on EC2, with the real work on it.
