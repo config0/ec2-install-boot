@@ -18,6 +18,60 @@ MEMORY OS                       reads S3. Installs. Removes install and nextboot
 - Each command writes one complete state. It removes an `install` or `nextboot` that an earlier command left.
 - `aws ec2 reboot-instances` does the same as `--reboot`. The utility is safer: it does not reboot when S3 matches no state.
 
+## Most common
+
+A workflow changes S3, reboots the machine once, follows it until it is done, and says what to run next. [How it follows](two-os-disks-design.md#11-workflows).
+
+### Fresh machine: install both disks, boot disk 1
+
+```text
+YOU             ec2-install-boot workflow setup i-1 --definition web-v42
+GO UTILITY      writes disk1/definition.env, disk2/definition.env, disk1/nextboot, disk1/install, disk2/install. boot/ stays disk0. Reboots
+MEMORY OS       installs OS 1, removes disk1/install. Installs OS 2, removes disk2/install. No reboot between them
+MEMORY OS       writes boot/disk1, removes disk1/nextboot, points GRUB at disk1, reboots
+STAGE 1         of disk 1 starts OS 1
+GO UTILITY      sees OS 1 online, says done
+```
+
+### Boot another disk, no install
+
+```text
+YOU             ec2-install-boot workflow boot i-1 --disk 0, 1 or 2
+GO UTILITY      writes boot/diskN, reboots
+THE ONE THAT RUNS   the memory OS, or stage 1 of the disk that GRUB points at: points GRUB at diskN, reboots
+STAGE 1         of disk N starts OS N. With --disk 0 the memory OS stays
+GO UTILITY      sees it online, says done
+```
+
+### Install a disk, then boot it
+
+```text
+YOU             ec2-install-boot workflow deploy i-1 --disk 2 --definition web-v42
+GO UTILITY      writes disk2/definition.env, boot/disk0, disk2/nextboot, disk2/install. Reboots
+STAGE 1         of the disk that ran: points GRUB at disk0, reboots. Not needed when the memory OS ran
+MEMORY OS       installs OS 2, removes disk2/install
+MEMORY OS       writes boot/disk2, removes disk2/nextboot, points GRUB at disk2, reboots
+STAGE 1         of disk 2 starts OS 2
+GO UTILITY      sees OS 2 online, says done
+```
+
+The same with `--disk 1`. To roll back: `workflow boot` to the other disk while it still has the old version, else `workflow deploy` with the old definition.
+
+## Less common: OS 1 or OS 2 is broken
+
+```text
+YOU             ec2-install-boot workflow repair i-1
+GO UTILITY      writes hold, reboots through EC2. SSM is not needed
+STAGE 1         of the disk that ran: sees hold, points GRUB at disk0, reboots
+MEMORY OS       sees hold, stays. SSM is online
+GO UTILITY      says what can come next. Each of these removes hold:
+                  boot the other disk          ec2-install-boot workflow boot i-1 --disk 2
+                  install the broken disk      ec2-install-boot workflow deploy i-1 --disk 1 --definition web-v42
+                  go on with what S3 says      ec2-install-boot workflow resume i-1
+```
+
+# All permutations
+
 ## Start: disk 0 (the memory OS runs)
 
 ### 1. From disk 0: only reboot, stay in the memory OS (disk 0)
@@ -25,6 +79,7 @@ MEMORY OS                       reads S3. Installs. Removes install and nextboot
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 0 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 0
 GO UTILITY, on your computer
   2. S3: nothing to change
   3. reads S3 again: it is state 2. If it matches no state: error, no reboot
@@ -41,6 +96,7 @@ Needs: disk 1 must already have an OS.
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 1 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 1
 GO UTILITY, on your computer
   2. S3: removes boot/disk0, writes boot/disk1
   3. reads S3 again: it is state 3. If it matches no state: error, no reboot
@@ -58,6 +114,7 @@ Needs: disk 2 must already have an OS.
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 2 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 2
 GO UTILITY, on your computer
   2. S3: removes boot/disk0, writes boot/disk2
   3. reads S3 again: it is state 4. If it matches no state: error, no reboot
@@ -89,6 +146,7 @@ END: boot/disk0, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 1 --boot 1 --reboot
+     common, the same as: ec2-install-boot workflow deploy i-1 --disk 1
 GO UTILITY, on your computer
   2. S3: writes disk1/nextboot, writes disk1/install
   3. reads S3 again: it is state 6. If it matches no state: error, no reboot
@@ -163,6 +221,7 @@ END: boot/disk1, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 2 --boot 2 --reboot
+     common, the same as: ec2-install-boot workflow deploy i-1 --disk 2
 GO UTILITY, on your computer
   2. S3: writes disk2/nextboot, writes disk2/install
   3. reads S3 again: it is state 10. If it matches no state: error, no reboot
@@ -198,6 +257,7 @@ END: boot/disk0, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 1,2 --boot 1 --reboot
+     common, the same as: ec2-install-boot workflow setup i-1
 GO UTILITY, on your computer
   2. S3: writes disk1/nextboot, writes disk1/install, writes disk2/install
   3. reads S3 again: it is state 12. If it matches no state: error, no reboot
@@ -238,6 +298,7 @@ END: boot/disk2, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 0 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 0
 GO UTILITY, on your computer
   2. S3: removes boot/disk1, writes boot/disk0
   3. reads S3 again: it is state 2. If it matches no state: error, no reboot
@@ -255,6 +316,7 @@ Needs: disk 1 must already have an OS.
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 1 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 1
 GO UTILITY, on your computer
   2. S3: nothing to change
   3. reads S3 again: it is state 3. If it matches no state: error, no reboot
@@ -271,6 +333,7 @@ Needs: disk 2 must already have an OS.
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 2 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 2
 GO UTILITY, on your computer
   2. S3: removes boot/disk1, writes boot/disk2
   3. reads S3 again: it is state 4. If it matches no state: error, no reboot
@@ -307,6 +370,7 @@ Note: this wipes the OS that is running, so the utility asks for --yes.
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 1 --boot 1 --reboot
+     common, the same as: ec2-install-boot workflow deploy i-1 --disk 1
 GO UTILITY, on your computer
   2. S3: removes boot/disk1, writes boot/disk0, writes disk1/nextboot, writes disk1/install
   3. reads S3 again: it is state 6. If it matches no state: error, no reboot
@@ -385,6 +449,7 @@ END: boot/disk1, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 2 --boot 2 --reboot
+     common, the same as: ec2-install-boot workflow deploy i-1 --disk 2
 GO UTILITY, on your computer
   2. S3: removes boot/disk1, writes boot/disk0, writes disk2/nextboot, writes disk2/install
   3. reads S3 again: it is state 10. If it matches no state: error, no reboot
@@ -426,6 +491,7 @@ Note: this wipes the OS that is running, so the utility asks for --yes.
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 1,2 --boot 1 --reboot
+     common, the same as: ec2-install-boot workflow setup i-1
 GO UTILITY, on your computer
   2. S3: removes boot/disk1, writes boot/disk0, writes disk1/nextboot, writes disk1/install, writes disk2/install
   3. reads S3 again: it is state 12. If it matches no state: error, no reboot
@@ -470,6 +536,7 @@ END: boot/disk2, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 0 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 0
 GO UTILITY, on your computer
   2. S3: removes boot/disk2, writes boot/disk0
   3. reads S3 again: it is state 2. If it matches no state: error, no reboot
@@ -487,6 +554,7 @@ Needs: disk 1 must already have an OS.
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 1 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 1
 GO UTILITY, on your computer
   2. S3: removes boot/disk2, writes boot/disk1
   3. reads S3 again: it is state 3. If it matches no state: error, no reboot
@@ -504,6 +572,7 @@ Needs: disk 2 must already have an OS.
 ```text
 YOU
   1. ec2-install-boot instance boot i-1 --disk 2 --reboot
+     common, the same as: ec2-install-boot workflow boot i-1 --disk 2
 GO UTILITY, on your computer
   2. S3: nothing to change
   3. reads S3 again: it is state 4. If it matches no state: error, no reboot
@@ -535,6 +604,7 @@ END: boot/disk0, no install, no nextboot
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 1 --boot 1 --reboot
+     common, the same as: ec2-install-boot workflow deploy i-1 --disk 1
 GO UTILITY, on your computer
   2. S3: removes boot/disk2, writes boot/disk0, writes disk1/nextboot, writes disk1/install
   3. reads S3 again: it is state 6. If it matches no state: error, no reboot
@@ -617,6 +687,7 @@ Note: this wipes the OS that is running, so the utility asks for --yes.
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 2 --boot 2 --reboot
+     common, the same as: ec2-install-boot workflow deploy i-1 --disk 2
 GO UTILITY, on your computer
   2. S3: removes boot/disk2, writes boot/disk0, writes disk2/nextboot, writes disk2/install
   3. reads S3 again: it is state 10. If it matches no state: error, no reboot
@@ -658,6 +729,7 @@ Note: this wipes the OS that is running, so the utility asks for --yes.
 ```text
 YOU
   1. ec2-install-boot instance install i-1 --disk 1,2 --boot 1 --reboot
+     common, the same as: ec2-install-boot workflow setup i-1
 GO UTILITY, on your computer
   2. S3: removes boot/disk2, writes boot/disk0, writes disk1/nextboot, writes disk1/install, writes disk2/install
   3. reads S3 again: it is state 12. If it matches no state: error, no reboot

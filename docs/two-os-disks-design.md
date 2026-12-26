@@ -166,15 +166,58 @@ instance set ID... [--disk 1|2] KEYS                                      --disk
 - An install on the disk that runs warns that this OS is wiped and needs `--yes`.
 - `instance local`, `clear-local` and `clear-install` are gone.
 
-## 11. Data and down time
+## 11. Workflows
+`workflow` is a group of commands in the same Go utility, for what people do most. Each one is a state of section 2, a reboot, and then a wait until it is done.
+The `instance` commands stay for everything else. A workflow takes one machine.
+```
+most common
+  workflow setup ID [--definition NAME]              install every OS disk that is attached, boot disk 1
+  workflow boot ID --disk 0|1|2                      boot that disk, install nothing
+  workflow deploy ID --disk 1|2 [--definition NAME]  install that disk, boot it
+less common
+  workflow repair ID                                 write hold: stay in the memory OS
+  workflow resume ID                                 remove hold, do what the other files in S3 say
+help
+  workflow ID                                        what runs now, what is on each disk, and the commands that make sense now
+  workflow watch ID                                  follow a machine that is on its way. --once looks one time and exits 0 done, 1 failed, 3 not yet
+```
+Rules:
+- `--definition NAME` writes `DEFINITION=NAME` into `disk<N>/definition.env` of each disk it installs, before `install`. Without it the lookup of section 1 decides.
+- `setup`, `boot` and `deploy` write one complete state. They remove `hold` and any `install` or `nextboot` that was there. `hold` goes last.
+- `boot --disk N` is refused when disk N has no OS. `deploy --disk N` is refused when disk N is not attached.
+- `--yes` is needed when a workflow wipes the OS that runs, when `setup` wipes a disk that has an OS, and when `resume` starts an install that waits.
+- `repair` always works. It leaves the other files as they are.
+- `resume` is refused when there is no `hold`, or when the other files match no state.
+- The credentials and the region come from the environment, as for every command.
+
+What a workflow does:
+```
+1. check: the result must be one of the 13 states, and the rules above
+2. write S3, read it again, check it again
+3. reboot the machine through EC2, once. Every later reboot is the machine's own
+4. wait until the status says that the memory OS runs                   only with an install, a boot of disk 0, or a repair
+5. wait until install is gone from S3                                   only with an install
+6. wait until boot/ says the disk and nextboot is gone                  only with an install
+7. wait until the machine is online in SSM after the last reboot
+8. ask the machine through SSM: which disk is the root, which image is installed there, where does GRUB point
+9. done, or what failed and the command to run next
+```
+- The machine finishes without the utility. When the utility stops or loses its connection, `workflow watch` goes on from what S3 and the machine say. It keeps no file of its own.
+- `--no-wait` ends after 3. A step function can call that, and then `workflow watch --once` in a loop.
+- It needs the rights `ec2:RebootInstances`, `ssm:DescribeInstanceInformation`, and new: `ssm:SendCommand` and `ssm:GetCommandInvocation`.
+
+GRUB: stage 1 of disk 1 and stage 1 of disk 2 are both stored on disk 0, not on the OS disk, and both can point GRUB at disk0. Without that a broken OS could never get back to the memory OS.
+It is a required test of every stage 1 image: with `hold` in S3 the machine must end in the memory OS.
+
+## 12. Data and down time
 Both OS share `/data`. Going back does not undo what the other OS changed there. Take a snapshot first when an upgrade changes a database.
 The machine is down while it installs. Measured on a t3.small with one OS disk: 67 to 79 seconds from a running OS to SSM. A switch without an install is about 50 seconds, an estimate.
 
-## 12. Order of the work
+## 13. Order of the work
 1. ec2-memory-os: `grub.cfg` with the two disks, its test and README.
 2. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests: all 160 combinations of the files, with the 13 states of section 2 as the only valid ones. E4 to E7 have their own tests.
 3. Stage 0 and stage 1: disks, `boot/`, `nextboot`, the status. QEMU tests with the life cycle: install 1, install 2 beside it, switch, go back, both at once, a failed install, an OS that cannot start.
-4. The CLI and the README.
+4. The CLI, then the workflows, and the README.
 5. The API and the UI.
 6. New stage 1 images of Ubuntu and Rocky, whose README and tests use the new label.
 ec2-memory-os and this repository go together: this repository builds from the published images of ec2-memory-os, and the new `grub.cfg` does not work with the old stage 0. So the images of
