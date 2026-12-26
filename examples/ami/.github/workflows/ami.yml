@@ -8,7 +8,7 @@ on:
         required: true
         default: ap-northeast-1
       ec2_install_boot_commit:
-        description: Commit of gear2000/ec2-install-boot to build the AMI from
+        description: Commit of config0/ec2-install-boot to build the AMI from
         required: true
         default: 08059e65082a1d6aea288af96712983f9cd757c9
 
@@ -29,7 +29,7 @@ jobs:
       - name: Check out ec2-install-boot
         uses: actions/checkout@v4
         with:
-          repository: gear2000/ec2-install-boot
+          repository: config0/ec2-install-boot
           ref: ${{ inputs.ec2_install_boot_commit }}
 
       - name: Install task

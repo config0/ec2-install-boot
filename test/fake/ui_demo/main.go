@@ -42,7 +42,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
-	"github.com/gear2000/ec2-install-boot/test/fakeaws"
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 const (

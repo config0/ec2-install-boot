@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gear2000/ec2-install-boot/test/fakeaws"
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 // world is one bucket, EC2, SSM and a registry, and the CLI of an operator with the rights of the README.

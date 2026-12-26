@@ -184,8 +184,8 @@ work of the stage 2 image. This is the contract of every stage 2 image:
 > At every boot, after the network is online, the image runs every executable file in that directory as root, in
 > sorted order, stops at the first failure, output in the journal. An empty or missing directory is not an error.
 
-- [ec2-boot-image-ubuntu](https://github.com/gear2000/ec2-boot-image-ubuntu) and
-  [ec2-boot-image-rocky](https://github.com/gear2000/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
+- [ec2-boot-image-ubuntu](https://github.com/config0/ec2-boot-image-ubuntu) and
+  [ec2-boot-image-rocky](https://github.com/config0/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
   built `FROM` them has it too. An image from elsewhere must carry the same, or `STAGE2_SCRIPTS` does nothing on it.
 - That unit also waits for the mount of `/data` (`After=data.mount`), and another image should do the same. The mount is
   `nofail`, so the boot does not wait for it. A script that comes first writes to disk 1, and the next install wipes that.
@@ -736,7 +736,7 @@ AWS credentials, or use the sample in [examples/ami](examples/ami/).
 On a computer:
 
 ```
-git clone https://github.com/gear2000/ec2-install-boot && cd ec2-install-boot
+git clone https://github.com/config0/ec2-install-boot && cd ec2-install-boot
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_DEFAULT_REGION=ap-northeast-1
 task ami
 ```

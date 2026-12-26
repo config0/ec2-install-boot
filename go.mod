@@ -1,4 +1,4 @@
-module github.com/gear2000/ec2-install-boot
+module github.com/config0/ec2-install-boot
 
 go 1.27.5
 

@@ -53,7 +53,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 # The CA bundle is for the calls to AWS and to the registries.
 FROM scratch AS cli-image
-LABEL org.opencontainers.image.source=https://github.com/gear2000/ec2-install-boot
+LABEL org.opencontainers.image.source=https://github.com/config0/ec2-install-boot
 COPY --from=source /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=cli /ec2-install-boot /
 COPY --from=cli-others /out/ /
@@ -65,7 +65,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -tags stage1 -trimpath -ldflags='-s -w' -o /ec2-install-boot .
 
 FROM docker.io/config0/ec2-memory-os AS os
-LABEL org.opencontainers.image.source=https://github.com/gear2000/ec2-install-boot
+LABEL org.opencontainers.image.source=https://github.com/config0/ec2-install-boot
 RUN apt-get update \
  && apt-get install -y --no-install-recommends nvme-cli \
  && rm -rf /var/lib/apt/lists/*

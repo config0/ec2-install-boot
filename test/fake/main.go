@@ -39,7 +39,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 
-	"github.com/gear2000/ec2-install-boot/test/fakeaws"
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 const instances = 30

@@ -12,7 +12,7 @@ env:
   # The full name of your image, with the registry: docker.io/YOUR_NAME/my-boot-image
   IMAGE: docker.io/YOUR_NAME/my-boot-image
   DOCKER_USER: YOUR_NAME
-  # The commit of the stage 1 recipe in gear2000/ec2-install-boot.
+  # The commit of the stage 1 recipe in config0/ec2-install-boot.
   RECIPE_COMMIT: 08059e65082a1d6aea288af96712983f9cd757c9
   TAG: ${{ github.sha }}
 
@@ -28,7 +28,7 @@ jobs:
       - name: Build stage 1 from base with the recipe
         run: >-
           docker build --target stage1 --build-arg STAGE1_BASE=base -t stage1
-          "https://github.com/gear2000/ec2-install-boot.git#$RECIPE_COMMIT"
+          "https://github.com/config0/ec2-install-boot.git#$RECIPE_COMMIT"
 
       - name: Build stage 2
         run: docker build --target stage2 -t stage2 .

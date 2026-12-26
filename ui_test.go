@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gear2000/ec2-install-boot/test/fakeaws"
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 // ui is the handler of the UI over the fake AWS of a world.
