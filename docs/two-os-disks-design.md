@@ -103,6 +103,30 @@ Everything else is an error:
 
 With `hold` the state is 1, and the utility still reports the errors.
 
+### A machine with one OS disk
+This is the ordinary machine: disk 0 to boot, disk 1 for the OS, and a data disk if it needs one. Nothing is switched on or off for it. It uses `disk1/` only, and 5 of the 13 states are left:
+```
+ 1  hold                                             stay in the memory OS
+ 2  boot/disk0                                       stay in the memory OS
+ 3  boot/disk1                                       boot OS 1
+ 5  boot/disk0 + disk1/install                       install 1, stay in the memory OS
+ 6  boot/disk0 + disk1/install + disk1/nextboot      install 1, boot OS 1
+```
+What an operator runs:
+```
+a new machine       workflow setup ID --definition web-v41
+a new version       workflow deploy ID --definition web-v42 --yes      wipes the OS that runs, so it needs --yes
+go back             workflow deploy ID --definition web-v41 --yes      installs the old version again
+a broken OS         workflow repair ID, then workflow deploy ID --definition web-v41
+restart             workflow boot ID --disk 1
+```
+- The machine is down while it installs, also when it goes back. With two OS disks the old OS is still there, and going back is one switch.
+- Everything that needs disk 2 is refused (E4, E6) before anything is written.
+- A second OS disk can be attached later as `/dev/sdc`, with no change to the first.
+- Disk 0 cannot be left out. The memory OS lives there, and it must stay when the OS disk is wiped.
+
+Checked against the map of all combinations: from every start with one OS disk, each workflow is refused or ends in one of these 5 states, and none needs disk 2.
+
 ## 3. Who does what
 - The Go utility on the operator's computer changes S3, reads it again, checks it, and reboots the machine through EC2. An `instance` command ends there. A `workflow` then
   follows the machine until it is done.
@@ -167,7 +191,7 @@ KERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7        in the definition of the disk, 
 - With `TRANSITION=kexec` the same options are added to the kexec command line.
 - A wrong option can stop stage 1 itself, for example huge pages that leave no memory for it. S3 cannot repair that, see the line above. Try new options on a machine that can be thrown away. Huge pages can also be set by the running OS.
 
-This part was added last. The key, the file and the moments it is written are a proposal that the owner has not looked at in detail.
+[Flatcar](https://www.flatcar.org/docs/latest/setup/customization/other-settings/) does it the same way: its GRUB reads a small file next to it that sets a variable with the extra options.
 
 ## 6. Stage 1
 ```
@@ -269,7 +293,7 @@ most common
   workflow setup ID [--definition NAME] [--yes]        install every OS disk that is attached, boot disk 1
   workflow boot ID --disk 0|1|2                        boot that disk, install nothing
   workflow deploy ID [--disk 1|2] [--definition NAME] [--boot 1|2] [--yes]
-                                                       install that disk, boot it. Without --disk: the disk that does not run.
+                                                       install that disk, boot it. Without --disk: the disk that does not run. With one OS disk: disk 1.
                                                        --boot: boot the other one after the install
 less common
   workflow repair ID                                   write hold: stay in the memory OS
@@ -286,7 +310,7 @@ Rules:
 - `setup`, `boot` and `deploy` work from every start, also when S3 matches no state.
 - `boot --disk N` is refused when disk N has no OS. It prints the `deploy` command.
 - `deploy --disk 2` is refused when disk 2 is not attached. It prints the `aws ec2 create-volume` and `attach-volume` commands, with `/dev/sdc`. `setup` installs disk 1 alone then, and says so.
-- `deploy` without `--disk` is refused while the memory OS runs. It prints both commands.
+- `deploy` without `--disk` is refused while the memory OS runs and two OS disks are attached. It prints both commands. With one OS disk it takes disk 1.
 - `--yes` is needed when a workflow wipes the OS that runs, when `setup` wipes a disk that has an OS, when `resume` starts an install that waits, and to break off an install that is running (`boot --disk 0` and `repair` never ask).
 - `repair` is never refused. It leaves the other files as they are.
 - `resume` is refused when the other files match no state, when they boot a disk without an OS, or use a disk 2 that is not attached.
@@ -315,6 +339,17 @@ GRUB: stage 1 of disk 1 and stage 1 of disk 2 are both stored on disk 0, not on 
 It is a required test of every stage 1 image: with `hold` in S3 the machine must end in the memory OS.
 
 ## 12. Data and down time
+The data disk is the opposite of an OS disk. An OS disk is filled from an OCI image and wiped for each new version. The data disk is made once, is never wiped or installed by this tool, and stays, whichever OS runs.
+```
+starts empty        a blank EBS volume. A script of STAGE0_SCRIPTS formats it with the label PERSISTENT, only when it is blank. The README has the example
+starts filled       an EBS volume made from a snapshot of a data disk. The label comes along, so nothing else is needed
+```
+- The filesystem with the label `PERSISTENT` is mounted on `/data`. The install writes that line into the `fstab` of the OS, so attach the data disk before the install.
+- It is not filled from an OCI image. A new version would then wipe the data, and an EBS snapshot already gives a disk its first content.
+- Files that belong to a version of the program go into the OS image, not on the data disk.
+- [Flatcar](https://www.flatcar.org/docs/latest/reference/developer-guides/sdk-disk-partitions/) splits it the same way with partitions: two for the system, replaced in turn, and one for data that an update does not touch.
+  Whole disks do that here, and each can be snapshotted, detached or replaced alone.
+
 Both OS share `/data`. Going back does not undo what the other OS changed there. Take a snapshot first when an upgrade changes a database.
 The machine is down while it installs. Measured on a t3.small with one OS disk: 67 to 79 seconds from a running OS to SSM. A switch without an install is about 50 seconds, an estimate.
 

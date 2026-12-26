@@ -1,6 +1,7 @@
 # Two OS disks: every way from a start to an end
 
 The start is where the machine runs now: the memory OS (disk 0), OS 1 or OS 2. S3 says the same, with no hold and nothing pending. Disk 1 and disk 2 are attached.
+A machine with one OS disk uses only the ways without disk 2: [see the design](two-os-disks-design.md#a-machine-with-one-os-disk).
 The states are those of [the design](two-os-disks-design.md). `i-1` is the instance. "Removes" and "writes" are files in `instances/i-1/`.
 
 ## Who does what
