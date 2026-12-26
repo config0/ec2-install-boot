@@ -191,8 +191,6 @@ KERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7        in the definition of the disk, 
 - With `TRANSITION=kexec` the same options are added to the kexec command line.
 - A wrong option can stop stage 1 itself, for example huge pages that leave no memory for it. S3 cannot repair that, see the line above. Try new options on a machine that can be thrown away. Huge pages can also be set by the running OS.
 
-[Flatcar](https://www.flatcar.org/docs/latest/setup/customization/other-settings/) does it the same way: its GRUB reads a small file next to it that sets a variable with the extra options.
-
 ## 6. Stage 1
 ```
 hold, no state matches, or boot/ is disk0 or empty     point GRUB at disk0, reboot
@@ -347,8 +345,7 @@ starts filled       an EBS volume made from a snapshot of a data disk. The label
 - The filesystem with the label `PERSISTENT` is mounted on `/data`. The install writes that line into the `fstab` of the OS, so attach the data disk before the install.
 - It is not filled from an OCI image. A new version would then wipe the data, and an EBS snapshot already gives a disk its first content.
 - Files that belong to a version of the program go into the OS image, not on the data disk.
-- [Flatcar](https://www.flatcar.org/docs/latest/reference/developer-guides/sdk-disk-partitions/) splits it the same way with partitions: two for the system, replaced in turn, and one for data that an update does not touch.
-  Whole disks do that here, and each can be snapshotted, detached or replaced alone.
+- Boot, OS and data are whole disks, not partitions of one disk. Each can be snapshotted, detached or replaced alone.
 
 Both OS share `/data`. Going back does not undo what the other OS changed there. Take a snapshot first when an upgrade changes a database.
 The machine is down while it installs. Measured on a t3.small with one OS disk: 67 to 79 seconds from a running OS to SSM. A switch without an install is about 50 seconds, an estimate.
@@ -377,8 +374,8 @@ Later, only when the owner says so: a new AMI and one run on EC2.
 ## 15. The switch root: is it safe, and what can go wrong
 Checked on 2026-12-26 in the systemd source, in bug reports, by a second reviewer, and with 400 boots in QEMU. All of them reached the OS. On EC2 it ran on one `t3.small`. No machine has run for days under load yet.
 
-**It is the switch of an ordinary boot.** An ordinary initramfs also runs from RAM, mounts the disk, and lets PID 1 replace itself with the systemd on the disk. The kernel goes on running. Flatcar and Fedora CoreOS bring up the
-network in their initramfs and read their settings before the switch, at the first boot.
+**It is the switch of an ordinary boot.** An ordinary initramfs also runs from RAM, mounts the disk, and lets PID 1 replace itself with the systemd on the disk. The kernel goes on running. Fedora CoreOS brings up the
+network in its initramfs and reads its settings before the switch, at the first boot.
 
 **The faults found all happen during the boot.** No report was found of a machine that switched root and panicked hours or days later because of it. After the switch no process and no file of stage 1 is left. What stays for the life of
 the OS: the kernel and the command line of disk 0, and so SELinux off (`selinux=0`).
