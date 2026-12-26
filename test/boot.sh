@@ -175,7 +175,8 @@ clean() { sed 's/\x1b\[[0-9;]*m//g; s/\r//' "$log"; }
 on_disk0() { grep -q "/$1/" <<< "$(debugfs -R 'ls -p /' "$part" 2>/dev/null)"; }
 flag() { debugfs -R 'cat /stage0.true' "$part" 2>/dev/null; }
 
-probe() { clean | grep -ao "PROBE $1: .*" | tail -n 1 | sed "s/^PROBE $1: //"; }
+# A message of the kernel can end up on the same line of the serial port, as "[   16.075771] ...". It is cut off.
+probe() { clean | grep -ao "PROBE $1: .*" | tail -n 1 | sed "s/^PROBE $1: //; s/\[ *[0-9]*\.[0-9]*\] .*//"; }
 # check_probe <OS name> [net]: the probe ran in that OS, on the kernel that booted last (that of
 # stage 1 after a switch root), with PID 1 from disk 1, no failed unit, / read-write, and nothing
 # left of stage 1. With "net", the OS also has an address of its own DHCP client, and DNS answers.
