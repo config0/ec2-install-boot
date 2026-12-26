@@ -47,17 +47,21 @@ At each reboot: 1. `hold`? Stay, do nothing. 2. Install each disk that has `inst
 
 Everything else is an error:
 - E1 `boot/` has more than one file, or a file with another name.
-- E2 `boot/` names a disk that has no OS and no `install`. The status says which disks have an OS.
+- E2 `boot/` names a disk that has no OS and no `install`. The status says which disks have an OS. Without a status the utility says that it cannot tell, which is a warning.
 - E3 `install` is there, and the definition of that disk is broken, lacks an image, or names a script that does not exist.
-- E4 `boot/disk2` or `disk2/install` is there, and EC2 shows no volume at `/dev/sdc`.
-- E5 the folder of the instance has an object that is not in the convention.
+- E4 `boot/disk2` or `disk2/install` is there, and EC2 shows no volume at `/dev/sdc` or `/dev/xvdc`.
+- E5 the folder of the instance has an object that is not in the convention. The message has the `aws s3api delete-object` command for it.
+
+With `hold` the row is 1, and the errors are still reported.
 
 ## 3. Who enforces it
-S3 enforces nothing. The Go utility does, with one function that takes one machine and returns the row of the table or the errors.
+S3 enforces nothing. The Go utility does, with one function that takes one machine and returns the row of the table and the errors.
 `check`, `instance show`, `instance list`, the API and every command that writes use that same function.
-- A command that writes works out the result first. If that is an error it writes nothing, says which file is wrong and what to run, and exits 1.
-- `hold`, `clear-install` and `boot --disk 0` always write, because they only make a machine safer. They still print the errors that are left, and exit 1.
-- After the write it lists the folder again, reads it again, and runs the function on what S3 has now. An error is printed and the command exits 1. No reboot follows an error.
+- A command that writes works out the result first. When the write would add an error, it writes nothing, says which file is wrong and what to run, and exits 1.
+  An error that was there before does not stop the write, so that two mistakes can be repaired one after the other.
+- `hold`, `clear-install` and `boot --disk 0` always write, because they only make a machine safer.
+- After the write it lists and reads the folder again, not from its cache, and runs the function on what S3 has now. Each error that is there is printed with what to run, and the command exits 1.
+  No reboot follows an error, except that `hold --reboot` reboots, because hold wins over every error.
 - `definition set`, `script set` and `script delete` do this for the machines that use what they changed.
 - The machine does not trust the bucket either: with E1, or with E2 to E4 on a disk that it must install or boot, it stays in stage 0 and the status says why. It ignores E5.
 
@@ -70,7 +74,7 @@ S3 enforces nothing. The Go utility does, with one function that takes one machi
 | 3 | any other name, such as /dev/sdf | PERSISTENT | data, on /data as before. Never installed on |
 
 - Disk N is the disk with the label DISK N. If no disk has it: the blank disk with that EBS name (xvdb and xvdc count too). Never a disk with data and another label.
-- Without a readable EBS name, disk 1 may be the only blank disk, and disk 2 is found by its label only.
+- Without a readable EBS name, as in QEMU, disk 1 may be the only blank disk, and disk 2 is found by its label only. So the way from a blank /dev/sdc is unit-tested, and proven only on EC2.
 - The name inside Linux (`nvme1n1`) can differ. The README says so.
 
 ## 5. Disk 0 and GRUB
@@ -88,12 +92,14 @@ GRUB cannot read S3. The OS of a disk never starts before stage 1, which lives o
 
 ## 6. Stage 1
 It reads its disk from `eib.disk`, and then S3. It hands over to stage 0 when there is `hold`, any `install`, no `boot/` file, or a `boot/` that is not exactly its own disk.
-Otherwise it boots stage 2 from the disk with the label of its disk, by switchroot or kexec as before.
+Otherwise it boots stage 2 from the disk with the label of its disk, by switchroot or kexec as before. When it cannot, it writes the reason into `/stage0.true` and reboots, as before.
+A mistake in the definition of the other disk does not matter to it.
 
 ## 7. Stage 0
 ```
 ├─ hold                       stay, touch no disk
 ├─ error E1                   stay and say why
+├─ a reason in /stage0.true, and nothing to install     empty the flag, say the reason and stay once, as before
 ├─ for disk 1, then disk 2, if it has install
 │  ├─ its STAGE0_SCRIPTS, or the built-in install of that disk. EIB_DISK tells the scripts the number
 │  └─ the other disk is not touched. A failure stops here: stay and say why
@@ -102,16 +108,36 @@ Otherwise it boots stage 2 from the disk with the label of its disk, by switchro
 └─ start stage 1 of the disk in boot/. It has no complete install: stay and say so
 ```
 
+A script calls `boot.sh --built-in` as before. That call installs only the disk in `EIB_DISK`, or, with nothing to install, notes that the machine may leave.
+When the scripts of a disk end and its `install` is still there, stage 0 stays and says so, and the next disk is not installed.
+
 ## 8. Stage 0 starts stage 1 by kexec
 Stage 0 starts stage 1 with kexec in place of a reboot through GRUB, and `/stage0.true` stays on disk 0, empty. Stage 1 removes the flag after its checks, just before it
 starts stage 2. When a stage 1 hangs, an EC2 reboot ends in stage 0, so S3 still controls the machine and the other disk can be booted.
-It needs `kexec-tools` in stage 0 and the same kernel command line as `grub.cfg`, which a test compares.
+It needs `kexec-tools` in stage 0. The kernel command line is that of stage 0 itself (`/proc/cmdline`) without `BOOT_IMAGE=` and with `eib.disk=N`, so it has what `grub.cfg` has. A test compares the two.
 
 ## 9. The status
 `instances/<id>/status`: the first line as in the report before (`<time> <commit> <word>`), then `BOOT=`, `DISK1=` and `DISK2=`, then the last lines of the log.
-`BOOT` is the disk that stage 0 started last. `DISK1` and `DISK2` are the installed images, empty for none. With `hold` no disk is mounted, so stage 0 writes them as `unknown`,
-and the utility then says that it cannot tell instead of raising E2.
+`BOOT` is the disk that stage 0 started last. `DISK1` and `DISK2` are the installed images, empty for none. With `hold` no disk is mounted, so these three
+lines are taken over from the status before.
 `instance show` and `instance list` compare `boot/` with `BOOT` and say `in sync` or `needs a reboot`.
+
+## 9a. What the Go program gives the boot scripts
+This is the seam between the two. `self show` reads definitions only for a disk that has `install` or that `boot/` names, and never fails for a mistake in the bucket.
+The machine reads the three fixed keys in `boot/`, so it needs no right to list.
+```
+INSTANCE_ID=i-0abc123
+HOLD=yes|no               with yes, the lines below may be empty
+BOOT=disk0|disk1|disk2    disk0 when there is no file
+PROBLEM=                  E1: more than one file in boot/. Else empty
+DISK1_INSTALL=yes|no
+DISK1_BROKEN=             the lookup of this disk fails: neither install nor boot it
+DISK1_NO_IMAGE=           an image is missing: do not install it
+DISK1_STAGE0_SCRIPTS=     DISK1_STAGE2_SCRIPTS=  DISK1_STAGE1_IMAGE=  DISK1_STAGE2_IMAGE=  DISK1_TRANSITION=
+DISK2_...                 the same
+```
+`self status runs|stays|left [BOOT DISK1 DISK2]` writes the status. The three arguments are the values of the lines with these names, and can be empty. Without them the lines of the status before stay.
+`self report` is gone. `self get`, `self delete`, `lookup` and `export` stay as they are.
 
 ## 10. CLI
 ```
@@ -132,9 +158,11 @@ The machine is down while it installs. Measured on a t3.small with one OS disk: 
 
 ## 12. Order of the work
 1. ec2-memory-os: `grub.cfg` with the two disks, its test and README.
-2. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests with every row and every error.
+2. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests: all 64 combinations of hold, the files in `boot/` and the two `install` files give 32 times hold, 16 times a row from 2 to 13, and 16 times E1. E2 to E5 have their own tests.
 3. Stage 0 and stage 1: disks, `boot/`, kexec, the status. QEMU tests with the life cycle: install 1, install 2 beside it, switch, go back, both at once, a stage 1 that hangs.
 4. The CLI and the README.
 5. The API and the UI.
 6. New stage 1 images of Ubuntu and Rocky, whose README and tests use the new label.
+ec2-memory-os and this repository go together: this repository builds from the published images of ec2-memory-os, and the new `grub.cfg` does not work with the old stage 0. So the images of
+ec2-memory-os are built locally for the tests, and the two are merged one after the other when everything passes. Then the Ubuntu and Rocky images.
 Later, only when the owner says so: a new AMI and one run on EC2.
