@@ -409,7 +409,8 @@ func TestPollWorkflowWatchPingSameSecondBeforeStatus(t *testing.T) {
 	}
 	files := folders(entries)["i-1"]
 	files["status"] = statusAt
-	m, deferPending, err := workflowWatchMachine(ctx, a, "i-1", files)
+	listed, _ := entryForKey(entries, instanceFile("i-1", "status"))
+	m, deferPending, err := workflowWatchMachine(ctx, a, "i-1", files, listed)
 	if err != nil || deferPending {
 		t.Fatalf("read=%v defer=%v", err, deferPending)
 	}
@@ -532,6 +533,51 @@ func TestPollWorkflowWatchHandoverGapPending(t *testing.T) {
 	}
 	if r.Verdict != workflowWatchPending {
 		t.Fatalf("verdict %v", r.Verdict)
+	}
+}
+
+func TestPollWorkflowStatusSameSecondETagDefers(t *testing.T) {
+	w := newWorld(t)
+	w.aged("instances/i-1/boot/disk1", "", 6*time.Minute)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "", ""), 5*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	listN := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listN++
+			if listN == 2 {
+				w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), 5*time.Second)
+			}
+		}
+		if call == "s3:GetObject instances/i-1/status" {
+			w.aged("instances/i-1/status", statusBody(stays, "disk0", "img1", ""), 5*time.Second)
+		}
+		return 0, ""
+	}
+	r, err, out := pollCall(t, w, &workflowWatchContext{RequestAt: time.Now().Add(-8 * time.Minute), GoalDisk: 1}, true)
+	if err != nil || r.Verdict != workflowWatchPending || strings.Contains(out, "failed:") {
+		t.Fatalf("same-second status replacement must defer: %v %+v %q", err, r, out)
+	}
+}
+
+func TestPollWorkflowWatchGoalDisk2HandoffNoStarts(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 25 * time.Minute
+	boot2Ago := 11 * time.Minute
+	runsAgo := 12 * time.Minute
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"), runsAgo)
+	w.aged("instances/i-1/boot/disk2", "", boot2Ago)
+	req := time.Now().Add(-reqAgo)
+	fixed := &workflowWatchContext{RequestAt: req, GoalDisk: 2}
+	w.Instances["i-1"].Ping = time.Now().Add(-30 * time.Second)
+	after := time.Now()
+	r, err, out := roundCall(t, w, fixed, &workflowWatchProgress{}, &workflowWatchSeen{}, after)
+	if err != nil || r.Verdict != workflowWatchFailed || !strings.Contains(out, "failed:") {
+		t.Fatalf("continuous watch after handoff without starts: %v %+v %q", err, r, out)
+	}
+	r, err, _ = pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchFailed {
+		t.Fatalf("watch --once after handoff without starts: %v %+v", err, r)
 	}
 }
 

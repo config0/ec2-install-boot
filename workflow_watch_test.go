@@ -408,3 +408,34 @@ func TestInferWorkflowWatchAmbiguous(t *testing.T) {
 		t.Fatal("watch guessed a goal from two conflicting boot markers")
 	}
 }
+
+func TestEvaluateWorkflowWatchGoalDisk2HandoffNoStarts(t *testing.T) {
+	t.Parallel()
+	req := mustUTC(2026, 1, 2, 10, 0)
+	runsAt := mustUTC(2026, 1, 2, 10, 8)
+	boot2 := mustUTC(2026, 1, 2, 10, 9)
+	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 2}
+	evalAt := func(prog *workflowWatchProgress, at time.Time) workflowWatchResult {
+		files := map[string]time.Time{bootDisk2: boot2, "status": runsAt}
+		m := watchMachine(t, statusBodyAt(runsAt, runs, "disk0", "img1", "img2"), files)
+		ssm := at.Add(-time.Minute)
+		if ssm.Before(boot2) {
+			ssm = boot2.Add(30 * time.Second)
+		}
+		return evaluateWorkflowWatch("i-1", m, ssm, ctx, prog, at)
+	}
+	prog := &workflowWatchProgress{}
+	evalAt(prog, boot2.Add(2*time.Minute))
+	for ping := boot2.Add(3 * time.Minute); ping.Before(boot2.Add(workflowWatchHearTimeout)); ping = ping.Add(2 * time.Minute) {
+		if got := evalAt(prog, ping); got.Verdict != workflowWatchPending {
+			t.Fatalf("idle SSM at %v should stay pending: %+v", ping, got)
+		}
+	}
+	after := boot2.Add(workflowWatchHearTimeout + time.Second)
+	for i, prog := range []*workflowWatchProgress{prog, nil} {
+		got := evalAt(prog, after)
+		if got.Verdict != workflowWatchFailed || got.Reason == "" {
+			t.Fatalf("case %d: want 10 minute failure after boot/disk2: %+v", i, got)
+		}
+	}
+}

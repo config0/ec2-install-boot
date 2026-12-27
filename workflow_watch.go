@@ -78,6 +78,27 @@ func workflowBootRequestTime(files map[string]time.Time, req operatorRequest) (t
 	return best, true
 }
 
+// workflowWatchEffectiveOSBoot is when boot/ names the fixed goal OS after the operator request (section 11).
+func workflowWatchEffectiveOSBoot(ctx workflowWatchContext, m machine) (time.Time, bool) {
+	if ctx.GoalDisk <= 0 {
+		return time.Time{}, false
+	}
+	key := bootMark(ctx.GoalDisk)
+	t, ok := m.files[key]
+	return t, ok && !t.IsZero() && t.After(ctx.RequestAt)
+}
+
+// workflowWatchInstallActive is when the memory OS is still installing; only then may SSM extend the clock.
+func workflowWatchInstallActive(m machine, ctx workflowWatchContext) bool {
+	if ctx.Repair {
+		return false
+	}
+	if workflowWatchInstallDisk(m, ctx) != 0 {
+		return true
+	}
+	return ctx.GoalDisk == 0 && m.status.word == runs && m.files["status"].After(ctx.RequestAt)
+}
+
 // workflowWatchInstallDisk is which disk install marker is active (disk 1 wins when both are present).
 func workflowWatchInstallDisk(m machine, ctx workflowWatchContext) int {
 	if ctx.Repair {
@@ -145,15 +166,27 @@ func (p *workflowWatchProgress) observe(m machine, ssm time.Time, ctx workflowWa
 			p.lastHeard = at
 		}
 	}
-	// The old OS can keep pinging if a reboot never happened.
-	working := m.status.word == runs && m.files["status"].After(ctx.RequestAt)
-	if working && ssm.After(p.lastHeard) {
+	if workflowWatchInstallActive(m, ctx) && ssm.After(p.lastHeard) {
 		p.lastHeard = ssm
+	}
+	if boot, ok := workflowWatchEffectiveOSBoot(ctx, m); ok && !workflowWatchInstallActive(m, ctx) && boot.Before(p.lastHeard) {
+		p.lastHeard = boot
 	}
 }
 
-func (p *workflowWatchProgress) hearOverdue(now time.Time) (string, bool) {
-	if now.Sub(p.lastHeard) >= workflowWatchHearTimeout {
+func workflowWatchHearSince(p *workflowWatchProgress, ctx workflowWatchContext, m machine) time.Time {
+	since := p.lastHeard
+	if boot, ok := workflowWatchEffectiveOSBoot(ctx, m); ok && !workflowWatchInstallActive(m, ctx) {
+		since = boot
+		if t := m.files["status"]; t.After(since) {
+			since = t
+		}
+	}
+	return since
+}
+
+func (p *workflowWatchProgress) hearOverdue(now time.Time, ctx workflowWatchContext, m machine) (string, bool) {
+	if now.Sub(workflowWatchHearSince(p, ctx, m)) >= workflowWatchHearTimeout {
 		return "nothing heard for 10 minutes", true
 	}
 	return "", false
@@ -183,7 +216,7 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 	if reason, yes := workflowWatchInstallOverdue(m, ctx, now); yes {
 		return workflowWatchFail(id, m, reason)
 	}
-	if reason, yes := prog.hearOverdue(now); yes {
+	if reason, yes := prog.hearOverdue(now, ctx, m); yes {
 		return workflowWatchFail(id, m, reason)
 	}
 	return workflowWatchResult{Verdict: workflowWatchPending}
