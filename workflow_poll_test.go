@@ -279,6 +279,42 @@ func TestPollWorkflowWatchContextCancel(t *testing.T) {
 	}
 }
 
+func TestPollWorkflowStatusStaysDuringSSM(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 30 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), 10*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 1}
+	w.Fail = func(call string) (int, string) {
+		if call == "ssm:DescribeInstanceInformation" {
+			w.aged("instances/i-1/status", statusBody(stays, "disk0", "img1", ""), 30*time.Second)
+			w.Instances["i-1"].Ping = time.Now()
+		}
+		return 0, ""
+	}
+	r, err, out := pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchFailed {
+		t.Fatalf("memory OS stays written during SSM must fail watch: %v %+v %q", err, r, out)
+	}
+	if !strings.Contains(out, "failed:") {
+		t.Fatalf("output: %q", out)
+	}
+}
+
+func TestPollWorkflowWatchSameOSBootSuccess(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 30 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 1}
+	r, err, out := pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchDone {
+		t.Fatalf("same OS reboot success: %v %+v %q", err, r, out)
+	}
+}
+
 func TestPollWorkflowStatusReplacedBetweenListAndGet(t *testing.T) {
 	w := newWorld(t)
 	w.aged("instances/i-1/boot/disk1", "", 6*time.Minute)

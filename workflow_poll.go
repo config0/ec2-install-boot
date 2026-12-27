@@ -122,16 +122,17 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 		}
 		seen.request = watchCtx
 	}
-	m, err := workflowWatchMachine(ctx, fresh, id, files)
-	if err != nil {
-		return workflowWatchResult{}, err
-	}
-	c.printWorkflowWatchChanges(m, watchCtx, seen)
+	// Status must be read after SSM. Stage 1 can fail after writing starts and the memory OS can write stays while SSM answers.
 	pings, err := fresh.pings(ctx, id)
 	if err != nil {
 		return workflowWatchResult{}, err
 	}
 	ssm := pings[id].last
+	m, err := workflowWatchMachine(ctx, fresh, id, files)
+	if err != nil {
+		return workflowWatchResult{}, err
+	}
+	c.printWorkflowWatchChanges(m, watchCtx, seen)
 	r := evaluateWorkflowWatch(id, m, ssm, watchCtx, prog, now)
 	if r.Verdict == workflowWatchDone || r.Verdict == workflowWatchFailed {
 		c.sayWorkflowWatchFinish(r, m)
