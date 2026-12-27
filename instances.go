@@ -735,7 +735,9 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 			if err := c.checkSelectedInstallDisks(ctx, m, req.install, refuse); err != nil {
 				return fmt.Errorf("nothing was written: %w", err)
 			}
-			cautionsForInstall(m, req, func(why string) { cautions = append(cautions, m.label()+": "+why) })
+			for _, why := range operatorInstallWipeCautions(m, req.install, req.nextboot) {
+				cautions = append(cautions, m.label()+": "+why)
+			}
 		}
 	}
 	if refused != nil {
@@ -806,12 +808,6 @@ func installNextSentence(req operatorRequest) string {
 		return "the memory OS installs, then stays"
 	}
 	return fmt.Sprintf("the memory OS installs, then boots disk %d", req.nextboot)
-}
-
-func cautionsForInstall(m machine, req operatorRequest, caution func(string)) {
-	for _, reason := range operatorInstallWipeCautions(m, req.install, req.nextboot) {
-		caution(reason)
-	}
 }
 
 func forgetFileRank(name string) int {

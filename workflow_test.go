@@ -22,14 +22,6 @@ func testMachineRunning(t *testing.T) machine {
 
 func withStatus(m machine, body string) machine {
 	m.status = parseStatus([]byte(body))
-	if m.status.time != "" {
-		if t, err := time.Parse(time.RFC3339, m.status.time); err == nil {
-			if m.files == nil {
-				m.files = map[string]time.Time{}
-			}
-			m.files["status"] = t
-		}
-	}
 	return m
 }
 
@@ -664,8 +656,9 @@ func TestPlanWorkflowResumeInputImmutable(t *testing.T) {
 
 func machineStatusBootMismatch(t *testing.T, statusBoot, requestedBoot string) machine {
 	t.Helper()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
 	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, statusBoot, "one", "two")))
-	statusAt := m.files["status"]
+	m.files["status"] = statusAt
 	m.files[requestedBoot] = statusAt.Add(time.Hour)
 	return m
 }

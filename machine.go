@@ -187,12 +187,6 @@ func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, dis
 	return disk1, disk2, err
 }
 
-// definitionOfDisk is definitionOnDisk for callers that only need the name.
-func (a *account) definitionOfDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (string, error) {
-	d, err := a.definitionOnDisk(ctx, id, i, files, disk)
-	return d.name, err
-}
-
 // usesDefinition says if a live instance names the definition on disk 1 or on disk 2 when disk 2 counts.
 func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
 	d1, d2, err := a.definitionsOnDisks(ctx, m)
@@ -550,20 +544,8 @@ func installedDiskImage(m machine, disk int) string {
 	return m.status.disk2
 }
 
-func statusFileTime(m machine) time.Time {
-	if t := m.files["status"]; !t.IsZero() {
-		return t
-	}
-	if m.status.time != "" {
-		if t, err := time.Parse(time.RFC3339, m.status.time); err == nil {
-			return t
-		}
-	}
-	return time.Time{}
-}
-
 func bootNewerThanStatus(m machine) bool {
-	statusAt := statusFileTime(m)
+	statusAt := m.files["status"]
 	if statusAt.IsZero() {
 		return false
 	}
@@ -575,44 +557,59 @@ func bootNewerThanStatus(m machine) bool {
 	return false
 }
 
+func conflictingOSBoot(m machine) bool {
+	_, has1 := m.files[bootDisk1]
+	_, has2 := m.files[bootDisk2]
+	return has1 && has2
+}
+
 // runningOSEvidence is which OS is up from the machine the operator loaded (section 8), not a preview.
 type runningOSEvidence struct {
-	Disk    int  // 0 memory OS, 1 or 2 installed OS
+	Disk    int  // 0 memory OS, 1 or 2 installed OS when Certain
 	Certain bool // false when status is missing, invalid or disagrees with a newer boot/ marker
 }
 
+// operatorRunningOS is the single decision for implicit deploy target and wipe confirmation (sections 8 and 11).
 func operatorRunningOS(m machine) runningOSEvidence {
-	if m.status.word == "" {
+	if _, ok := m.files["hold"]; ok {
+		return runningOSEvidence{Disk: 0, Certain: true}
+	}
+	if conflictingOSBoot(m) {
 		return runningOSEvidence{}
 	}
 	req := requestedBoot(m)
-	stale := req != m.status.boot && bootNewerThanStatus(m)
-	if m.status.word == runs || m.status.word == stays {
-		if stale && (req == "disk1" || req == "disk2") {
+	switch m.status.word {
+	case runs, stays:
+		if bootNewerThanStatus(m) && (req == "disk1" || req == "disk2") {
 			return runningOSEvidence{}
 		}
-		return runningOSEvidence{Certain: true}
-	}
-	if m.status.word != starts {
-		return runningOSEvidence{}
-	}
-	if stale {
-		return runningOSEvidence{}
-	}
-	switch m.status.boot {
-	case "disk1":
-		return runningOSEvidence{Disk: 1, Certain: true}
-	case "disk2":
-		return runningOSEvidence{Disk: 2, Certain: true}
+		return runningOSEvidence{Disk: 0, Certain: true}
+	case starts:
+		if bootNewerThanStatus(m) && req != m.status.boot {
+			return runningOSEvidence{}
+		}
+		switch m.status.boot {
+		case "disk1":
+			return runningOSEvidence{Disk: 1, Certain: true}
+		case "disk2":
+			return runningOSEvidence{Disk: 2, Certain: true}
+		default:
+			return runningOSEvidence{Disk: 0, Certain: true}
+		}
+	case "":
+		if req == "disk1" || req == "disk2" {
+			return runningOSEvidence{}
+		}
+		return runningOSEvidence{Disk: 0, Certain: true}
 	default:
-		return runningOSEvidence{Certain: true}
+		return runningOSEvidence{}
 	}
 }
 
-func operatorOSMayRun(m machine) bool {
+func installMayWipeRunning(m machine, disk int) bool {
 	run := operatorRunningOS(m)
 	if run.Certain {
-		return run.Disk != 0
+		return run.Disk == disk
 	}
 	if m.status.word == "" {
 		switch requestedBoot(m) {
@@ -621,67 +618,51 @@ func operatorOSMayRun(m machine) bool {
 		}
 		return false
 	}
-	if bootNewerThanStatus(m) {
-		if diskHasInstalledOS(m, 1) || diskHasInstalledOS(m, 2) {
-			return true
-		}
-		switch requestedBoot(m) {
-		case "disk1", "disk2":
-			return true
-		}
-	}
-	return false
-}
-
-func operatorInstallDiskMayWipeRunning(m machine, disk int) bool {
-	run := operatorRunningOS(m)
-	if run.Certain && run.Disk == disk {
+	if diskHasInstalledOS(m, disk) {
 		return true
 	}
-	if m.status.word == "" && requestedBoot(m) == fmt.Sprintf("disk%d", disk) {
+	if bootNewerThanStatus(m) && requestedBoot(m) == fmt.Sprintf("disk%d", disk) {
 		return true
-	}
-	if !run.Certain {
-		if diskHasInstalledOS(m, disk) {
-			return true
-		}
-		if bootNewerThanStatus(m) && requestedBoot(m) == fmt.Sprintf("disk%d", disk) {
-			return true
-		}
 	}
 	return false
 }
 
 // operatorInstallWipeCautions is why setup, deploy and instance install need --yes before they wipe (sections 10–11).
 func operatorInstallWipeCautions(m machine, installMask int, nextboot int) []string {
+	run := operatorRunningOS(m)
 	var reasons []string
 	for _, disk := range []int{1, 2} {
-		if installMask&(1<<(disk-1)) == 0 {
+		if installMask&(1<<(disk-1)) == 0 || !installMayWipeRunning(m, disk) {
 			continue
 		}
-		if !operatorInstallDiskMayWipeRunning(m, disk) {
-			continue
-		}
-		run := operatorRunningOS(m)
 		if run.Certain && run.Disk == disk {
 			reasons = append(reasons, fmt.Sprintf("disk %d runs now, and the install wipes it", disk))
 		} else {
 			reasons = append(reasons, fmt.Sprintf("disk %d may run now, and the install wipes it", disk))
 		}
 	}
-	if nextboot == 0 && operatorOSMayRun(m) {
-		reasons = append(reasons, "no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
+	if nextboot == 0 {
+		mayRun := run.Certain && run.Disk != 0
+		if !run.Certain {
+			if m.status.word == "" {
+				switch requestedBoot(m) {
+				case "disk1", "disk2":
+					mayRun = true
+				}
+			} else if diskHasInstalledOS(m, 1) || diskHasInstalledOS(m, 2) {
+				mayRun = true
+			} else if bootNewerThanStatus(m) {
+				switch requestedBoot(m) {
+				case "disk1", "disk2":
+					mayRun = true
+				}
+			}
+		}
+		if mayRun {
+			reasons = append(reasons, "no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
+		}
 	}
 	return reasons
-}
-
-// runningOSDisk is 1 or 2 when the running OS is known (section 8). Else 0.
-func (m machine) runningOSDisk() int {
-	run := operatorRunningOS(m)
-	if run.Certain {
-		return run.Disk
-	}
-	return 0
 }
 
 func pendingNextboot(m machine) string {

@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 )
@@ -78,10 +77,6 @@ func deployImplicitRefusal(id string) string {
 	return fmt.Sprintf("pick a disk: %s or %s", workflowDeployAdvice(id, 1), workflowDeployAdvice(id, 2))
 }
 
-func deployWipeConfirmReasons(m machine, installDisk, nextboot int) []string {
-	return operatorInstallWipeCautions(m, 1<<(installDisk-1), nextboot)
-}
-
 func resolveDeployInstallDisk(m machine, explicit int) (disk int, refusal string) {
 	if explicit != 0 {
 		if explicit < 1 || explicit > 2 {
@@ -128,10 +123,7 @@ func setupWipeConfirmReasons(m machine, mask int) []string {
 		if mask&(1<<(disk-1)) == 0 || !diskHasInstalledOS(m, disk) {
 			continue
 		}
-		line := fmt.Sprintf("disk %d has %s", disk, installedDiskImage(m, disk))
-		if !slices.Contains(reasons, line) {
-			reasons = append(reasons, line)
-		}
+		reasons = appendUnique(reasons, fmt.Sprintf("disk %d has %s", disk, installedDiskImage(m, disk)))
 	}
 	return reasons
 }
@@ -224,7 +216,7 @@ func planWorkflowDeploy(ctx context.Context, m machine, in workflowDeployInput, 
 	if plan.Refusal != "" {
 		return plan
 	}
-	plan.ConfirmReasons = deployWipeConfirmReasons(m, installDisk, nextboot)
+	plan.ConfirmReasons = operatorInstallWipeCautions(m, 1<<(installDisk-1), nextboot)
 	plan.confirm(m, in.Yes)
 	return plan
 }
