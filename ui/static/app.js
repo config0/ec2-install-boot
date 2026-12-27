@@ -122,9 +122,9 @@ function ask({ title, parts = [], ok, danger, reboot }) {
 /* ---------- the states of a machine, from what the API says ---------- */
 const GROUPS = { up: 'In stage 2', moving: 'Moving', parked: 'In stage 0', needs: 'Need you', off: 'Stopped' };
 
-const errorsOf = m => [].concat(m.ERRORS || m.PROBLEM || []).filter(Boolean);
+const errorsOf = m => [].concat(m.ERRORS || []).filter(Boolean);
 const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
-const problemsOf = errorsOf;
+const definitionProblems = doc => (doc.PROBLEM || '').split('; ').filter(Boolean);
 
 const definitionsOf = m => [m.DISK1_DEFINITION, m.DISK2_DEFINITION].filter(Boolean);
 const diskBootName = b => ({ disk0: 'memory OS', disk1: 'disk 1', disk2: 'disk 2', unknown: 'unknown' }[b] || b || 'unknown');
@@ -164,23 +164,24 @@ function issueLines(m) {
   return kids.length ? kids : faint('none');
 }
 
-// rebooted is when this page last rebooted a machine, by id.
-const rebooted = {};
-
 // EC2 shows a terminated instance for about an hour and then forgets it. Both are gone, and both have a folder to forget.
 const isGone = m => m.EC2_STATE === 'gone' || m.EC2_STATE === 'terminated';
+
+// holdActive is true when hold already runs in the memory OS and S3 matches (section 8).
+const holdActive = m => m.HOLD && m.CURRENT_BOOT === 'disk0' && m.STATUS === 'stays' && m.SYNC === 'in sync';
 
 function stateOf(m) {
   const errs = errorsOf(m);
   let s;
   if (m.EC2_STATE !== 'running') s = [isGone(m) ? 'Gone' : 'Stopped', 'off', null];
-  else if (m.HOLD) s = ['Holding', 'parked', [20, 4]];
+  else if (m.HOLD) s = holdActive(m) ? ['Holding', 'parked', [20, 4]] : ['Queued', 'parked', [20, 4]];
   else if (errs.length || m.STATE === 0) s = ['Need you', 'needs', null];
   else if (osUp(m)) s = [m.CURRENT_BOOT === 'disk2' ? 'OS 2' : 'OS 1', 'up', [31, 12]];
-  else if (m.STATUS === 'starts') s = ['Starting OS', 'moving', [20, 4]];
-  else if (m.STATUS === 'runs') s = [(m.DISK1_INSTALL || m.DISK2_INSTALL) ? 'Installing' : 'Memory OS runs', 'moving', [20, 4]];
-  else if (m.STATUS === 'stays') s = m.SYNC === 'needs a reboot' ? ['Moving', 'moving', [20, 4]] : ['Stays in memory OS', 'needs', [20, 4]];
-  else if (m.SYNC === 'needs a reboot') s = ['Moving', 'moving', [9, 12]];
+  else if (m.STATUS === 'starts') {
+    s = pendingRequest(m) && m.SYNC === 'needs a reboot' ? ['Queued', 'parked', [9, 12]] : ['Starting OS', 'moving', [20, 4]];
+  } else if (m.STATUS === 'runs') s = [(m.DISK1_INSTALL || m.DISK2_INSTALL) ? 'Installing' : 'Memory OS runs', 'moving', [20, 4]];
+  else if (m.STATUS === 'stays') s = ['Stays in memory OS', 'needs', [20, 4]];
+  else if (pendingRequest(m)) s = ['Queued', 'parked', [9, 12]];
   else s = ['No status', 'parked', null];
   if (s[1] !== 'off' && errs.length) s[1] = 'needs';
   return { label: s[0], group: s[1], lamp: s[2] };
@@ -370,9 +371,7 @@ async function send(verb, ids, opts, yes, who) {
   if (opts.disk != null && opts.disk !== '') body.disk = String(opts.disk);
   if (opts.boot) body.boot = String(opts.boot);
   try {
-    const sentAt = Date.now();
     const r = await api('POST', 'instances/' + verb, body);
-    if (reboot) for (const id of ids) rebooted[id] = sentAt;
     toast(r.output);
     return { done: true, reboot };
   } catch (e) {
@@ -753,7 +752,6 @@ async function runWorkflow(page, m, verb) {
     const mine = generation;
     const r = await sendWorkflow(verb, id, opts, false, who);
     if (!r?.done || mine !== generation) return;
-    if (running) rebooted[id] = Date.now();
     try {
       await api('GET', 'instances/' + id);
     } catch (e) {
@@ -823,7 +821,8 @@ function workflowSection(m, definitions, page, diskOpts) {
 /* ---------- Machine ---------- */
 let watching = null;
 const moving = m => stateOf(m).group === 'moving';
-const MACHINE_SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
+const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
+const MACHINE_SETTING_KEYS = SETTING_KEYS;
 const disk2Active = m => m.DISK2_DEFINITION != null;
 
 function statusLogLines(m) {
@@ -836,16 +835,22 @@ function statusWatchKey(m) {
   return [m.STATUS, m.STATUS_SINCE, m.STATUS_COMMIT, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT, m.HOLD, m.DISK1_INSTALL, m.DISK2_INSTALL].join('\n');
 }
 
-function nextBootSentence(m) {
-  if (m.HOLD) return 'The memory OS stays (hold).';
-  if (m.DISK1_INSTALL || m.DISK2_INSTALL) {
-    if (m.NEXTBOOT === 'disk1') return 'The memory OS installs, then boots disk 1.';
-    if (m.NEXTBOOT === 'disk2') return 'The memory OS installs, then boots disk 2.';
-    return 'The memory OS installs, then stays in the memory OS.';
-  }
-  if (m.REQUESTED_BOOT === 'disk1') return 'Boots disk 1.';
-  if (m.REQUESTED_BOOT === 'disk2') return 'Boots disk 2.';
-  return 'Stays in the memory OS.';
+function nextBootFacts(m) {
+  const line = (fact, value) => h('tr', {}, h('th', { scope: 'row' }, fact), h('td', { class: 'wide full', 'data-l': 'Value' }, value));
+  const sync = !m.SYNC ? faint('unknown')
+    : m.SYNC === 'needs a reboot' ? h('span', {}, m.SYNC, ' ', faint('(reboot to apply S3))'))
+    : m.SYNC;
+  const install = (n, on) => line(`Disk ${n} install`, on ? h('span', {}, 'queued ', faint(agoText(m[`DISK${n}_INSTALL_SINCE`]))) : faint('not queued'));
+  const errs = errorsOf(m);
+  return h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, 'What S3 asks for on the next boot'),
+    h('tbody', {},
+      line('Requested boot', h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0'))),
+      line('Hold', m.HOLD ? h('span', {}, 'yes ', faint(agoText(m.HOLD_SINCE))) : faint('no')),
+      install(1, m.DISK1_INSTALL),
+      disk2Active(m) ? install(2, m.DISK2_INSTALL) : null,
+      line('Next boot after install', m.NEXTBOOT ? h('span', { class: 'mono' }, diskBootName(m.NEXTBOOT)) : faint('none')),
+      line('Sync with status', sync),
+      errs.length ? line('Bucket errors', h('span', { class: 'lines' }, errs.join('\n'))) : null));
 }
 
 // actThenRoute does an action on machines of a list, and reads the page again. An answer that comes after the
@@ -956,7 +961,7 @@ function actThenWatch(page, verb, m) {
 
 function paintMachine(page, m, watchState) {
   const id = m.INSTANCE_ID;
-  const problems = problemsOf(m);
+  if (page.formSync) for (const fn of page.formSync) fn(m);
   const button = (verb, text, cls = '', disabled = false) => actionButton({ class: 'btn ' + cls, disabled, onclick: () => actThenWatch(page, verb, m) }, text);
   const running = m.EC2_STATE === 'running';
   const banner = watchState === 'reading' ? note('info', 'clock', 'Reading again every 3 seconds, until the machine has settled. It stops after 5 minutes.')
@@ -1023,7 +1028,7 @@ function paintMachine(page, m, watchState) {
           factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, last ping ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
           factRow('Instance', m.EC2_STATE, 'EC2'),
           factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so default applies', 'EC2')))),
-    h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), h('p', {}, nextBootSentence(m))),
+    h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), nextBootFacts(m)),
     !isGone(m) ? workflowSection(m, page.definitions || [], page, [
       { value: '', text: 'Choose disk' },
       { value: '0', text: 'Memory OS' },
@@ -1071,7 +1076,8 @@ function report(m, state) {
 
 // valuesForms builds one editable form per OS disk. PUT sends only keys that changed for that disk.
 function valuesForms(m, definitions, page) {
-  return [1, 2].filter(d => d === 1 || disk2Active(m)).map(d => valuesForm(m, definitions, disk, page));
+  page.formSync = [];
+  return [1, 2].filter(d => d === 1 || disk2Active(m)).map(d => valuesForm(m, definitions, d, page));
 }
 
 function valuesForm(m, definitions, disk, page) {
@@ -1090,11 +1096,31 @@ function valuesForm(m, definitions, disk, page) {
     inputs[k] = input;
     return h('div', { class: 'field' }, h('label', { for: idOf(k) }, k), input);
   };
-  const def = h('select', { id: idOf('DEFINITION') },
-    h('option', { value: '' }, m[prefix + 'DEFINITION'] ? `no change (now ${m[prefix + 'DEFINITION']})` : 'no change'),
-    h('option', { value: '-' }, 'remove its own definition file'),
-    definitions.map(n => h('option', { value: n }, n)));
+  const def = h('select', { id: idOf('DEFINITION') });
+  const paintDefOpts = fresh => {
+    const cur = fresh[prefix + 'DEFINITION'];
+    def.replaceChildren(
+      h('option', { value: '' }, cur ? `no change (now ${cur})` : 'no change'),
+      h('option', { value: '-' }, 'remove its own definition file'),
+      definitions.map(n => h('option', { value: n }, n)));
+    def.value = '';
+  };
+  paintDefOpts(m);
   const result = h('div');
+  const syncFromMachine = (fresh, saved) => {
+    for (const k of keys) {
+      const resolved = fresh[prefix + k] || '';
+      const baseline = fresh[prefix + k + '_FROM'] === own ? (fresh[prefix + k] || '') : '';
+      const dirty = !saved && inputs[k].value.trim() !== first[k];
+      if (saved || !dirty) {
+        first[k] = baseline;
+        inputs[k].value = baseline;
+      }
+      inputs[k].placeholder = resolved || 'not set';
+    }
+    if (saved) paintDefOpts(fresh);
+  };
+  page.formSync.push(syncFromMachine);
   const save = async () => {
     const changed = {};
     for (const k of keys) if (inputs[k].value.trim() !== first[k]) changed[k] = inputs[k].value.trim();
@@ -1105,7 +1131,12 @@ function valuesForm(m, definitions, disk, page) {
     try {
       const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], disk: String(disk), keys: changed });
       toast(r.output);
-      if (mine === generation) await refreshMachinePage(page, m.INSTANCE_ID);
+      if (mine === generation) {
+        const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
+        syncFromMachine(fresh, true);
+        read();
+        paintMachine(page, fresh, watching ? watching.state : null);
+      }
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       result.replaceChildren(errorNote(e));
@@ -1119,14 +1150,13 @@ function valuesForm(m, definitions, disk, page) {
 }
 
 /* ---------- Definitions ---------- */
-const KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'];
 
 async function definitionsPage() {
   const [names, rows] = await Promise.all([api('GET', 'definitions'), api('GET', 'instances')]);
   const docs = await Promise.all(names.map(n => api('GET', 'definitions/' + n)));
   setCount('definitions', names.length);
   const card = (name, doc) => {
-    const users = rows.filter(m => m.DEFINITION === name);
+    const users = rows.filter(m => definitionsOf(m).includes(name));
     const scripts = k => (doc[k + '_ORDER'] || '').split(',').filter(Boolean);
     const kv = (t, v) => [h('dt', {}, t), h('dd', {}, v)];
     return h('li', { class: 'card' }, h('h2', {}, link('#/definitions/' + name, name), h('small', {}, (name === 'default' ? 'the fallback, ' : '') + plural(users.length, 'machine'))),
@@ -1135,8 +1165,9 @@ async function definitionsPage() {
         kv('Stage 2', doc.STAGE2_IMAGE ? h('span', { class: 'mono', title: doc.STAGE2_IMAGE }, shortImage(doc.STAGE2_IMAGE)) : faint('none')),
         kv('Transition', doc.TRANSITION || faint('switchroot')),
         kv('Stage 0 runs', scripts('STAGE0_SCRIPTS').join(', ') || faint('no script')),
-        kv('Stage 2 gets', scripts('STAGE2_SCRIPTS').join(', ') || faint('no script'))),
-      problemsOf(doc).map(p => h('span', { class: 'tag warn lines' }, p)),
+        kv('Stage 2 gets', scripts('STAGE2_SCRIPTS').join(', ') || faint('no script')),
+        kv('Kernel options', doc.KERNEL_OPTIONS ? h('span', { class: 'mono' }, doc.KERNEL_OPTIONS) : faint('none'))),
+      definitionProblems(doc).map(p => h('span', { class: 'tag warn lines' }, p)),
       h('div', { class: 'btns' }, link('#/definitions/' + name, 'Open', 'btn sm')));
   };
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Definitions'),
@@ -1160,7 +1191,7 @@ function definitionForm(doc, file, scripts) {
     h('span', {}, v || 'Not set', h('span', { class: 'sub' },
       { '': 'The machine uses what default says, and switchroot when nothing does.', switchroot: 'Stage 2 runs on the kernel of stage 1.', kexec: 'Stage 1 starts the kernel of stage 2.' }[v]))));
   const picks = {};
-  const start = { STAGE1_IMAGE: mine('STAGE1_IMAGE'), STAGE2_IMAGE: mine('STAGE2_IMAGE'), TRANSITION: mine('TRANSITION') };
+  const start = Object.fromEntries(SETTING_KEYS.map(k => [k, k === 'STAGE0_SCRIPTS' || k === 'STAGE2_SCRIPTS' ? '' : mine(k)]));
   const picker = (k, title) => {
     const named = mine(k).split(',').filter(Boolean);
     const all = [...new Set([...scripts, ...named])].sort();
@@ -1179,8 +1210,8 @@ function definitionForm(doc, file, scripts) {
       inherited(k) !== 'not set' ? h('span', { class: 'sub' }, 'Without a choice here: ' + inherited(k)) : null);
   };
   const node = h('div', { class: 'form' },
-    h('section', { class: 'sec', id: 's-images' }, h('h2', {}, 'Images'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install.'),
-      h('div', { class: 'stack' }, image('STAGE1_IMAGE', 'Stage 1 image'), image('STAGE2_IMAGE', 'Stage 2 image'))),
+    h('section', { class: 'sec', id: 's-images' }, h('h2', {}, 'Images and kernel options'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install.'),
+      h('div', { class: 'stack' }, image('STAGE1_IMAGE', 'Stage 1 image'), image('STAGE2_IMAGE', 'Stage 2 image'), image('KERNEL_OPTIONS', 'Kernel options'))),
     h('section', { class: 'sec', id: 's-transition' }, h('h2', {}, 'Transition'), h('p', {}, 'How stage 1 enters stage 2. A change counts at the next reboot of every machine here.'),
       h('fieldset', { class: 'radio' }, h('legend', { class: 'sr' }, 'Transition'), radios)),
     h('section', { class: 'sec', id: 's-scripts' }, h('h2', {}, 'Scripts'),
@@ -1188,7 +1219,7 @@ function definitionForm(doc, file, scripts) {
       h('div', { class: 'stack' }, picker('STAGE0_SCRIPTS', 'Stage 0 scripts'), picker('STAGE2_SCRIPTS', 'Stage 2 scripts'))));
   const keys = () => {
     const out = {};
-    for (const k of ['STAGE1_IMAGE', 'STAGE2_IMAGE']) out[k] = text[k].value.trim();
+    for (const k of ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'KERNEL_OPTIONS']) out[k] = text[k].value.trim();
     out.TRANSITION = $('input[name=TRANSITION]:checked', node).value;
     for (const k of ['STAGE0_SCRIPTS', 'STAGE2_SCRIPTS']) out[k] = picks[k].filter(b => b.checked).map(b => b.value).join(',');
     return Object.fromEntries(Object.entries(out).filter(([k, v]) => v !== start[k]));
@@ -1198,7 +1229,7 @@ function definitionForm(doc, file, scripts) {
 
 async function definitionPage(name) {
   const [first, scripts, rows] = await Promise.all([api('GET', 'definitions/' + name), api('GET', 'scripts'), api('GET', 'instances')]);
-  const users = rows.filter(m => m.DEFINITION === name);
+  const users = rows.filter(m => definitionsOf(m).includes(name));
   const file = `definitions/${name}/definition.env`;
   let doc;
   let form;
@@ -1209,7 +1240,7 @@ async function definitionPage(name) {
   const draw = fresh => {
     doc = fresh;
     form = definitionForm(doc, file, scripts);
-    notes.replaceChildren(...problemsOf(doc).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))), ...(doc.WARNING ? [note('warn', 'warn', h('span', { class: 'lines' }, doc.WARNING))] : []));
+    notes.replaceChildren(...definitionProblems(doc).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))), ...(doc.WARNING ? [note('warn', 'warn', h('span', { class: 'lines' }, doc.WARNING))] : []));
     formBox.replaceChildren(form.node,
       h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the definition')), result);
   };
