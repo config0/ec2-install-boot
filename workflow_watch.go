@@ -191,10 +191,8 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 	}
 	statusAt := m.files["status"]
 	bootFloor := ctx.RequestAt
-	if ctx.GoalDisk > 0 {
-		if t, ok := workflowWatchGoalBootAfterRequest(ctx, m); ok && t.After(bootFloor) {
-			bootFloor = t
-		}
+	if t, ok := workflowWatchGoalBootAfterRequest(ctx, m); ok {
+		bootFloor = t
 	}
 	if statusAt.After(bootFloor) {
 		if m.status.word == stays {

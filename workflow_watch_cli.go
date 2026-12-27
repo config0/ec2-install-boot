@@ -37,10 +37,7 @@ func workflowWatchCLIResult(once bool, r workflowWatchResult, err error) error {
 	case workflowWatchFailed:
 		return workflowWatchExit{code: 1}
 	case workflowWatchPending:
-		if once {
-			return workflowWatchExit{code: 3}
-		}
-		return fmt.Errorf("workflow watch ended before the machine finished")
+		return workflowWatchExit{code: 3}
 	default:
 		return fmt.Errorf("workflow watch: unknown verdict %d", r.Verdict)
 	}
