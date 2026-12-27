@@ -243,3 +243,179 @@ func TestPlanWorkflowSetupRunningOSWipe(t *testing.T) {
 		t.Fatalf("want running wipe caution, got %q", plan.Refusal)
 	}
 }
+
+func TestPlanWorkflowDeployExplicitDisk(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") {
+		t.Fatalf("want running wipe confirm, got %q", plan.Refusal)
+	}
+	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Yes: true}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("with yes: %s", plan.Refusal)
+	}
+	if plan.Request.install != 1 || plan.Request.nextboot != 1 || plan.Request.boot != 0 {
+		t.Fatalf("request=%+v", plan.Request)
+	}
+	if plan.ExpectedGoalDisk != 1 {
+		t.Fatalf("goal=%d", plan.ExpectedGoalDisk)
+	}
+}
+
+func TestPlanWorkflowDeployImplicitInactive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "one", "two")))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("implicit inactive disk: %s", plan.Refusal)
+	}
+	if plan.Request.install != 2 {
+		t.Fatalf("install mask=%d", plan.Request.install)
+	}
+	if plan.Request.nextboot != 2 {
+		t.Fatalf("nextboot=%d", plan.Request.nextboot)
+	}
+}
+
+func TestPlanWorkflowDeployImplicitOneDisk(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(runs, "disk0", "", ""))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("one disk implicit: %s", plan.Refusal)
+	}
+	if plan.Request.install != 1 {
+		t.Fatalf("install=%d", plan.Request.install)
+	}
+}
+
+func TestPlanWorkflowDeployImplicitAmbiguous(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(runs, "disk0", "a", "b")))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "--disk 1") || !strings.Contains(plan.Refusal, "--disk 2") {
+		t.Fatalf("want both deploy commands, got %q", plan.Refusal)
+	}
+
+	m = withDisk2(testMachineRunning(t))
+	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "--disk 1") {
+		t.Fatalf("unknown status: %q", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployBootOtherDisk(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk2", "one", "two")))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Boot: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("deploy disk1 boot2: %s", plan.Refusal)
+	}
+	if plan.Request.install != 1 || plan.Request.nextboot != 2 || plan.ExpectedGoalDisk != 2 {
+		t.Fatalf("request=%+v goal=%d", plan.Request, plan.ExpectedGoalDisk)
+	}
+}
+
+func TestPlanWorkflowDeployInactiveOverwriteNoYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "one", "two")))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("inactive overwrite should not need yes: %s", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployDisk2Absent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "create-volume") || !strings.Contains(plan.Refusal, "/dev/sdc") {
+		t.Fatalf("want attach advice, got %q", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployStopped(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.state = "stopped"
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Yes: true}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "start-instances") {
+		t.Fatalf("want start advice, got %q", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployInterruptInstall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{"boot/disk0": time.Now(), "disk1/install": time.Now()}
+	m.status = parseStatus([]byte(statusBody(runs, "disk0", "", "")))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "installing") {
+		t.Fatalf("want install interrupt confirm, got %q", plan.Refusal)
+	}
+	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Yes: true}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("with yes: %s", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployBrokenDiskYesNoOverride(t *testing.T) {
+	a := workflowTestAccount()
+	a.objects[ownDisk1] = object{data: []byte("bad line\n"), found: true}
+	m := testMachineRunning(t)
+
+	plan := planWorkflowDeploy(context.Background(), m, workflowDeployInput{Disk: 1, Yes: true}, a.evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, ownDisk1) {
+		t.Fatalf("broken settings must block deploy even with --yes: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowDeployReplacesHold(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{"hold": time.Now(), "boot/disk1": time.Now(), bootDisk2: time.Now()}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Yes: true}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("held+broken: %s", plan.Refusal)
+	}
+	if plan.Request.install != 1 || plan.Request.nextboot != 1 {
+		t.Fatalf("request=%+v", plan.Request)
+	}
+}
+
+func TestPlanWorkflowDeployKnownEmptyBoot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(runs, "disk0", "", ""))
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Boot: 1}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("empty disk install: %s", plan.Refusal)
+	}
+	m = withDisk2(m)
+	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Boot: 2, Yes: true}, workflowTestAccount().evaluateOperator)
+	if !strings.Contains(plan.Refusal, "disk 2, which has no installed OS") || len(plan.ConfirmReasons) > 0 {
+		t.Fatalf("installing disk 1 cannot make an empty disk 2 bootable: %+v", plan)
+	}
+}

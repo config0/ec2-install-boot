@@ -19,6 +19,13 @@ type workflowBootInput struct {
 	Yes  bool
 }
 
+// workflowDeployInput is what the operator passes to workflow deploy. Zero Disk or Boot means omitted.
+type workflowDeployInput struct {
+	Disk int
+	Boot int
+	Yes  bool
+}
+
 // workflowPlan is the outcome of planning setup or boot before any S3 write or reboot.
 type workflowPlan struct {
 	Request          operatorRequest
@@ -57,6 +64,42 @@ func memoryOSInstallRunning(m machine) bool {
 
 func workflowDeployAdvice(id string, disk int) string {
 	return fmt.Sprintf("ec2-install-boot workflow deploy %s --disk %d", id, disk)
+}
+
+func workflowDisk2AttachAdvice(id string) string {
+	return fmt.Sprintf("aws ec2 create-volume --availability-zone AVAILABILITY_ZONE --size SIZE_GB\n"+
+		"aws ec2 attach-volume --volume-id vol-XXXXXXXX --instance-id %s --device /dev/sdc", id)
+}
+
+func deployImplicitRefusal(id string) string {
+	return fmt.Sprintf("pick a disk: %s or %s", workflowDeployAdvice(id, 1), workflowDeployAdvice(id, 2))
+}
+
+func deployWipeConfirmReasons(m machine, installDisk int) []string {
+	if m.runningOSDisk() == installDisk {
+		return []string{fmt.Sprintf("disk %d runs now, and the install wipes it", installDisk)}
+	}
+	return nil
+}
+
+func resolveDeployInstallDisk(m machine, explicit int) (disk int, refusal string) {
+	if explicit != 0 {
+		if explicit < 1 || explicit > 2 {
+			return 0, fmt.Sprintf("disk must be 1 or 2, not %d", explicit)
+		}
+		return explicit, ""
+	}
+	if !disk2Attached(m.instance) {
+		return 1, ""
+	}
+	switch m.runningOSDisk() {
+	case 1:
+		return 2, ""
+	case 2:
+		return 1, ""
+	default:
+		return 0, deployImplicitRefusal(m.id)
+	}
 }
 
 func workflowMustBeRunning(m machine) string {
@@ -156,5 +199,35 @@ func planWorkflowBoot(ctx context.Context, m machine, in workflowBootInput, vali
 	if plan.Refusal == "" {
 		plan.confirm(m, in.Yes)
 	}
+	return plan
+}
+
+// planWorkflowDeploy plans install on one OS disk, then boot nextboot disk (section 11).
+func planWorkflowDeploy(ctx context.Context, m machine, in workflowDeployInput, validate workflowRequestValidator) workflowPlan {
+	if why := workflowMustBeRunning(m); why != "" {
+		return workflowPlan{Refusal: why}
+	}
+	installDisk, refusal := resolveDeployInstallDisk(m, in.Disk)
+	if refusal != "" {
+		return workflowPlan{Refusal: refusal}
+	}
+	if installDisk == 2 && !disk2Attached(m.instance) {
+		return workflowPlan{Refusal: "disk 2 is not attached. Use the same availability zone as the instance and the new volume ID.\n" + workflowDisk2AttachAdvice(m.id) +
+			"\nthen run " + workflowDeployAdvice(m.id, 2)}
+	}
+	nextboot := installDisk
+	if in.Boot != 0 {
+		if in.Boot < 1 || in.Boot > 2 {
+			return workflowPlan{Refusal: fmt.Sprintf("boot must be 1 or 2, not %d", in.Boot)}
+		}
+		nextboot = in.Boot
+	}
+	req := operatorRequest{boot: 0, install: 1 << (installDisk - 1), nextboot: nextboot}
+	plan := planReplacement(ctx, m, req, nextboot, validate)
+	if plan.Refusal != "" {
+		return plan
+	}
+	plan.ConfirmReasons = deployWipeConfirmReasons(m, installDisk)
+	plan.confirm(m, in.Yes)
 	return plan
 }
