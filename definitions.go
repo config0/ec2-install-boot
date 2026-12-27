@@ -96,14 +96,6 @@ func (c *call) checkKeys(ctx context.Context, given map[string]string) error {
 // scriptKeys are the keys that list scripts.
 var scriptKeys = []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS"}
 
-// definitionKeyWhen is when a change of key in a definition reaches each instance that uses it.
-func definitionKeyWhen(key string) string {
-	if key == "KERNEL_OPTIONS" {
-		return "when the memory OS next selects the disk"
-	}
-	return "the next install"
-}
-
 // scriptsOf returns the names in a list of scripts in the order in which the scripts run: in byte order, each one once.
 func scriptsOf(list string) ([]string, error) {
 	if list == "" {
@@ -214,7 +206,11 @@ func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) erro
 	}
 	for _, change := range e.changes {
 		key, _, _ := strings.Cut(change, " ")
-		c.say("%s: %s, from %s of each instance that uses it", c.args[0], change, definitionKeyWhen(key))
+		if key == "KERNEL_OPTIONS" {
+			c.say("%s: %s. Each instance that uses it gets this when the memory OS next selects the disk.", c.args[0], change)
+		} else {
+			c.say("%s: %s. Each instance that uses it gets this at the next install.", c.args[0], change)
+		}
 	}
 	w, err := c.lookupKeys(ctx, e.key, "")
 	for _, p := range append(w.mistakes(), present(mixedPair(w.found))...) {
@@ -351,6 +347,7 @@ func uploadScript(ctx context.Context, c *call, script string, data []byte, labe
 	}
 	c.say("%s: written to %s. It is named by: %s", script, key, cmp.Or(strings.Join(users, ", "), "no file"))
 	c.say("%s: the memory OS uses the new script at the next install of each disk that names it", script)
+	c.say("%s: Stage 2 gets it only at the next install", script)
 	if checkMachines {
 		return c.reportMachinesUsingScript(ctx, script)
 	}

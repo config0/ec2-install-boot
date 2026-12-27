@@ -40,6 +40,15 @@ const ownDisk1 = "instances/i-1/disk1/definition.env"
 const ownDisk2 = "instances/i-1/disk2/definition.env"
 const ownRoot = "instances/i-1/definition.env"
 
+// listRequestNames lists instances/<id>/ request file names in S3. Tests only.
+func listRequestNames(ctx context.Context, self thisInstance) ([]string, error) {
+	entries, err := self.listRequestEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return namesFromListing(self.id, entries), nil
+}
+
 // newWorld has the definition default, and the running instance i-1 with the group web.
 func newWorld(t *testing.T) *world {
 	w := &world{Server: &fakeaws.Server{Dir: t.TempDir(), Instances: map[string]*fakeaws.Instance{"i-1": fakeaws.New("web")}}, t: t}
@@ -1345,7 +1354,7 @@ func TestSelfBootFailedPutAfterInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names, err := self.listRequestNames(t.Context())
+	names, err := listRequestNames(t.Context(), self)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1837,7 +1846,7 @@ func TestSelfRequestFreshListing(t *testing.T) {
 	}
 	read := func() bootRequest {
 		t.Helper()
-		names, err := self.listRequestNames(t.Context())
+		names, err := listRequestNames(t.Context(), self)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1851,7 +1860,7 @@ func TestSelfRequestFreshListing(t *testing.T) {
 		t.Fatalf("did not see new hold: %+v", got)
 	}
 	w.Fail = func(string) (int, string) { return 403, "AccessDenied" }
-	if _, err := self.listRequestNames(t.Context()); err == nil {
+	if _, err := listRequestNames(t.Context(), self); err == nil {
 		t.Fatal("ignored an S3 list error")
 	}
 }

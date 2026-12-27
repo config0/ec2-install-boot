@@ -67,15 +67,6 @@ func (t thisInstance) listRequestEntries(ctx context.Context) ([]entry, error) {
 	return t.bucket.list(ctx, instanceFile(t.id, ""))
 }
 
-// listRequestNames lists instances/<id>/ in S3 with no cache.
-func (t thisInstance) listRequestNames(ctx context.Context) ([]string, error) {
-	entries, err := t.listRequestEntries(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return namesFromListing(t.id, entries), nil
-}
-
 // bootDisk0RequestAt is the S3 LastModified of boot/disk0 in UTC RFC3339Nano, or absent when there is no boot/disk0.
 func bootDisk0RequestAt(id string, entries []entry) string {
 	key := instanceFile(id, bootDisk0)
