@@ -304,6 +304,26 @@ fi
 bad_builtin() { EIB_DISK=3 run_script_builtin; }
 expect_die builtin_bad_disk "EIB_DISK must be" bad_builtin
 
+# Guard must not replace global state: fresh self show may differ on unchecked fields.
+reset_fixture
+set_requested disk1
+preflight_stage2=s2-disk1
+show_state=$(sed 's/^DISK1_STAGE2_IMAGE=.*/DISK1_STAGE2_IMAGE=s2-from-fresh-show/' <<< "$show_state")
+install_builtin() {
+  [ "$(disk_setting disk1 STAGE2_IMAGE)" = "$preflight_stage2" ] ||
+    die "built-in install used fresh show image, not preflight settings"
+  log_call "install_builtin $1"
+  printf 'img-%s\n' "$1" > "$disk0/$1/image"
+}
+run_installs
+if [ -s "$disk0/disk1/image" ] && grep -Fq 'install_builtin disk1' "$work/calls-log"; then
+  echo "PASS: guard leaves preflight state for install"
+  pass=$((pass + 1))
+else
+  echo "FAIL: guard leaves preflight state for install"
+  failures=$((failures + 1))
+fi
+
 # Cancellation just before S3 cleanup: install finished, then a newer boot/disk0 request.
 reset_fixture
 set_requested disk1
