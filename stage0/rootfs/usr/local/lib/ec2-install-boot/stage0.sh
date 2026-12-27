@@ -55,8 +55,7 @@ leave() {
 # fetch <dir> <list>: get the scripts that the list names from S3 into the empty dir.
 fetch() {
   local name
-  rm -rf "$1"
-  mkdir "$1"
+  rm -rf "$1" && mkdir "$1" || return 1
   for name in ${2//,/ }; do
     # "|| return" and not errexit, which is off when the caller has "||".
     ec2-install-boot self get "scripts/$name" > "$1/$name" && chmod 755 "$1/$name" || return

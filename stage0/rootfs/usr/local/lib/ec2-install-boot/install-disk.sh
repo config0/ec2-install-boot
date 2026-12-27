@@ -45,6 +45,58 @@ write_disk_stage1() {
   say "wrote the stage 1 files of $image to $diskN on disk 0"
 }
 
+# The Go utility gives both boot scripts one line per setting.
+disk_setting() {
+  check_install_disk "$1"
+  value "${1^^}_$2"
+}
+
+disk_install_requested() {
+  [ "$(disk_setting "$1" INSTALL)" = yes ]
+}
+
+# Retain the checked devices for the install loop. Nothing under disk 0 or on
+# either OS disk changes until all requested disks have passed these checks.
+declare -A install_device=()
+preflight_installs() {
+  local target next n broken s1 s2
+  install_device=()
+  next=$(value NEXTBOOT)
+  if [ -n "$next" ]; then
+    check_install_disk "$next"
+    if ! disk_install_requested "$next" && ! complete_os "$next"; then
+      die "nextboot is $next but that disk has no complete OS and is not being installed"
+    fi
+  fi
+
+  for target in disk1 disk2; do
+    disk_install_requested "$target" || continue
+    n=${target#disk}
+    broken=$(disk_setting "$target" BROKEN)
+    [ -z "$broken" ] || die "disk $n cannot be installed: $broken"
+    s1=$(disk_setting "$target" STAGE1_IMAGE)
+    s2=$(disk_setting "$target" STAGE2_IMAGE)
+    [ -n "$s1" ] && [ -n "$s2" ] || die "disk $n install has no stage 1 or stage 2 image"
+    install_device[$target]=$(find_os_disk "$n") && [ -n "${install_device[$target]}" ] ||
+      die "cannot find the disk for OS $n"
+  done
+  if [ "${#install_device[@]}" = 2 ] && [ "${install_device[disk1]}" = "${install_device[disk2]}" ]; then
+    die "disk 1 and disk 2 would use the same device ${install_device[disk1]}"
+  fi
+
+  for target in disk1 disk2; do
+    [ -n "${install_device[$target]:-}" ] || continue
+    s1=$(disk_setting "$target" STAGE1_IMAGE)
+    s2=$(disk_setting "$target" STAGE2_IMAGE)
+    say "looking up $s1 and $s2 for $target"
+    # Keep exit 75 for the boot script's network retry loop.
+    ec2-install-boot lookup "$s1" "$s2" || exit $?
+    mkdir -p "$work/$target" || die "cannot prepare $work/$target"
+    fetch "$work/$target/stage0.d" "$(disk_setting "$target" STAGE0_SCRIPTS)" || exit $?
+    fetch "$work/$target/stage2.d" "$(disk_setting "$target" STAGE2_SCRIPTS)" || exit $?
+  done
+}
+
 # finish_install <diskN> <stage2_image> <transition> <kernel_options>: after stage 2 succeeded.
 finish_install() {
   local diskN=$1 stage2_image=$2 transition=$3 kernel_options=$4 dir
