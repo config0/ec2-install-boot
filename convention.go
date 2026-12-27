@@ -36,15 +36,6 @@ func definitionFile(name string) string   { return "definitions/" + name + "/def
 func instanceFile(id, name string) string { return "instances/" + id + "/" + name }
 func scriptFile(name string) string       { return "scripts/" + name }
 
-// allowedInstanceObject is a name under instances/<id>/ that the convention knows. Request files and
-// settings are checked for state; the rest are ignored except E7 warnings.
-var allowedInstanceObject = map[string]bool{
-	"hold": true, "status": true, "definition.env": true,
-	"boot/disk0": true, "boot/disk1": true, "boot/disk2": true,
-	"disk1/definition.env": true, "disk1/install": true, "disk1/nextboot": true,
-	"disk2/definition.env": true, "disk2/install": true, "disk2/nextboot": true,
-}
-
 const (
 	bootDisk0 = "boot/disk0"
 	bootDisk1 = "boot/disk1"
@@ -76,10 +67,12 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 			next1 = true
 		case "disk2/nextboot":
 			next2 = true
+		case "status", "disk1/definition.env", "disk2/definition.env":
+			// settings may always be present; not part of the request
 		default:
 			if strings.HasPrefix(name, "boot/") {
 				boot = append(boot, name)
-			} else if !allowedInstanceObject[name] {
+			} else {
 				warns = append(warns, fmt.Sprintf("%s: nothing reads an object with this name", name))
 			}
 		}
@@ -91,21 +84,30 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 			errs = append(errs, fmt.Sprintf("%s is not a valid boot file: the name must be disk0, disk1, or disk2", name))
 		}
 	}
-	if len(boot) > 1 && len(errs) == 0 {
+	if len(boot) > 1 {
 		errs = append(errs, fmt.Sprintf("boot/ has more than one file: %s", strings.Join(boot, ", ")))
 	}
 
 	bootDisk := 0
-	if len(errs) == 0 && len(boot) == 1 {
+	bootOS := false
+	if len(boot) == 1 {
 		switch boot[0] {
 		case bootDisk1:
 			bootDisk = 1
+			bootOS = true
 		case bootDisk2:
 			bootDisk = 2
+			bootOS = true
+		}
+	}
+	for _, name := range boot {
+		if name == bootDisk1 || name == bootDisk2 {
+			bootOS = true
+			break
 		}
 	}
 
-	if len(errs) == 0 && (bootDisk == 1 || bootDisk == 2) && (install1 || install2) {
+	if bootOS && (install1 || install2) {
 		var bad []string
 		if install1 {
 			bad = append(bad, "disk1/install")
@@ -113,24 +115,35 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 		if install2 {
 			bad = append(bad, "disk2/install")
 		}
+		bootRef := bootDisk0
+		if bootDisk == 1 {
+			bootRef = bootDisk1
+		} else if bootDisk == 2 {
+			bootRef = bootDisk2
+		} else if len(boot) > 0 {
+			for _, name := range boot {
+				if name == bootDisk1 || name == bootDisk2 {
+					bootRef = name
+					break
+				}
+			}
+		}
 		errs = append(errs, fmt.Sprintf("%s is not allowed while %s is set",
-			strings.Join(bad, " and "), boot[0]))
+			strings.Join(bad, " and "), bootRef))
 	}
 
-	if len(errs) == 0 {
-		switch {
-		case (next1 || next2) && !install1 && !install2:
-			var bad []string
-			if next1 {
-				bad = append(bad, "disk1/nextboot")
-			}
-			if next2 {
-				bad = append(bad, "disk2/nextboot")
-			}
-			errs = append(errs, fmt.Sprintf("%s is not allowed without an install", strings.Join(bad, " and ")))
-		case next1 && next2:
-			errs = append(errs, "disk1/nextboot and disk2/nextboot are not allowed together")
+	if (next1 || next2) && !install1 && !install2 {
+		var bad []string
+		if next1 {
+			bad = append(bad, "disk1/nextboot")
 		}
+		if next2 {
+			bad = append(bad, "disk2/nextboot")
+		}
+		errs = append(errs, fmt.Sprintf("%s is not allowed without an install", strings.Join(bad, " and ")))
+	}
+	if next1 && next2 {
+		errs = append(errs, "disk1/nextboot and disk2/nextboot are not allowed together")
 	}
 
 	if hold {
