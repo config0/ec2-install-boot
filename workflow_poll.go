@@ -110,53 +110,43 @@ func (c *call) printWorkflowWatchChanges(m machine, watchCtx workflowWatchContex
 	seen.ready = true
 }
 
-var workflowWatchRequestMarkerKeys = []string{bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot"}
-
-func workflowWatchRequestMarkersAbsent(files map[string]time.Time) bool {
-	for _, k := range workflowWatchRequestMarkerKeys {
-		if filePresent(files, k) {
+// workflowWatchMarkerlessFallback is after install cleanup removed every request marker including hold
+// but status still describes handover work or failure (sections 7, 11).
+func workflowWatchMarkerlessFallback(m machine) bool {
+	if !filePresent(m.files, "status") {
+		return false
+	}
+	for _, k := range []string{"hold", bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot"} {
+		if filePresent(m.files, k) {
 			return false
 		}
 	}
-	return true
-}
-
-// workflowWatchHandoverFailedBare is after install cleanup removed every request marker but boot/diskN never appeared (section 7).
-func workflowWatchHandoverFailedBare(m machine, files map[string]time.Time) bool {
-	return workflowWatchRequestMarkersAbsent(files) && m.status.word == stays && statusReportsHandoverFailed(m.status)
-}
-
-func workflowWatchHandoverGap(files map[string]time.Time, m machine, now time.Time) bool {
-	if !workflowWatchRequestMarkersAbsent(files) {
-		return false
+	if m.status.word == runs {
+		return true
 	}
-	statusAt := files["status"]
-	return m.status.word == runs && !statusAt.IsZero() && now.Sub(statusAt) < workflowWatchHearTimeout
+	return m.status.word == stays && statusReportsHandoverFailed(m.status)
 }
 
 func workflowWatchInferFail(id string) error {
 	return fmt.Errorf("%s: could not infer a single workflow request from S3, run ec2-install-boot instance show %s", id, id)
 }
 
-func workflowWatchResolveContext(id string, files map[string]time.Time, fixed *workflowWatchContext, seen *workflowWatchSeen, m machine, now time.Time) (workflowWatchContext, error) {
+func workflowWatchResolveContext(id string, fixed *workflowWatchContext, seen *workflowWatchSeen, m machine) (workflowWatchContext, error) {
 	if fixed != nil {
 		return *fixed, nil
 	}
 	ctx := seen.request
 	if ctx.GoalDisk > 0 || ctx.Repair {
-		if inferred, ok := inferWorkflowWatch(files); ok && inferred.GoalDisk > 0 && inferred.RequestAt.After(ctx.RequestAt) {
+		if inferred, ok := inferWorkflowWatch(m.files); ok && inferred.GoalDisk > 0 && inferred.RequestAt.After(ctx.RequestAt) {
 			ctx.RequestAt = inferred.RequestAt
 		}
-	} else if inferred, ok := inferWorkflowWatch(files); ok {
+	} else if inferred, ok := inferWorkflowWatch(m.files); ok {
 		ctx = inferred
-	} else if _, errs, _ := classifyRequest(slices.Collect(maps.Keys(files))); len(errs) > 0 {
+	} else if _, errs, _ := classifyRequest(slices.Collect(maps.Keys(m.files))); len(errs) > 0 {
 		return workflowWatchContext{}, workflowWatchInferFail(id)
-	} else if workflowWatchHandoverFailedBare(m, files) {
+	} else if workflowWatchMarkerlessFallback(m) {
 		ctx = workflowWatchContext{}
-	} else if workflowWatchRequestMarkersAbsent(files) && m.status.word == runs && filePresent(files, "status") {
-		// Memory OS is finishing boot/ handover; infer has no marker time (sections 7, 11).
-		ctx = workflowWatchContext{}
-	} else if !workflowWatchHandoverGap(files, m, now) {
+	} else {
 		return workflowWatchContext{}, workflowWatchInferFail(id)
 	}
 	seen.request = ctx
@@ -199,13 +189,9 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 	if deferPending {
 		return workflowWatchResult{Verdict: workflowWatchPending}, nil
 	}
-	watchCtx, err := workflowWatchResolveContext(id, m.files, fixed, seen, m, now)
+	watchCtx, err := workflowWatchResolveContext(id, fixed, seen, m)
 	if err != nil {
 		return workflowWatchResult{}, err
-	}
-	if watchCtx.RequestAt.IsZero() && fixed == nil &&
-		!(workflowWatchRequestMarkersAbsent(m.files) && filePresent(m.files, "status")) {
-		return workflowWatchResult{Verdict: workflowWatchPending}, nil
 	}
 	c.printWorkflowWatchChanges(m, watchCtx, seen)
 	r := evaluateWorkflowWatch(id, m, ssm, watchCtx, prog, now)
