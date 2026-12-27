@@ -124,6 +124,15 @@ func TestWorkflowWatchOnceMemoryStaysBootDisk0(t *testing.T) {
 			t.Fatalf("exit %d want 1", got)
 		}
 	})
+	t.Run("handover failed no markers", func(t *testing.T) {
+		w := newWorld(t)
+		body := statusBody(stays, "disk0", "img1", "img2-new") + statusLineHandoverFailed + "\nboot/disk2 PUT failed\n"
+		w.aged("instances/i-1/status", body, statusAgo)
+		w.Instances["i-1"].Ping = time.Now()
+		if got := w.cliExit("workflow watch i-1 --once"); got != 1 {
+			t.Fatalf("exit %d want 1", got)
+		}
+	})
 }
 
 func TestWorkflowWatchDispatchArgs(t *testing.T) {

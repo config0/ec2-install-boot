@@ -535,6 +535,37 @@ func TestPollWorkflowWatchHandoverGapPending(t *testing.T) {
 	}
 }
 
+func TestPollWorkflowWatchHandoverFailedNoMarkersOnce(t *testing.T) {
+	w := newWorld(t)
+	body := statusBody(stays, "disk0", "img1", "img2-new") + statusLineHandoverFailed + "\nboot/disk2 PUT failed\n"
+	w.aged("instances/i-1/status", body, 10*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	r, err, out := pollCall(t, w, nil, true)
+	if err != nil {
+		t.Fatalf("handover failed bare must not infer-error: %v", err)
+	}
+	if r.Verdict != workflowWatchFailed || r.Reason == "" {
+		t.Fatalf("want failed %+v", r)
+	}
+	if !strings.Contains(out, "failed:") || !strings.Contains(out, "could not be booted") {
+		t.Fatalf("output: %q", out)
+	}
+}
+
+func TestPollWorkflowWatchHandoverGapRunsHearTimeout(t *testing.T) {
+	w := newWorld(t)
+	statusAge := 11 * time.Minute
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "old", "new"), statusAge)
+	w.Instances["i-1"].Ping = time.Now()
+	r, err, out := pollCall(t, w, nil, true)
+	if err != nil {
+		t.Fatalf("stalled handover gap must not infer-error: %v", err)
+	}
+	if r.Verdict != workflowWatchFailed || !strings.Contains(r.Reason, "10 minutes") {
+		t.Fatalf("want hear timeout %+v %q", r, out)
+	}
+}
+
 func TestPollWorkflowStatusSameSecondETagDefers(t *testing.T) {
 	w := newWorld(t)
 	w.aged("instances/i-1/boot/disk1", "", 6*time.Minute)

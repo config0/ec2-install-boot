@@ -110,11 +110,25 @@ func (c *call) printWorkflowWatchChanges(m machine, watchCtx workflowWatchContex
 	seen.ready = true
 }
 
-func workflowWatchHandoverGap(files map[string]time.Time, m machine, now time.Time) bool {
-	for _, k := range []string{bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot"} {
+var workflowWatchRequestMarkerKeys = []string{bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot"}
+
+func workflowWatchRequestMarkersAbsent(files map[string]time.Time) bool {
+	for _, k := range workflowWatchRequestMarkerKeys {
 		if filePresent(files, k) {
 			return false
 		}
+	}
+	return true
+}
+
+// workflowWatchHandoverFailedBare is after install cleanup removed every request marker but boot/diskN never appeared (section 7).
+func workflowWatchHandoverFailedBare(m machine, files map[string]time.Time) bool {
+	return workflowWatchRequestMarkersAbsent(files) && m.status.word == stays && statusReportsHandoverFailed(m.status)
+}
+
+func workflowWatchHandoverGap(files map[string]time.Time, m machine, now time.Time) bool {
+	if !workflowWatchRequestMarkersAbsent(files) {
+		return false
 	}
 	statusAt := files["status"]
 	return m.status.word == runs && !statusAt.IsZero() && now.Sub(statusAt) < workflowWatchHearTimeout
@@ -137,6 +151,11 @@ func workflowWatchResolveContext(id string, files map[string]time.Time, fixed *w
 		ctx = inferred
 	} else if _, errs, _ := classifyRequest(slices.Collect(maps.Keys(files))); len(errs) > 0 {
 		return workflowWatchContext{}, workflowWatchInferFail(id)
+	} else if workflowWatchHandoverFailedBare(m, files) {
+		ctx = workflowWatchContext{}
+	} else if workflowWatchRequestMarkersAbsent(files) && m.status.word == runs && filePresent(files, "status") {
+		// Memory OS is finishing boot/ handover; infer has no marker time (sections 7, 11).
+		ctx = workflowWatchContext{}
 	} else if !workflowWatchHandoverGap(files, m, now) {
 		return workflowWatchContext{}, workflowWatchInferFail(id)
 	}
@@ -184,7 +203,8 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 	if err != nil {
 		return workflowWatchResult{}, err
 	}
-	if watchCtx.RequestAt.IsZero() && fixed == nil {
+	if watchCtx.RequestAt.IsZero() && fixed == nil &&
+		!(workflowWatchRequestMarkersAbsent(m.files) && filePresent(m.files, "status")) {
 		return workflowWatchResult{Verdict: workflowWatchPending}, nil
 	}
 	c.printWorkflowWatchChanges(m, watchCtx, seen)
