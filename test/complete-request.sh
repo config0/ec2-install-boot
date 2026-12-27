@@ -9,9 +9,19 @@ pass=0
 failures=0
 request_at=2026-12-26T12:00:00.123456789Z
 s3_show=
+fail_count=0
+cancel_on_completion_retry=
 trap 'rm -rf "$bucket"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
+sleep() { :; }
+export EIB_COMPLETION_RETRY_SLEEP=0
+
+begin_completion() {
+  install_request_at=$request_at
+  install_nextboot=$(value NEXTBOOT)
+  install_completion_phase=yes
+}
 
 value() { sed -n "s/^$1=//p" <<< "$state"; }
 
@@ -34,6 +44,8 @@ reset_bucket() {
   : > "$bucket/calls"
   fail_at=
   fail_code=1
+  fail_count=0
+  cancel_on_completion_retry=
   state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\n'
   state+="REQUEST_AT=$request_at"$'\n'
   state+="NEXTBOOT=$next"$'\n'
@@ -59,9 +71,16 @@ valid_state() {
 
 ec2-install-boot() {
   echo "$*" >> "$bucket/calls"
-  [ "$*" != "$fail_at" ] || return "$fail_code"
+  if [ "$*" = "$fail_at" ]; then
+    fail_count=$((fail_count + 1))
+    [ "$fail_code" = 75 ] && [ "$fail_count" = 1 ] && return 75
+    [ "$fail_code" != 75 ] && return "$fail_code"
+  fi
   case "$1 $2" in
     "self show")
+      if [ -n "${cancel_on_completion_retry:-}" ] && [ "${fail_count:-0}" -ge 1 ]; then
+        s3_show=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at-new/" <<< "$s3_show")
+      fi
       printf '%s' "$s3_show" ;;
     "self delete")
       case $3 in
@@ -88,17 +107,21 @@ for next in '' disk1 disk2; do
     reset_bucket "$next" $targets
     want=()
     if [ "$targets" = 'disk1 disk2' ]; then
+      begin_completion
       complete_install_request disk1
-      want+=("self show" "self delete instances/i-test/disk1/install")
+      want+=("self show" "self show" "self delete instances/i-test/disk1/install")
       has_marker instances/i-test/disk2/install || die "cleared the second request early"
       [ -z "$next" ] || has_marker "instances/i-test/$next/nextboot" || die "cleared nextboot early"
     fi
     last=${targets##* }
+    begin_completion
     complete_install_request "$last"
     want+=("self show")
-    [ -z "$next" ] || want+=("self delete instances/i-test/$next/nextboot")
-    want+=("self delete instances/i-test/$last/install")
-    [ -z "$next" ] || want+=("self boot $next")
+    if [ -n "$next" ]; then
+      want+=("self show" "self delete instances/i-test/$next/nextboot")
+    fi
+    want+=("self show" "self delete instances/i-test/$last/install")
+    [ -z "$next" ] || want+=("self show" "self boot $next")
     expect_out "install $targets then ${next:-stay}" "$(printf '%s\n' "${want[@]}")" cat "$bucket/calls"
     has_marker "instances/i-test/boot/${next:-disk0}" || die "wrong boot target"
   done
@@ -108,29 +131,84 @@ first="self delete instances/i-test/disk1/install"
 clear="self delete instances/i-test/disk1/nextboot"
 last="self delete instances/i-test/disk2/install"
 boot="self boot disk1"
+# One-shot 75 at each S3 step: completion retries locally and finishes.
 for fail in "$first" "$clear" "$last" "$boot"; do
   reset_bucket disk1 disk1 disk2
   fail_at=$fail
   fail_code=75
   disk=disk2
   case $fail in
-    "$first") disk=disk1; want=("self show" "$first") ;;
-    "$clear") want=("self show" "$clear") ;;
-    "$last") want=("self show" "$clear" "$last") ;;
-    "$boot") want=("self show" "$clear" "$last" "$boot"); fail_code=1 ;;
+    "$first")
+      disk=disk1
+      want=("self show" "self show" "$first" "self show" "$first")
+      ;;
+    "$clear")
+      want=("self show" "self show" "$clear" "self show" "$clear" "self show" "$last" "self show" "self boot disk1")
+      ;;
+    "$last")
+      want=("self show" "self show" "$clear" "self show" "$last" "self show" "$last" "self show" "self boot disk1")
+      ;;
+    "$boot")
+      fail_code=1
+      want=("self show" "self show" "$clear" "self show" "$last" "self show" "$boot")
+      ;;
   esac
   if [ "$disk" = disk2 ]; then
+    begin_completion
     complete_install_request disk1
     : > "$bucket/calls"
+    fail_count=0
   fi
-  if [ "$disk" = disk1 ]; then
-    expect_rc "failure at $fail" "$fail_code" complete_install_request disk1
+  begin_completion
+  if [ "$fail_code" = 75 ]; then
+    expect_rc "retry after $fail" 0 complete_install_request "$disk"
   else
-    expect_rc "failure at $fail" "$fail_code" complete_install_request disk2
+    expect_rc "failure at $fail" 1 complete_install_request disk2
   fi
-  expect_out "stop at $fail" "$(printf '%s\n' "${want[@]}")" cat "$bucket/calls"
+  expect_out "calls after $fail" "$(printf '%s\n' "${want[@]}")" cat "$bucket/calls"
   valid_state || die "invalid request left after $fail"
 done
+
+# After nextboot is already gone, a retry on install delete still completes.
+reset_bucket disk1 disk1 disk2
+begin_completion
+complete_install_request disk1
+: > "$bucket/calls"
+fail_at=
+fail_code=1
+fail_count=0
+ec2-install-boot self delete instances/i-test/disk1/nextboot
+: > "$bucket/calls"
+install_request_at=$request_at
+install_nextboot=disk1
+install_completion_phase=yes
+fail_at="$last"
+fail_code=75
+fail_count=0
+expect_rc retry_after_nextboot_gone 0 complete_install_request disk2
+expect_out retry_nextboot_deleted "$(printf '%s\n' \
+  "self show" \
+  "self show" \
+  "self delete instances/i-test/disk1/nextboot" \
+  "self show" \
+  "$last" \
+  "self show" \
+  "$last" \
+  "self show" \
+  "self boot disk1")" cat "$bucket/calls"
+
+# Cancellation during completion retry: superseded REQUEST_AT stops without boot.
+reset_bucket '' disk1
+cancel_on_completion_retry=yes
+fail_at="$first"
+fail_code=75
+fail_count=0
+begin_completion
+expect_rc cancel_during_completion_retry 0 complete_install_request disk1
+cancel_on_completion_retry=
+if grep -Fq 'self boot' "$bucket/calls"; then die "boot ran after cancellation"; fi
+echo "PASS: cancel during completion retry"
+pass=$((pass + 1))
 
 # delete on an absent marker succeeds like S3.
 reset_bucket '' disk1

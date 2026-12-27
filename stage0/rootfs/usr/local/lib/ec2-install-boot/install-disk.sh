@@ -55,6 +55,62 @@ disk_install_requested() {
   [ "$(disk_setting "$1" INSTALL)" = yes ]
 }
 
+# Tokens from the first install check in this run. Used after the OS is on disk
+# so a completion retry does not depend on S3 markers that cleanup may have removed.
+install_request_at=
+install_nextboot=
+install_completion_phase=
+
+completion_retry_sleep() {
+  sleep "${EIB_COMPLETION_RETRY_SLEEP:-10}"
+}
+
+# Read self show into the named variable. After complete_os, exit 75 is retried here.
+read_self_show_into() {
+  local _out=$1 _buf rc
+  while :; do
+    _buf=$(ec2-install-boot self show) && printf -v "$_out" '%s' "$_buf" && return 0
+    rc=$?
+    if [ "$rc" = 75 ] && [ "${install_completion_phase:-}" = yes ]; then
+      say "cannot read S3 for the install completion: trying again in 10 seconds"
+      completion_retry_sleep
+      continue
+    fi
+    return "$rc"
+  done
+}
+
+show_value() {
+  local key=$1 blob=$2
+  sed -n "s/^${key}=//p" <<< "$blob"
+}
+
+# After complete_os: recheck hold, REQUEST_AT, boot/disk0, PROBLEM and NEXTBOOT only.
+assert_completion_request_unchanged() {
+  local fresh=
+  read_self_show_into fresh || exit $?
+  [ -n "$(show_value REQUEST_AT "$fresh")" ] || die "REQUEST_AT is empty in a fresh read"
+  if [ "$(show_value REQUEST_AT "$fresh")" != "$install_request_at" ] ||
+    [ "$(show_value HOLD "$fresh")" != no ] ||
+    [ -n "$(show_value PROBLEM "$fresh")" ] ||
+    [ "$(show_value BOOT "$fresh")" != disk0 ]; then
+    stop_install_on_supersession
+  fi
+}
+
+# Run one S3 step of install completion. Retries exit 75 without leaving the install loop.
+completion_s3() {
+  local rc
+  while :; do
+    assert_completion_request_unchanged
+    "$@" && return 0
+    rc=$?
+    [ "$rc" = 75 ] || return "$rc"
+    say "cannot reach S3 for the install completion: trying again in 10 seconds"
+    completion_retry_sleep
+  done
+}
+
 # Fetch a fresh self show and compare it to the settings checked at install start.
 # diskN names the disk being installed. Expected install markers come from preflight
 # state before the read. before_wipe=yes stops with a failure instead of exit 0.
@@ -87,7 +143,11 @@ assert_install_request_unchanged() {
       ;;
   esac
   local state
-  state=$(ec2-install-boot self show) || exit $?
+  if [ "${install_completion_phase:-}" = yes ]; then
+    read_self_show_into state || exit $?
+  else
+    state=$(ec2-install-boot self show) || exit $?
+  fi
   [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
   if [ "$(value REQUEST_AT)" != "$expected_at" ] ||
     [ "$(value HOLD)" != no ] ||
@@ -188,7 +248,7 @@ finish_install() {
 
 # complete_install_request <diskN>: after one disk's install succeeded (section 7).
 complete_install_request() {
-  local diskN=$1 id next at
+  local diskN=$1 id next
   check_install_disk "$diskN"
   assert_install_request_unchanged "$diskN"
   id=$(value INSTANCE_ID)
@@ -197,18 +257,21 @@ complete_install_request() {
   if [ "$diskN" = disk1 ] && disk_install_requested disk2; then
     next=
   else
-    next=$(value NEXTBOOT)
+    next=$install_nextboot
   fi
   if [ -n "$next" ]; then
     check_install_disk "$next"
-    ec2-install-boot self delete "instances/$id/$next/nextboot" || exit $?
+    completion_s3 ec2-install-boot self delete "instances/$id/$next/nextboot"
   fi
-  ec2-install-boot self delete "instances/$id/$diskN/install" || exit $?
+  completion_s3 ec2-install-boot self delete "instances/$id/$diskN/install"
   if [ -n "$next" ]; then
-    at=$(value REQUEST_AT)
-    [ -n "$at" ] || die "REQUEST_AT is missing"
-    EIB_SELF_BOOT_INSTALL_COMPLETE=$at ec2-install-boot self boot "$next" || exit $?
+    completion_s3 completion_self_boot "$next"
   fi
+}
+
+completion_self_boot() {
+  local target=$1
+  EIB_SELF_BOOT_INSTALL_COMPLETE=$install_request_at ec2-install-boot self boot "$target"
 }
 
 # A child of a custom script needs the same settings and device the parent checked.
@@ -261,6 +324,7 @@ run_one_disk_install() {
     done
   fi
   complete_os "$target" || die "install on $target did not finish: the completion marker is missing"
+  install_completion_phase=yes
   # The next boot request is checked against the images in status. Publish
   # the completed image before S3 starts pointing at it, even on a first install.
   if [ "$target" = disk1 ] && disk_install_requested disk2; then
@@ -269,15 +333,17 @@ run_one_disk_install() {
     memory_status runs yes
   fi
   complete_install_request "$target"
+  install_completion_phase=
 }
 
 # Dual install only: disk 2 phase clock and a stable runs header before disk 1 install is removed.
 publish_before_disk2_install() {
   local attempt flag=$work/runs-published
   memory_begin_disk2_phase
+  assert_install_request_unchanged disk1
   for attempt in 1 2; do
-    assert_install_request_unchanged disk1
-    if memory_publish_runs_flag "$flag"; then
+    [ "$attempt" = 2 ] && assert_completion_request_unchanged
+    if completion_s3 memory_publish_runs_flag "$flag"; then
       return 0
     fi
     if [ "$attempt" = 2 ]; then
@@ -294,6 +360,8 @@ run_installs() {
     disk_install_requested "$target" || continue
     if [ -z "$checked" ]; then
       [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is missing"
+      install_request_at=$(value REQUEST_AT)
+      install_nextboot=$(value NEXTBOOT)
       [ "$(value HOLD)" = no ] || die "hold is in S3: nothing is installed"
       [ -z "$(value PROBLEM)" ] || die "there is $(value PROBLEM): nothing is installed"
       [ "$(value BOOT)" = disk0 ] || die "BOOT is $(value BOOT): expected disk0 for an install"

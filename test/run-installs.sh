@@ -18,7 +18,18 @@ trap cleanup EXIT
 
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
+sleep() { :; }
+export EIB_COMPLETION_RETRY_SLEEP=0
 value() { sed -n "s/^$1=//p" <<< "$state"; }
+
+s3_fail_at=
+s3_fail_once_done=
+completion_show_fail_once=
+completion_show_75_once=
+completion_supersede_pending=
+enable_completion_supersede=
+enable_completion_show_75_after_boundary=
+cancel_on_completion_retry=
 
 calls=()
 s3_calls=()
@@ -100,6 +111,8 @@ mock_self_status() {
   fi
   if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
     boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
+    [ -n "${enable_completion_supersede:-}" ] && completion_supersede_pending=yes
+    [ -n "${enable_completion_show_75_after_boundary:-}" ] && completion_show_75_once=yes
     return 1
   fi
   return 0
@@ -137,6 +150,14 @@ reset_fixture() {
   install_device=()
   memory_disk0_mounted=yes
   boundary_status_fail_remaining=0
+  s3_fail_at=
+  s3_fail_once_done=
+  completion_show_fail_once=
+  completion_show_75_once=
+  completion_supersede_pending=
+  enable_completion_supersede=
+  enable_completion_show_75_after_boundary=
+  cancel_on_completion_retry=
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
   printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
@@ -147,10 +168,39 @@ reset_fixture() {
 
 enable_s3_stub() {
   cancel_after_disk1_s3=
+  s3_fail_once_done=
   eval "$real_complete_install_request"
   ec2-install-boot() {
+    local full=$*
+    if [ -n "${s3_fail_at:-}" ] && [ "$full" = "$s3_fail_at" ] && [ -z "${s3_fail_once_done:-}" ]; then
+      s3_fail_once_done=yes
+      echo "$full" >> "$work/s3-log"
+      return 75
+    fi
     case "$1 $2" in
-      "self show") cat "$work/show.state" ;;
+      "self show")
+        if [ -n "${completion_supersede_pending:-}" ] &&
+          [ "${install_completion_phase:-}" = yes ]; then
+          completion_supersede_pending=
+          show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" < "$work/show.state")
+          commit_show
+        fi
+        if [ -n "${completion_show_fail_once:-}" ] && [ "${install_completion_phase:-}" = yes ]; then
+          completion_show_fail_once=
+          echo "self show" >> "$work/s3-log"
+          return 75
+        fi
+        if [ -n "${completion_show_75_once:-}" ] &&
+          [ "${install_completion_phase:-}" = yes ]; then
+          completion_show_75_once=
+          echo "self show" >> "$work/s3-log"
+          return 75
+        fi
+        if [ -n "${cancel_on_completion_retry:-}" ] && [ -n "${s3_fail_once_done:-}" ]; then
+          show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" < "$work/show.state")
+          commit_show
+        fi
+        cat "$work/show.state" ;;
       "self delete")
         case $3 in
           */disk1/install)
@@ -495,6 +545,63 @@ else
   echo "FAIL: disk2 boundary dies without cleanup or disk2 wipe"
   echo "s3: $(cat "$work/s3-log" 2>/dev/null || true)"
   echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
+# After complete_os, a one-shot S3 75 retries locally and does not exit 75 to the boot loop.
+reset_fixture
+set_requested disk1
+enable_s3_stub
+s3_fail_at="self delete instances/i-test/disk1/install"
+EIB_COMPLETION_RETRY_SLEEP=0 run_installs
+if [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ] &&
+  [ "$(grep -c '^install_builtin disk1$' "$work/calls-log")" = 1 ] &&
+  grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
+  [ -s "$disk0/disk1/image" ]; then
+  echo "PASS: completion retries install delete without re-wipe"
+  pass=$((pass + 1))
+else
+  echo "FAIL: completion retries install delete without re-wipe"
+  echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  echo "s3: $(cat "$work/s3-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
+# Cancellation during completion retry leaves disk installed and skips boot.
+reset_fixture
+set_requested disk1
+patch_state NEXTBOOT disk1
+show_state=$state
+commit_show
+enable_s3_stub
+s3_fail_at="self delete instances/i-test/disk1/install"
+cancel_on_completion_retry=yes
+expect_rc cancel_during_completion_s3 0 run_installs
+if [ -s "$disk0/disk1/image" ] && ! grep -Fq 'self boot' "$work/s3-log" &&
+  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ]; then
+  echo "PASS: cancel during completion retry leaves one install"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancel during completion retry"
+  echo "s3: $(cat "$work/s3-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
+# completion recheck failure on a second disk publish boundary stops without disk2 wipe.
+reset_fixture
+set_requested disk1
+set_requested disk2
+enable_s3_stub
+enable_completion_supersede=yes
+boundary_status_fail_remaining=1
+expect_rc superseded_status_recheck 0 run_installs
+if [ ! -e "$disk0/disk2/image" ] &&
+  ! grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
+  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ]; then
+  echo "PASS: superseded status recheck stops before disk2"
+  pass=$((pass + 1))
+else
+  echo "FAIL: superseded status recheck stops before disk2"
   failures=$((failures + 1))
 fi
 
