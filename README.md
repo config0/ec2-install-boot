@@ -1,62 +1,73 @@
 # ec2-install-boot
 
-# EVERYTHING IS CONTROLLED BY FILES IN S3.
+Install a new OS on the spare disk of an EC2 instance, boot it, and keep the old disk for rollback.
+The Go CLI writes boot requests to S3 and asks EC2 to reboot. Each boot reads the request before starting
+an installed OS. You can also [write the S3 files yourself](#use-your-own-tool).
 
-The machines only read files in a bucket. The CLI, the UI, the images and the sample workflows here are starters:
-they write those files or build those images. Use them, change them, or write your own tool: see [Use your own tool](#use-your-own-tool).
-Test them in your own AWS account before you rely on them.
+**Use the CLI for the two-disk layout.** The UI and HTTP API still expect the previous layout.
+Use a matching boot volume and stage 1 images built with the two-disk installer.
 
-<img src="docs/images/s3-control.svg" alt="Change one S3 bucket with the AWS CLI, ec2-install-boot CLI, API or your own tool. The UI calls the API. At boot each EC2 instance reads its files. Hold keeps the memory OS running with SSM. Local boots the installed OS. Install wipes disk 1 and installs. With no marker the installed OS boots. The instance writes a report to S3. If SSM is unreachable, reboot through EC2." width="1000">
+## Deploy and roll back
 
-# A STUCK MACHINE NEEDS A REBOOT.
+Start with a running x86 Nitro instance from this project's AMI, at least 2 GB of RAM, and
+[the required permissions](#iam-permissions). Enable instance metadata tags and set
+`ec2-install-boot-bucket` to the bucket name. The AMI provides disk 0 and disk 1 (`/dev/sdb`).
+Attach a second OS volume at `/dev/sdc` or `/dev/xvdc`. Keep shared data on a separate filesystem
+labelled `PERSISTENT`. Both installations mount it at `/data`. A rollback leaves changes to shared data in place.
 
-A file in S3 does nothing until the machine boots. When a machine hangs and SSM does not answer, put the file you want
-(`hold` to look at it in the memory OS, `install` to start over) and reboot it with EC2:
-`aws ec2 reboot-instances --instance-ids ID`. This is an EC2 call and needs nothing from the machine: EC2 forces the reboot after a
-few minutes when the OS does not answer. Our CLI (`--reboot`, `instance reboot`) and the UI make the same call. Our tool cannot help
-when EC2 itself cannot reboot the machine: then stop and start it.
+The example assumes two existing [definitions](#the-bucket), `web-v41` and `web-v42`, each with a matching
+stage 1 and stage 2 image. Run each step separately and check the result before continuing.
 
-Every boot of an EC2 instance lands in an OS that runs from RAM and reads S3 to learn what to do. That
-memory OS is the remote boot loader of the machine. To recover a machine, put a file in S3 and reboot
-it with the EC2 reboot call. You never need the serial console: the memory OS writes what it does into S3,
-and it has the SSM agent. The bucket is the contract, and any tool can write it: see [Use your own tool](#use-your-own-tool).
+```sh
+export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
+ec2-install-boot workflow i-0abc123
+```
 
-![The machines page of the UI, with made-up machines](docs/images/machines.png)
+**Setup wipes every attached OS disk.** On a new two-disk machine, install the initial version on both
+and boot disk 1. If a disk already has an OS, setup requires `--yes`. Using `--definition` replaces
+each target disk's settings with just the named definition.
+
+```sh
+ec2-install-boot workflow setup i-0abc123 --definition web-v41
+```
+
+With disk 1 running, deploy to disk 2. Verify the application after the new OS starts.
+
+```sh
+ec2-install-boot workflow deploy i-0abc123 --disk 2 --definition web-v42
+ec2-install-boot instance show i-0abc123
+```
+
+To roll back without reinstalling, boot disk 1. This cancels any pending installation.
+
+```sh
+ec2-install-boot workflow boot i-0abc123 --disk 1
+```
+
+Without `--disk`, deploy selects the inactive OS disk. With two volumes and no identifiable running OS,
+specify the target explicitly. On a single OS volume, deploy targets disk 1 and can wipe the running OS.
+
+Setup, deploy and boot each write the request and reboot the instance once through EC2.
+`--no-wait` skips waiting for status and SSM after requesting the reboot. Follow progress with
+`ec2-install-boot workflow watch i-0abc123`. For recovery, `ec2-install-boot workflow repair i-0abc123`
+sets `hold` and reboots into the memory OS with SSM, leaving both OS volumes untouched.
 
 ## The three stages
 
-```
-Disk 0 (label BOOT_CTRL) holds GRUB, stage 0 and stage 1.
-├─ Stage 0: the memory OS with ec2-install-boot, Ubuntu 26.04. Never replaced. It holds all the logic,
-│           the SSM agent, sudo and the installer. It is the one image an operator customises, to add
-│           an own agent: FROM docker.io/config0/ec2-install-boot.
-├─ Stage 1: a small memory OS of the target system, such as Rocky Linux 10: a kernel and an initramfs
-│           on disk 0. It never stays up and never installs.
-└─ Stage 2: the full OS on disk 1 (label TARGET_ROOT). Same system and same kernel as stage 1, so
-            stage 1 enters it by systemctl switch-root.
-```
+| Stage | Where it runs | What it does |
+|---|---|---|
+| Memory OS (stage 0) | RAM, loaded from disk 0 | Runs SSM, installs the requested disks, and writes their stage 1 files to disk 0. |
+| Stage 1 | RAM, loaded from `/disk1/` or `/disk2/` on disk 0 | Reads S3 and starts its OS by switch root or kexec, or selects another boot target and reboots. |
+| Stage 2 | An ext4 volume labelled `DISK1` or `DISK2` | Runs the installed OS and the application. |
 
-A memory OS runs only from RAM. It mounts disk 0 only to write the flag or the stage 1 files, and then
-unmounts it.
-
-GRUB on disk 0 reads `/grub/grub.cfg`, which nothing rewrites:
-
-```
-if [ -e /stage0.true ]; then
-  linux /stage0-vmlinuz console=ttyS0 kho=off selinux=0 systemd.journald.forward_to_console=1
-  initrd /stage0-initrd.img
-else
-  linux /stage1-vmlinuz console=ttyS0 kho=off selinux=0 systemd.journald.forward_to_console=1
-  initrd /stage1-initrd.img
-fi
-boot
-```
-
-The AMI ships with `/stage0.true` and no stage 1, so a new instance boots stage 0.
+GRUB reads the markers on disk 0 (`BOOT_CTRL`). A fresh disk has neither marker, so GRUB starts the
+memory OS. With `/grub-disk1` or `/grub-disk2`, GRUB loads the corresponding stage 1 and its kernel options.
+Only the memory OS and stage 1 read S3 during boot. The [GRUB layout](docs/two-os-disks-design.md)
+explains how they change the selection without rewriting `grub.cfg`.
 
 ## The bucket
 
-The instance tags give the bucket and the group:
+The instance tags supply the bucket and optional group.
 
 ```
 ec2-install-boot-bucket    = my-bucket
@@ -65,53 +76,60 @@ ec2-install-boot-group-id  = web        (optional)
 
 ```
 my-bucket/
-├─ definitions/<name>/definition.env      what a group of machines installs. default/ is the fallback
-├─ scripts/<name>                         scripts for stage 0 and stage 2, which a definition.env names
+├─ definitions/<name>/definition.env      what a group installs. default/ is the fallback
+├─ scripts/<name>                         names in STAGE0_SCRIPTS and STAGE2_SCRIPTS
 └─ instances/<instance id>/
-   ├─ definition.env   (optional) what is different for this machine
-   ├─ hold             (empty file; only the operator deletes it)
-   ├─ local            (empty file; only the operator deletes it)
-   ├─ install          (empty file; stage 0 deletes it after a successful install)
-   └─ report           (stage 0 writes it: what it does, and why)
+   ├─ hold                                 empty. Stay in the memory OS. Wins over everything
+   ├─ status                               the machine writes this for operators and the CLI
+   ├─ boot/                                at most one empty file
+   │  ├─ disk0                             the memory OS, same as no boot file
+   │  ├─ disk1                             boot OS 1
+   │  └─ disk2                             boot OS 2
+   ├─ disk1/
+   │  ├─ definition.env                   settings for disk 1 only
+   │  ├─ install                           empty. Wipe and install disk 1
+   │  └─ nextboot                          empty. After install, boot disk 1
+   └─ disk2/                               the same layout for disk 2
 ```
 
-| File | What the machine does |
+| Request | What happens at the next boot |
 |---|---|
-| `hold` | Stays in stage 0 with the SSM agent and touches no disk. Wins over every other file. |
-| `local` | Boots stage 2, even when `install` is there. `install` is left in S3. |
-| `install` | Stage 0 writes stage 1 to disk 0 and stage 2 to disk 1, deletes `install`, and boots stage 1. |
-| none of them | Boots stage 2. |
+| `hold` | Stay in the memory OS with SSM. Touch no OS disk. Wins over every other file. |
+| `boot/disk1` or `boot/disk2` | Stage 1 of that disk starts its OS when it is installed. |
+| no `boot/` file | Same as `boot/disk0`. Stay in the memory OS unless an install is pending. |
+| `diskN/install` with `boot/disk0` | The memory OS wipes disk N and installs. Without any `nextboot` it stays in the memory OS afterward. |
+| `diskN/install` and `diskN/nextboot` | Install disk N, then reboot into that OS. A single `nextboot` may also select the other disk if it already has an OS. |
+| `disk1/install` and `disk2/install` | Install both OS disks in one pass, then obey `nextboot` if it is set. |
 
-Precedence, always: `hold`, `local`, `install`.
+You cannot combine `install` with `boot/disk1` or `boot/disk2`. The Go utility enforces the 13 valid states and the
+error cases. The full table is in [two-os-disks-design.md](docs/two-os-disks-design.md).
 
-`definition.env` is text. Nothing runs it:
+`definition.env` is text. Nothing runs it. Each OS disk can override settings independently. This example assumes the referenced images and scripts exist.
 
 ```
-# OCI image of the stage 1 kernel and initramfs
 STAGE1_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage1
-# OCI image of the full OS for disk 1
 STAGE2_IMAGE=docker.io/config0/ec2-boot-image-rocky:10-stage2
-# the default. kexec for a stage 2 whose kernel differs from that of stage 1
 TRANSITION=switchroot
-# optional: scripts/<name> objects, separated by commas, with no spaces. See "Scripts"
+KERNEL_OPTIONS=loglevel=4
 STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh
 STAGE2_SCRIPTS=10-hostname.sh,20-join-cluster.sh
 ```
 
-Each key is looked up on its own, in this order. The first file that has the key gives it. That holds for a list of
-scripts too: the list of an instance replaces the list of the definition, they are not merged.
+Each key is looked up on its own. The first file that has the key wins. Lists are not merged.
 
-1. `instances/<instance id>/definition.env`. It can also have `DEFINITION=<name>`.
-2. `definitions/<DEFINITION>/definition.env`, or, without `DEFINITION`, `definitions/<group-id tag>/definition.env`.
-   A `DEFINITION` whose folder does not exist is an error. A group-id without a folder is skipped.
+1. `instances/<instance id>/disk<N>/definition.env`. It may set `DEFINITION=<name>`.
+2. `definitions/<DEFINITION>/definition.env`, or without `DEFINITION` on the instance file, `definitions/<group-id tag>/definition.env`.
+   A `DEFINITION` whose folder is missing is an error. A group-id tag with no folder is skipped.
 3. `definitions/default/definition.env`
 
-A mistake in any of these files is an error, never a reason to try the next file: a line without `=`, a
-`TRANSITION` other than `switchroot` and `kexec`, `DEFINITION` in a definition. So a mistake in `default`
-stops every machine that boots without `hold`. `ec2-install-boot check` finds it. An unknown key is ignored with
-a warning. A missing `STAGE1_IMAGE` or `STAGE2_IMAGE`, or a missing script of `STAGE2_SCRIPTS`, fails only an install.
-A list of scripts with a mistake in it, or a missing script of `STAGE0_SCRIPTS`, keeps a machine in stage 0 when it gets
-there. Stage 1 ignores both lists, so stage 2 still boots.
+Run `ec2-install-boot check` to find invalid settings. A malformed file blocks the affected install.
+The memory OS checks every requested image and script before wiping either disk. Stage 1 can still
+start an installed OS with a broken definition.
+
+`KERNEL_OPTIONS` accepts one line without double quotes, dollar signs or backslashes. The memory OS
+writes it to `/diskN/options.cfg` at install time and when selecting that OS. After changing options
+with `instance set ID --disk N --kernel-options "loglevel=4"`, boot through the memory OS to refresh
+the file. Both GRUB and kexec use the stored options.
 
 ### Scripts
 
