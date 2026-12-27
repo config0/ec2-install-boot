@@ -52,39 +52,31 @@ func TestStartWorkflowImplicitDeployStaleStatusNoWriteEvenWithYes(t *testing.T) 
 	}
 }
 
-func TestStartWorkflowImplicitDeployQueuedBootDisk0NoWriteEvenWithYes(t *testing.T) {
-	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
-	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
-	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
-	w.write("instances/i-1/boot/disk0", "")
+func TestStartWorkflowImplicitDeployOutOfSyncMarkerNoWriteEvenWithYes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"queued boot disk0", "instances/i-1/boot/disk0"},
+		{"newer hold sole marker", "instances/i-1/hold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+			w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+			w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
+			w.write(tc.key, "")
 
-	_, _, _, err := startWorkflowCall(t, w, "deploy", func(c *call) { c.yes = true })
-	if err == nil || !strings.Contains(err.Error(), "pick a disk") {
-		t.Fatalf("want implicit refusal with queued boot disk0 and --yes, got %v", err)
-	}
-	for _, c := range w.Calls() {
-		if strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "ec2:RebootInstances") {
-			t.Fatalf("out-of-sync implicit deploy must not write or reboot: %v", w.Calls())
-		}
-	}
-}
-
-func TestStartWorkflowImplicitDeployNewerHoldSoleMarkerNoWriteEvenWithYes(t *testing.T) {
-	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
-	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
-	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
-	w.write("instances/i-1/hold", "")
-
-	_, _, _, err := startWorkflowCall(t, w, "deploy", func(c *call) { c.yes = true })
-	if err == nil || !strings.Contains(err.Error(), "pick a disk") {
-		t.Fatalf("want implicit refusal with newer hold only and --yes, got %v", err)
-	}
-	for _, c := range w.Calls() {
-		if strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "ec2:RebootInstances") {
-			t.Fatalf("out-of-sync implicit deploy must not write or reboot: %v", w.Calls())
-		}
+			_, _, _, err := startWorkflowCall(t, w, "deploy", func(c *call) { c.yes = true })
+			if err == nil || !strings.Contains(err.Error(), "pick a disk") {
+				t.Fatalf("want implicit refusal with --yes, got %v", err)
+			}
+			for _, c := range w.Calls() {
+				if strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "s3:DeleteObject") || strings.HasPrefix(c, "ec2:RebootInstances") {
+					t.Fatalf("out-of-sync implicit deploy must not write, delete or reboot: %v", w.Calls())
+				}
+			}
+		})
 	}
 }
 

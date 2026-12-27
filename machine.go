@@ -596,6 +596,9 @@ func operatorRunningOS(m machine) runningOSEvidence {
 		}
 	}
 	if w == "" {
+		if _, ok := m.files["status"]; ok {
+			return runningOSEvidence{}
+		}
 		return runningOSEvidence{Disk: 0, Certain: true}
 	}
 	if w == runs || w == stays {
@@ -607,7 +610,7 @@ func operatorRunningOS(m machine) runningOSEvidence {
 	if w == starts && m.status.boot == "disk2" {
 		return runningOSEvidence{Disk: 2, Certain: true}
 	}
-	return runningOSEvidence{Disk: 0, Certain: true}
+	return runningOSEvidence{}
 }
 
 // operatorInstallWipeCautions is why setup, deploy and instance install need --yes before they wipe (sections 10–11).
