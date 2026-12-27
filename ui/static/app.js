@@ -248,55 +248,166 @@ function bar(rows) {
 }
 
 /* ---------- the actions on machines ---------- */
-// What each action says, and what the button says that confirms it. box: the dialog asks first, and has a box
-// to reboot now. reboots: the action is a reboot.
+// box: the dialog asks first, with a reboot checkbox when the machine runs. reboots: the action is always a reboot.
+// confirm: the dialog asks even when the action does not reboot. pickDisk / pickBoot: labelled selects in the dialog.
+const TAKES_REBOOT = new Set(['install', 'boot', 'hold', 'clear-hold']);
 const VERBS = {
-  install: { title: 'Install', ok: reboot => (reboot ? 'Wipe disk 1, install and reboot' : 'Set install'), box: true, danger: true,
-    text: 'The next boot wipes disk 1 and installs stage 1 and stage 2. What is on disk 1 is lost.' },
+  install: { title: 'Install', pickDisk: 'install', pickBoot: true, box: true, danger: true },
+  boot: { title: 'Boot', pickDisk: 'boot', box: true, danger: opts => opts.disk === '0' },
   reboot: { title: 'Reboot', ok: 'Reboot', reboots: true },
-  hold: { title: 'Hold', ok: 'Hold', box: true, text: 'The next boot stays in stage 0, with SSM, and touches no disk.' },
-  local: { title: 'Boot local', ok: 'Boot local', box: true, text: 'The next boots boot stage 2, also with install there.' },
+  hold: { title: 'Hold', ok: 'Hold', box: true, text: 'The next boot stays in the memory OS, with SSM, and touches no OS disk.' },
   'clear-hold': { title: 'Clear hold on', ok: 'Clear hold', box: true, text: 'The next boot goes on as the other files say.' },
-  'clear-local': { title: 'Clear local on', ok: 'Clear local', box: true, text: 'The next boot goes on as the other files say.' },
-  'clear-install': { title: 'Clear install on', ok: 'Clear install' },
-  forget: { title: 'Forget', ok: 'Delete the folder', danger: true },
+  forget: { title: 'Forget', ok: 'Delete the folder', danger: true, confirm: true,
+    text: 'This deletes the folder of the machine in S3. It does not terminate the instance in EC2.' },
 };
 
-// The button of the second dialog says what the API then does.
-const okText = (verb, reboot) => {
+const BOOT_DISK_OPTS = [
+  { value: '0', text: 'Memory OS (cancels hold and any queued install)' },
+  { value: '1', text: 'Disk 1 (installed OS 1)' },
+  { value: '2', text: 'Disk 2 (installed OS 2)' },
+];
+const INSTALL_DISK_OPTS = [
+  { value: '1', text: 'Disk 1' },
+  { value: '2', text: 'Disk 2' },
+  { value: '1,2', text: 'Disk 1 and disk 2' },
+];
+const INSTALL_BOOT_OPTS = [
+  { value: '', text: 'Stay in the memory OS after install' },
+  { value: '1', text: 'Boot disk 1 after install' },
+  { value: '2', text: 'Boot disk 2 after install' },
+];
+
+const disksWiped = disk => (disk === '1,2' ? 'disks 1 and 2' : 'disk ' + disk);
+const replaceNote = () => h('p', { class: 'soft' }, 'This replaces any hold, install, or nextboot already set for these machines, including a queued install on another disk.');
+
+function installExplain(disk, boot) {
+  const kids = [h('p', {}, `The memory OS wipes ${disksWiped(disk)} and installs stage 1 and stage 2 on each selected disk. What is on ${disksWiped(disk)} is lost.`)];
+  if (boot === '1') kids.push(h('p', {}, 'After the install it boots disk 1.'));
+  else if (boot === '2') kids.push(h('p', {}, 'After the install it boots disk 2.'));
+  else kids.push(h('p', {}, 'After the install it stays in the memory OS.'));
+  return kids;
+}
+
+function bootExplain(disk) {
+  if (disk === '0') return h('p', {}, 'The next boot stays in the memory OS and cancels any hold and any queued install on either disk.');
+  return h('p', {}, `The next boot starts disk ${disk}. Any hold and any queued install on either disk are removed first.`);
+}
+
+function installOkLabel(opts) {
+  let s = 'Wipe ' + disksWiped(opts.disk) + ' and install';
+  if (opts.boot === '1') s += ', then boot disk 1';
+  else if (opts.boot === '2') s += ', then boot disk 2';
+  if (opts.reboot) s += ' and reboot';
+  return s;
+}
+
+function bootOkLabel(opts) {
+  const base = opts.disk === '0' ? 'Boot the memory OS' : 'Boot disk ' + opts.disk;
+  return opts.reboot ? base + ' and reboot' : base;
+}
+
+function actionDanger(verb, opts) {
+  const d = VERBS[verb].danger;
+  if (typeof d === 'function') return d(opts);
+  return !!d;
+}
+
+function actionOkLabel(verb, opts) {
+  if (verb === 'install') return installOkLabel(opts);
+  if (verb === 'boot') return bootOkLabel(opts);
   const ok = VERBS[verb].ok;
-  return typeof ok === 'function' ? ok(reboot) : verb === 'reboot' || !reboot ? ok : ok + ' and reboot';
-};
+  if (typeof ok === 'function') return ok(opts.reboot);
+  return verb === 'reboot' || !opts.reboot ? ok : ok + ' and reboot';
+}
 
-// act does one action on machines, with labels the names to show. The dialog asks first, for every reboot too, and names the
-// machines. It asks the API without "yes" first. It resolves when the person and the API are done: null when nothing was
-// sent, else {done, reboot}.
+function whoList(ids, labels) {
+  return h('ul', { class: 'who' }, ids.map((id, i) => h('li', {}, labels[i] === id ? code(id) : [labels[i], ' ', code(id)])));
+}
+
+// askActionChoices asks for disk and boot before install or boot. Cancel resolves null.
+function askActionChoices(verb, who, ids, labels, running) {
+  const v = VERBS[verb];
+  const names = whoList(ids, labels);
+  const diskOpts = v.pickDisk === 'boot' ? BOOT_DISK_OPTS : INSTALL_DISK_OPTS;
+  const diskSel = h('select', { id: 'action-disk', 'aria-label': 'Disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
+  const bootSel = v.pickBoot ? h('select', { id: 'action-boot', 'aria-label': 'After install' },
+    INSTALL_BOOT_OPTS.map(o => h('option', { value: o.value }, o.text))) : null;
+  let okButton = null;
+  const explain = h('div', {});
+  const rebootInput = running ? h('input', { type: 'checkbox', checked: true }) : null;
+  const read = () => ({
+    disk: diskSel.value,
+    boot: bootSel ? bootSel.value : '',
+    reboot: rebootInput ? rebootInput.checked : false,
+  });
+  const paint = () => {
+    const opts = read();
+    okButton.textContent = actionOkLabel(verb, opts);
+    okButton.className = 'btn ' + (actionDanger(verb, opts) ? 'wipe' : 'pri');
+    explain.replaceChildren(...(verb === 'install' ? installExplain(opts.disk, opts.boot) : [bootExplain(opts.disk)]));
+  };
+  diskSel.addEventListener('change', paint);
+  if (bootSel) bootSel.addEventListener('change', paint);
+  if (rebootInput) rebootInput.addEventListener('change', paint);
+  const rebootBox = rebootInput ? h('label', { class: 'box' }, rebootInput, 'Reboot now') : null;
+  const form = h('form', { method: 'dialog' },
+    h('h2', { id: 'dlg-t' }, `${v.title} ${who}?`),
+    replaceNote(), explain, names,
+    h('label', { class: 'field' }, h('span', {}, verb === 'install' ? 'Wipe and install on' : 'Boot target'), diskSel),
+    bootSel ? h('label', { class: 'field' }, h('span', {}, 'After install'), bootSel) : null,
+    rebootBox,
+    h('div', { class: 'foot' }, h('button', { class: 'btn', value: 'cancel' }, 'Cancel'), okButton = h('button', { class: 'btn pri', value: 'ok' }, '')));
+  paint();
+  const dlg = $('#dlg');
+  dlg.replaceChildren(form);
+  dlg.returnValue = '';
+  return new Promise(resolve => {
+    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? read() : null), { once: true });
+    dlg.showModal();
+  });
+}
+
+// act does one action on machines, with labels the names to show. The dialog asks first and names the machines with ids.
+// It asks the API without yes first. It resolves when the person and the API are done: null when nothing was sent,
+// else {done, reboot}.
 async function act(verb, ids, labels, running = true) {
   const v = VERBS[verb];
   const who = labels.length === 1 ? labels[0] : plural(ids.length, 'machine');
-  let reboot = !!v.reboots;
-  if (v.box || v.reboots) {
-    const names = h('ul', { class: 'who' }, ids.map((id, i) => h('li', {}, labels[i] === id ? code(id) : [labels[i], ' ', code(id)])));
-    const go = await ask({ title: `${v.title} ${who}?`, parts: [v.text && h('p', {}, v.text), names], ok: v.ok, danger: v.danger, reboot: v.box && running ? true : undefined });
+  let opts = { reboot: !!v.reboots };
+  if (v.pickDisk) {
+    const go = await askActionChoices(verb, who, ids, labels, running);
     if (!go) return null;
-    if (v.box) ({ reboot } = go);
+    opts = go;
+  } else if (v.confirm || v.box || v.reboots) {
+    const names = whoList(ids, labels);
+    const parts = [];
+    if (v.text) parts.push(h('p', {}, v.text));
+    parts.push(names);
+    const go = await ask({ title: `${v.title} ${who}?`, parts, ok: v.ok, danger: v.danger, reboot: v.box && running ? true : undefined });
+    if (!go) return null;
+    if (v.box) ({ reboot: opts.reboot } = go);
   }
-  return send(verb, ids, reboot, false, who);
+  return send(verb, ids, opts, false, who);
 }
 
-async function send(verb, ids, reboot, yes, who) {
+async function send(verb, ids, opts, yes, who) {
   const v = VERBS[verb];
+  const reboot = !!opts.reboot;
+  const body = { ids, yes: !!yes };
+  if (TAKES_REBOOT.has(verb)) body.reboot = reboot;
+  if (opts.disk != null && opts.disk !== '') body.disk = String(opts.disk);
+  if (opts.boot) body.boot = String(opts.boot);
   try {
     const sentAt = Date.now();
-    const r = await api('POST', 'instances/' + verb, { ids, reboot, yes });
+    const r = await api('POST', 'instances/' + verb, body);
     if (reboot) for (const id of ids) rebooted[id] = sentAt;
     toast(r.output);
     return { done: true, reboot };
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
     if (e.status === 409 && e.needYes && !yes) {
-      const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: okText(verb, reboot), danger: v.danger });
-      return go ? send(verb, ids, reboot, true, who) : { done: false, reboot: false };
+      const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: actionOkLabel(verb, opts), danger: actionDanger(verb, opts) });
+      return go ? send(verb, ids, opts, true, who) : { done: false, reboot: false };
     }
     await ask({ title: `${v.title} ${who}`, parts: sentences(e) });
     return { done: false, reboot: false };
@@ -424,7 +535,10 @@ async function machinesPage(_, params) {
     history.replaceState(null, '', '#/machines' + (p.size ? '?' + p : ''));
   };
 
-  const doAll = verb => actThenRoute(verb, [...chosen].map(id => rows.find(m => m.INSTANCE_ID === id)));
+  const doAll = verb => {
+    const machines = [...chosen].map(id => rows.find(m => m.INSTANCE_ID === id));
+    actThenRoute(verb, machines);
+  };
 
   const drawTools = () => {
     const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, disk definition, image or state', placeholder: 'Find by name, id or disk definition', value: view.q,
@@ -434,7 +548,7 @@ async function machinesPage(_, params) {
     const pending = h('input', { type: 'checkbox', id: 'pending', checked: view.pending, onchange: e => { view.pending = e.target.checked; keep(); draw(false); } });
     if (chosen.size) {
       tools.replaceChildren(h('b', {}, plural(chosen.size, 'machine') + ' selected'),
-        h('div', { class: 'btns' }, ['hold', 'local', 'reboot', 'install'].map(v => actionButton({ class: v === 'install' ? 'btn sm bad' : 'btn sm', onclick: () => doAll(v) }, VERBS[v].title)),
+        h('div', { class: 'btns' }, ['hold', 'boot', 'reboot', 'install'].map(v => actionButton({ class: v === 'install' ? 'btn sm bad' : 'btn sm', onclick: () => doAll(v) }, VERBS[v].title)),
           h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); all.focus(); } }, 'Clear the selection')));
     } else {
       tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
@@ -511,7 +625,8 @@ const moving = m => m.NOW === 'stage 0 runs' || stateOf(m).label === 'Moving';
 function actThenRoute(verb, machines, to) {
   return exclusive(async () => {
     const mine = generation;
-    const r = await act(verb, machines.map(m => m.INSTANCE_ID), machines.map(label));
+    const running = machines.some(m => m.EC2_STATE === 'running');
+    const r = await act(verb, machines.map(m => m.INSTANCE_ID), machines.map(label), running);
     if (r?.done && mine === generation) {
       if (to) location.hash = to;
       else route();
@@ -615,9 +730,8 @@ function paintMachine(page, m, watchState) {
       h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')) : null;
   const factRow = (fact, value, from) => h('tr', {}, h('td', { 'data-l': 'Fact' }, h('b', {}, fact)), h('td', { class: 'wide full', 'data-l': 'Value' }, value), h('td', { 'data-l': 'Told by' }, from));
   const state = stateOf(m);
-  const primary = files.hold ? 'clear-hold' : files.local ? 'clear-local' : files.install ? 'clear-install'
-    : state.group === 'needs' || !running ? 'hold' : 'reboot';
-  const action = (verb, disabled) => button(verb, VERBS[verb].ok, verb === primary ? 'pri' : '', disabled);
+  const primary = files.hold ? 'clear-hold' : state.group === 'needs' || !running ? 'hold' : 'reboot';
+  const action = (verb, text, disabled) => button(verb, text || (typeof VERBS[verb].ok === 'string' ? VERBS[verb].ok : VERBS[verb].title), verb === primary ? 'pri' : '', disabled);
 
   const values = h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, 'The keys of the machine and the file that gives each'),
     h('thead', {}, h('tr', {}, ['Key', 'Value', 'Comes from'].map(t => h('th', { scope: 'col' }, t)))),
@@ -640,9 +754,8 @@ function paintMachine(page, m, watchState) {
         h('span', {}, 'Definition ', m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : 'not known'), h('span', {}, 'EC2: ' + m.EC2_STATE))),
       h('div', { class: 'btns' },
         action(files.hold ? 'clear-hold' : 'hold'),
-        action(files.local ? 'clear-local' : 'local'),
-        action('reboot', !running),
-        files.install ? action('clear-install') : null,
+        action('boot', 'Boot'),
+        action('reboot', 'Reboot', !running),
         button('install', 'Install', 'bad'))),
     banner,
     problems.map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
