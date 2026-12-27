@@ -92,16 +92,32 @@ func workflowWatchInstallDisk(m machine, ctx workflowWatchContext) int {
 	return 0
 }
 
+// workflowWatchRunsPhaseStart is the RFC3339 time on a "runs" status when it marks the start of the
+// current install phase. The memory OS keeps it across retries (sections 7, 8).
+func workflowWatchRunsPhaseStart(m machine, requestAt time.Time) (time.Time, bool) {
+	if m.status.word != runs {
+		return time.Time{}, false
+	}
+	bodyAt, err := time.Parse(time.RFC3339, m.status.time)
+	if err != nil {
+		return time.Time{}, false
+	}
+	statusAt := m.files["status"]
+	if !bodyAt.After(requestAt) || bodyAt.After(statusAt) {
+		return time.Time{}, false
+	}
+	return bodyAt, true
+}
+
 // workflowWatchInstallOrigin is when the 15 minute install clock starts for disk N (sections 7, 8, 11).
-// Disk 1 is always the operator request. Disk 2 uses a memory OS "runs" status newer than the request when present.
+// Disk 1 is always the operator request. Disk 2 uses the stable runs phase start when present.
 func workflowWatchInstallOrigin(m machine, ctx workflowWatchContext, disk int) time.Time {
 	switch disk {
 	case 1:
 		return ctx.RequestAt
 	case 2:
-		statusAt := m.files["status"]
-		if m.status.word == runs && statusAt.After(ctx.RequestAt) {
-			return statusAt
+		if t, ok := workflowWatchRunsPhaseStart(m, ctx.RequestAt); ok {
+			return t
 		}
 		return ctx.RequestAt
 	default:

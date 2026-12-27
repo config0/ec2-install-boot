@@ -28,10 +28,13 @@ mount() {
   mount_calls=$((mount_calls + 1))
 }
 
+runs_since_calls=()
 ec2-install-boot() {
   [[ $1 = self && $2 = status ]] || die "unexpected command $*"
   shift 2
   status_calls+=("$*")
+  runs_since_calls+=("${EIB_RUNS_SINCE:-}")
+  [ "$1" = runs ] && printf '%s\n' "${EIB_RUNS_SINCE:-}" >>"$work/runs-since-log"
   printf '%s\n' "$*" >> "$work/status-calls"
   if [ "$1" = stays ]; then
     tail -n 1 "$work/log" > "$work/reason"
@@ -68,13 +71,14 @@ reset_run() {
   memory_reboot_target=
   memory_disk0_mounted=no
   status_calls=()
+  runs_since_calls=()
   status_rc=0
   mount_calls=0
   steps=
   rm -rf "${disk0:?}"/*
   mkdir -p "$disk0"
   : > "$work/log"
-  rm -f "$work/runs-published" "$work/runs-retry-published" "$work/status-calls"
+  rm -f "$work/runs-published" "$work/runs-retry-published" "$work/runs-since" "$work/disk2-since" "$work/runs-since-log" "$work/status-calls"
   base_state
 }
 
@@ -184,6 +188,9 @@ memory_status runs
 memory_status runs
 expect_rc initial_runs_once 0 test "${#status_calls[@]}" = 1
 expect_rc initial_runs_flag 0 test -f "$work/runs-published"
+expect_rc initial_runs_since_file 0 test -f "$work/runs-since"
+expect_rc initial_runs_since_env 0 test -n "${runs_since_calls[0]}"
+expect_rc initial_runs_since_matches 0 test "${runs_since_calls[0]}" = "$(<"$work/runs-since")"
 
 reset_run
 fill_complete disk1 one
@@ -194,6 +201,7 @@ status_rc=0
 memory_status runs
 expect_rc initial_runs_retries_after_fail 0 test "${#status_calls[@]}" = 2
 expect_rc initial_runs_flag_after_success 0 test -f "$work/runs-published"
+expect_rc initial_runs_stable_since 0 test "${runs_since_calls[0]}" = "${runs_since_calls[1]}"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -210,8 +218,10 @@ reset_run
 fill_complete disk1 same-img
 memory_mount_disk0
 : >"$work/runs-published"
+printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
 memory_status runs yes
 expect_rc completion_runs_forced 0 test "${status_calls[0]}" = 'runs disk0 same-img '
+expect_rc completion_runs_forced_since 0 test "${runs_since_calls[0]}" = '2026-06-01T12:00:00Z'
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -223,13 +233,17 @@ reset_run
 fill_complete disk1 one
 memory_mount_disk0
 memory_status runs
+since_at_first="${runs_since_calls[0]}"
 : >"$work/status-calls"
+: >"$work/runs-since-log"
 exit75
 expect_rc retry_publishes_runs_once 0 test "$(retry_status_calls)" = 1
 expect_rc retry_publishes_runs_word 0 test "$(retry_last_status)" = 'runs disk0 one '
 expect_rc retry_flag 0 test -f "$work/runs-published"
 expect_rc retry_retry_flag 0 test -f "$work/runs-retry-published"
 expect_rc retry_skips_stays 1 grep -qx 'stays disk0' "$work/status-calls"
+expect_rc retry_same_runs_since 0 test "$(<"$work/runs-since")" = "$since_at_first"
+expect_rc retry_on_exit_exports_since 0 test "$(tail -n 1 "$work/runs-since-log")" = "$since_at_first"
 
 reset_run
 fill_complete disk1 one
@@ -254,6 +268,40 @@ status_rc=0
 exit75
 expect_rc retry_flag_after_success 0 test "$(retry_status_calls)" = 1
 expect_rc retry_retry_flag_after_success 0 test -f "$work/runs-retry-published"
+
+reset_run
+printf '2026-01-01T00:00:00Z\n' >"$work/runs-since"
+patch_state DISK2_INSTALL yes
+memory_begin_disk2_phase
+expect_rc disk2_phase_created 0 test -f "$work/disk2-since"
+expect_rc disk2_phase_once 0 test "$(<"$work/disk2-since")" '!=' '2026-01-01T00:00:00Z'
+disk2_ts=$(<"$work/disk2-since")
+memory_begin_disk2_phase
+expect_rc disk2_phase_not_reset 0 test "$(<"$work/disk2-since")" = "$disk2_ts"
+
+reset_run
+printf '2026-06-15T08:00:00Z\n' >"$work/runs-since"
+patch_state DISK2_INSTALL yes
+memory_mount_disk0
+memory_export_runs_since
+expect_rc disk2_only_uses_initial_since 0 test "$EIB_RUNS_SINCE" = '2026-06-15T08:00:00Z'
+unset EIB_RUNS_SINCE
+printf '2026-06-15T09:00:00Z\n' >"$work/disk2-since"
+memory_export_runs_since
+expect_rc dual_uses_disk2_since 0 test "$EIB_RUNS_SINCE" = '2026-06-15T09:00:00Z'
+
+reset_run
+printf '2026-01-01T00:00:00Z\n' >"$work/runs-since"
+patch_state DISK2_INSTALL yes
+fill_complete disk1 img-one
+memory_mount_disk0
+memory_begin_disk2_phase
+disk2_since=$(<"$work/disk2-since")
+expect_rc dual_disk2_since_before_completion 0 test -n "$disk2_since"
+: >"$work/runs-published"
+runs_since_calls=()
+memory_status runs yes
+expect_rc dual_completion_uses_disk2_since 0 test "${runs_since_calls[0]}" = "$disk2_since"
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

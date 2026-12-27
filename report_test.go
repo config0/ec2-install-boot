@@ -38,3 +38,53 @@ func TestParseStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusTimestamp(t *testing.T) {
+	phaseStart := time.Date(2026, 12, 27, 3, 10, 0, 0, time.UTC)
+	later := time.Date(2026, 12, 27, 4, 0, 0, 0, time.UTC)
+
+	t.Run("runs empty uses now", func(t *testing.T) {
+		t.Setenv(envRunsSince, "")
+		got, err := statusTimestamp(runs, later)
+		if err != nil || !got.Equal(later.UTC()) {
+			t.Fatalf("got %v err %v", got, err)
+		}
+	})
+
+	t.Run("runs valid env ignores now", func(t *testing.T) {
+		t.Setenv(envRunsSince, "2026-12-27T03:10:00Z")
+		got, err := statusTimestamp(runs, later)
+		if err != nil || !got.Equal(phaseStart) {
+			t.Fatalf("got %v err %v", got, err)
+		}
+	})
+
+	t.Run("repeated runs same phase time", func(t *testing.T) {
+		t.Setenv(envRunsSince, phaseStart.Format(time.RFC3339))
+		first, err := statusTimestamp(runs, phaseStart.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := statusTimestamp(runs, later)
+		if err != nil || !second.Equal(first) {
+			t.Fatalf("first %v second %v", first, second)
+		}
+	})
+
+	t.Run("runs invalid env", func(t *testing.T) {
+		t.Setenv(envRunsSince, "not-a-time")
+		if _, err := statusTimestamp(runs, later); err == nil {
+			t.Fatal("want error")
+		}
+	})
+
+	for _, word := range []string{stays, starts} {
+		t.Run(word+" ignores env", func(t *testing.T) {
+			t.Setenv(envRunsSince, phaseStart.Format(time.RFC3339))
+			got, err := statusTimestamp(word, later)
+			if err != nil || !got.Equal(later.UTC()) {
+				t.Fatalf("got %v err %v", got, err)
+			}
+		})
+	}
+}

@@ -15,7 +15,10 @@ on_exit() {
     memory_status stays
   fi
   if [ "$rc" = 75 ] && [ "$memory_disk0_mounted" = yes ] && [ ! -f "$work/runs-retry-published" ]; then
+    memory_ensure_runs_since
+    memory_export_runs_since
     boot_status runs disk0 "$work/runs-retry-published"
+    unset EIB_RUNS_SINCE
   fi
   if [ "$memory_disk0_mounted" = yes ]; then
     umount "$disk0" || say "cannot unmount disk 0"
@@ -112,6 +115,31 @@ memory_mount_disk0() {
   memory_disk0_mounted=yes
 }
 
+# The install phase clock for workflow watch (sections 7, 8, 11). Go reads EIB_RUNS_SINCE on runs only.
+memory_ensure_runs_since() {
+  [ -f "$work/runs-since" ] || date -u +%Y-%m-%dT%H:%M:%SZ >"$work/runs-since"
+}
+
+memory_export_runs_since() {
+  local since
+  if [ -f "$work/disk2-since" ]; then
+    since=$(<"$work/disk2-since")
+  elif [ -f "$work/runs-since" ]; then
+    since=$(<"$work/runs-since")
+  else
+    return 0
+  fi
+  export EIB_RUNS_SINCE=$since
+}
+
+# Dual install only: start the disk 2 phase clock once when disk 1 has finished, before completion runs.
+memory_begin_disk2_phase() {
+  disk_install_requested disk2 || return 0
+  [ -f "$work/runs-since" ] || return 0
+  [ -f "$work/disk2-since" ] && return 0
+  date -u +%Y-%m-%dT%H:%M:%SZ >"$work/disk2-since"
+}
+
 memory_status() {
   local word=$1 force=${2:-}
   if [ "$memory_disk0_mounted" = yes ]; then
@@ -122,7 +150,14 @@ memory_status() {
     if [ "$word" = runs ] && [ -z "$force" ]; then
       flag=$work/runs-published
     fi
+    if [ "$word" = runs ]; then
+      memory_ensure_runs_since
+      memory_export_runs_since
+    else
+      unset EIB_RUNS_SINCE
+    fi
     boot_status "$word" disk0 "$flag"
+    unset EIB_RUNS_SINCE
   else
     ec2-install-boot self status "$word" ||
       say "cannot write the status to S3, going on"

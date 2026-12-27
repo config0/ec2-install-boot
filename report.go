@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -21,6 +22,25 @@ const (
 
 // starts is the status word when stage 1 boots its OS. It lives in instances/<id>/status with runs and stays.
 const starts = "starts"
+
+// envRunsSince is set by the memory OS for the whole runs phase. Section 8.
+const envRunsSince = "EIB_RUNS_SINCE"
+
+// statusTimestamp is the RFC3339 time for the first line of status. Runs may use envRunsSince; stays and starts use now.
+func statusTimestamp(word string, now time.Time) (time.Time, error) {
+	if word != runs {
+		return now.UTC(), nil
+	}
+	raw := strings.TrimSpace(os.Getenv(envRunsSince))
+	if raw == "" {
+		return now.UTC(), nil
+	}
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s is not RFC3339: %q", envRunsSince, raw)
+	}
+	return at.UTC(), nil
+}
 
 // journal returns the last lines of the boot service. --sync waits for the lines that are on their way.
 var journal = func(ctx context.Context) ([]byte, error) {
@@ -175,8 +195,12 @@ func selfStatus(ctx context.Context, word string, triple []string) error {
 	if err != nil {
 		lines = fmt.Appendf(nil, "the journal cannot be read: %v\n", err)
 	}
+	at, err := statusTimestamp(word, time.Now())
+	if err != nil {
+		return err
+	}
 	var body strings.Builder
-	fmt.Fprintf(&body, "%s %s %s\n", time.Now().UTC().Format(time.RFC3339), version, word)
+	fmt.Fprintf(&body, "%s %s %s\n", at.Format(time.RFC3339), version, word)
 	fmt.Fprintf(&body, "BOOT=%s\n", boot)
 	fmt.Fprintf(&body, "DISK1=%s\n", disk1)
 	fmt.Fprintf(&body, "DISK2=%s\n", disk2)
