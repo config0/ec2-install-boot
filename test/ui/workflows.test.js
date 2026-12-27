@@ -89,6 +89,10 @@ async function waitForServer() {
       await dialog.locator('button[value=ok]').click();
     } catch { /* no second confirmation */ }
   };
+  const confirmOnce = async () => {
+    await dialog.locator('button[value=ok]').waitFor();
+    await dialog.locator('button[value=ok]').click();
+  };
   const pillAfter = { Setup: 'OS 1', Deploy: 'OS 2', 'Boot now': 'OS 1', Repair: 'Holding', Resume: 'OS 1' };
   const runWorkflow = async (name, { disk, definition, boot } = {}) => {
     await workflows().scrollIntoViewIfNeeded();
@@ -143,6 +147,7 @@ async function waitForServer() {
 
     // Repair to the memory OS, then resume the request in S3.
     await runWorkflow('Repair');
+    const holdingSnap = await (await fetch(BASE + 'api/instances/' + id)).json();
     same((await keys('instances/' + id + '/')).includes(`instances/${id}/hold`), true, 'repair writes hold');
     await runWorkflow('Resume');
 
@@ -170,7 +175,7 @@ async function waitForServer() {
     await dialog.locator('button[value=cancel]').click();
     same(await calls(), [], 'deploy cancel makes no call');
 
-    // Finding 3: while workflow watch polls code 3, Repair then cancel must not stop the watch.
+    // While workflow watch polls code 3, Repair then cancel must not stop the watch.
     const watchPath = '**/api/workflows/' + id + '/watch';
     let mockCode3 = true;
     const onWatchCode3 = async route => {
@@ -201,7 +206,7 @@ async function waitForServer() {
     await workflowDone();
     await settled('Holding');
 
-    // Finding 4: a late instance read from the first workflow must not beat a newer workflow watch.
+    // A late instance read from the first workflow must not beat a newer workflow watch.
     await runWorkflow('Resume');
     const staleSnap = await (await fetch(BASE + 'api/instances/' + id)).json();
     same(!!staleSnap.HOLD, false, 'stale snapshot is not holding');
@@ -210,12 +215,22 @@ async function waitForServer() {
     let holdStaleGet = false;
     let releaseStale;
     const staleGate = new Promise(r => { releaseStale = r; });
+    let staleRequest;
+    let resolveStaleArrived;
+    const staleGetArrived = new Promise(r => { resolveStaleArrived = r; });
+    let serveHolding = false;
     await page.route(instPath, async route => {
       if (route.request().method() !== 'GET') return route.continue();
       if (holdStaleGet) {
         holdStaleGet = false;
+        staleRequest = route.request();
+        resolveStaleArrived();
         await staleGate;
         await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(staleSnap) });
+        return;
+      }
+      if (serveHolding) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(holdingSnap) });
         return;
       }
       await route.continue();
@@ -242,18 +257,23 @@ async function waitForServer() {
       await route.continue();
     };
     await page.route(watchPath, onWatchRace);
-    const staleGetSeen = page.waitForRequest(r => r.method() === 'GET' && r.url().includes('/api/instances/' + id));
     await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
-    await confirmOk();
+    await confirmOnce();
     await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
-    await staleGetSeen;
+    await staleGetArrived;
+    const staleDone = page.waitForResponse(r => r.request() === staleRequest);
     secondWatchPolls = true;
+    serveHolding = true;
     const repair2 = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/workflows/' + id + '/repair') && r.ok());
     await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
-    await confirmOk();
+    await confirmOnce();
     await repair2;
-    await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    await wfWatchNote().locator('.note', { hasText: 'second pending' }).waitFor({ timeout: 15000 });
     releaseStale();
+    const staleResp = await staleDone;
+    await staleResp.finished();
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    has(await wfWatchNote().innerText(), 'second pending', 'stale refresh keeps second watch visible');
     same((await wfWatchNote().innerText()).includes('Workflow done.'), false, 'stale refresh does not paint old workflow success');
     await machinePill('Holding').waitFor({ timeout: 15000 });
     same(!!(await (await fetch(BASE + 'api/instances/' + id)).json()).HOLD, true, 'second repair still owns the machine');
