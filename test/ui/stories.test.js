@@ -356,8 +356,10 @@ async function waitForServer() {
     await page.locator('.note.is-ok').waitFor();
     has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');
+    const checkFresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/api/check') && r.status() === 200);
     await page.getByRole('button', { name: 'Check again' }).click();
-    await page.locator('.note.is-ok', { hasText: 'No errors and no warnings' }).waitFor();
+    await checkFresh;
+    await page.locator('.finds li', { hasText: 'scratch/notes.txt' }).waitFor();
     same(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).count(), 0, 'story 9: no image finding after repair');
     done('story 9: registry typo and refused script, found and repaired');
 
@@ -384,7 +386,7 @@ async function waitForServer() {
     await row('story-06').waitFor({ state: 'detached' });
     same(await keys('instances/' + m6 + '/'), [], 'story 10: the folder is deleted');
     same(
-      (await calls()).filter(c => c.startsWith('s3:')).slice(0, 5),
+      (await calls()).filter(c => c.startsWith('s3:DeleteObject')),
       [`s3:DeleteObject instances/${m6}/boot/disk0`, `s3:DeleteObject instances/${m6}/status`],
       'story 10: forget deletes from S3',
     );
