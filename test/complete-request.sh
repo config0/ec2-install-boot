@@ -8,6 +8,7 @@ bucket=$(mktemp -d)
 pass=0
 failures=0
 request_at=2026-12-26T12:00:00.123456789Z
+s3_show=
 trap 'rm -rf "$bucket"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
@@ -42,10 +43,7 @@ reset_bucket() {
     state+="${disk^^}_INSTALL=yes"$'\n'
     touch_marker "instances/i-test/$disk/install"
   done
-  install_request_at=$request_at
-  install_request_hold=no
-  install_request_problem=
-  install_request_nextboot=$next
+  s3_show=$state
 }
 
 # Check the ordering rules after every successful mutation, including
@@ -64,16 +62,17 @@ ec2-install-boot() {
   [ "$*" != "$fail_at" ] || return "$fail_code"
   case "$1 $2" in
     "self show")
-      printf '%s' "$state" ;;
+      printf '%s' "$s3_show" ;;
     "self delete")
       case $3 in
         */disk1/install) state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$state") ;;
         */disk2/install) state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$state") ;;
         */nextboot) state=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' <<< "$state") ;;
       esac
+      s3_show=$state
       rm -f "$bucket/$3" ;;
     "self boot")
-      [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = "$install_request_at" ] ||
+      [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = "$request_at" ] ||
         die "self boot without install-complete guard"
       rm -f "$bucket/instances/i-test/boot/disk0"
       valid_state || die "invalid state while changing the boot target"
@@ -141,6 +140,7 @@ done
 reset_bucket '' disk1
 rm -f "$bucket/instances/i-test/disk1/install"
 state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$state")
+s3_show=$state
 ec2-install-boot self delete instances/i-test/disk1/install
 echo "PASS: self delete on absent install marker"
 pass=$((pass + 1))
