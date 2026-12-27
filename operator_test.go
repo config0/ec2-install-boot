@@ -514,9 +514,9 @@ func TestOperatorWriteRepairsAndOrders(t *testing.T) {
 		}
 	}
 	want := []string{
+		"s3:PutObject instances/i-1/boot/disk0",
 		"s3:DeleteObject instances/i-1/boot/disk2",
 		"s3:DeleteObject instances/i-1/boot/typo",
-		"s3:PutObject instances/i-1/boot/disk0",
 		"s3:DeleteObject instances/i-1/disk2/nextboot",
 		"s3:PutObject instances/i-1/disk1/nextboot",
 		"s3:DeleteObject instances/i-1/disk2/install",
@@ -530,6 +530,68 @@ func TestOperatorWriteRepairsAndOrders(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("call %d got %q want %q\nall %v", i, got[i], want[i], got)
 		}
+	}
+}
+
+func TestOperatorWriteFailedPutPreservesBootMarker(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+	w.write("instances/i-1/boot/disk2", "")
+	ctx, a, m := operatorMachine(t, w)
+	w.Calls()
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:PutObject instances/i-1/boot/disk0" {
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	_, err := a.writeOperatorRequest(ctx, m, req)
+	if err == nil || !strings.Contains(err.Error(), "do not reboot") {
+		t.Fatalf("want write failure, got %v", err)
+	}
+	w.has("instances/i-1/boot/disk2", true)
+	w.has("instances/i-1/boot/disk0", false)
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "s3:DeleteObject instances/i-1/boot/") {
+			t.Fatalf("must not delete boot markers before a successful put: %v", w.Calls())
+		}
+	}
+}
+
+func TestOperatorWriteFailedPutTransientDualBootFailsSafe(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", "img2"))
+	w.write("instances/i-1/boot/disk1", "")
+	ctx, a, m := operatorMachine(t, w)
+	w.Calls()
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:DeleteObject instances/i-1/boot/disk1" {
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	req := operatorRequest{boot: 2}
+	_, err := a.writeOperatorRequest(ctx, m, req)
+	if err == nil || !strings.Contains(err.Error(), "do not reboot") {
+		t.Fatalf("want write failure, got %v", err)
+	}
+	w.has("instances/i-1/boot/disk2", true)
+	w.has("instances/i-1/boot/disk1", true)
+	machines, err := a.look(ctx, []string{"i-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, errs, _, evalErr := a.evaluateOperator(ctx, machines[0])
+	if evalErr != nil {
+		t.Fatal(evalErr)
+	}
+	if state != 0 || len(errs) == 0 || !strings.Contains(errs[0], "boot/") {
+		t.Fatalf("dual boot markers must be invalid: state=%d errs=%v", state, errs)
 	}
 }
 

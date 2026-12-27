@@ -1004,6 +1004,15 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 	}
 
 	wantBoot := bootMark(req.boot)
+	var disk0RequestID string
+	var bootBody []byte
+	if wantBoot == bootDisk0 {
+		disk0RequestID = rand.Text()
+		bootBody = []byte(disk0RequestID)
+	}
+	if err := a.putInstanceMark(ctx, m.id, wantBoot, bootBody); err != nil {
+		return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
+	}
 	for _, k := range bootKeysIn(m.files) {
 		if k == wantBoot {
 			continue
@@ -1011,15 +1020,6 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		if err := a.deleteInstanceMark(ctx, m.id, k); err != nil {
 			return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
 		}
-	}
-	var disk0RequestID string
-	if wantBoot == bootDisk0 {
-		disk0RequestID = rand.Text()
-		if err := a.putInstanceMark(ctx, m.id, wantBoot, []byte(disk0RequestID)); err != nil {
-			return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
-		}
-	} else if err := a.putInstanceMark(ctx, m.id, wantBoot, nil); err != nil {
-		return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
 	}
 
 	for _, action := range []string{"nextboot", "install"} {
