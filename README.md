@@ -133,30 +133,31 @@ the file. Both GRUB and kexec use the stored options.
 
 ### Scripts
 
-`STAGE0_SCRIPTS` run in stage 0, in place of what it does by itself. `STAGE2_SCRIPTS` go onto disk 1 during an install,
-and the stage 2 image runs them at every boot. Stage 1 gets nothing.
+Each OS disk has its own `STAGE0_SCRIPTS` and `STAGE2_SCRIPTS` from the lookup in "The bucket". `STAGE0_SCRIPTS` run during
+the install of that disk only, in place of the built-in install for that disk. `STAGE2_SCRIPTS` are copied onto that OS
+volume during the same install, and the stage 2 image runs them at every boot. Stage 1 gets nothing.
 
 - A name has letters, digits, dots, dashes and underscores, and begins with a letter or a digit. A space, an empty
-  item or another character is an error in the CLI and in `check`. On the machine, stage 0 says so, reports it and stays,
-  before any write.
-- The key only selects. The scripts run sorted by name, in byte order as `run-parts` does, NOT in the order of the
-  key. The number at the start of a name is how you order them. Use the same number of digits: `10-` comes before `9-`.
+  item or another character is an error in the CLI and in `check`. The memory OS refuses the install in preflight and stays,
+  before any disk is wiped.
+- The key only selects. On a given disk the scripts run sorted by name, in byte order as `run-parts` does, not in the order
+  of the key. Use fixed-width prefixes such as `09-` and `10-`. With unpadded numbers, `10-` sorts before `9-`.
 - Every machine's role can read every script. Never put a password or a token in one.
 
 #### STAGE0_SCRIPTS
 
-Stage 0 checks `hold` first, and `hold` still means stay. Then it downloads all the scripts. If one is missing, it says so
-and stays, and nothing is written. Then it runs them as root, one after the other. The first one that does not end with 0
-stops it: stage 0 stays, and the report names the script.
+The memory OS checks `hold` first. If set, it stays in memory and skips installation.
+Before wiping either disk, it validates every requested install, identifies distinct target devices,
+checks image availability and downloads all named scripts. A `nextboot` target must already be
+bootable or be part of this install.
 
-They run in place of the built-in flow: the install, and the reboot into stage 1. That flow is one command, which a
-script can call:
+The memory OS installs disk 1 first if requested, then disk 2. It removes the target's `/diskN/image`
+completion marker on disk 0 before running the built-in installer or custom scripts. Scripts run as
+root with `EIB_DISK=1` or `EIB_DISK=2`. Call the built-in installer from a script to install just that disk.
+The parent process handles S3 cleanup, GRUB selection and reboot.
 
-```
-/usr/local/lib/ec2-install-boot/boot.sh --built-in
-```
-
-An example with `STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh,90-report.sh`:
+The following example uses `STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh,90-report.sh`.
+Use the first script only if `/dev/sdf` is reserved for a blank data volume you want to format.
 
 ```
 #!/bin/sh
@@ -172,32 +173,31 @@ done
 
 ```
 #!/bin/sh
-# 50-install.sh
+# 50-install.sh: EIB_DISK is already set to 1 or 2 for this disk
 exec /usr/local/lib/ec2-install-boot/boot.sh --built-in
 ```
 
 ```
 #!/bin/sh
-# 90-report.sh: what it prints is in the report of stage 0
+# 90-report.sh: list the devices in the boot journal
 lsblk -o NAME,SIZE,LABEL
 ```
 
-- A list without a script that calls the built-in flow never installs and never leaves stage 0. That is right for a machine
-  type that is only inspected. The report then says that the scripts are done.
-- The built-in flow does what stage 0 does without scripts. It also tries again for 5 minutes when S3 or a registry cannot be
-  reached. When it ends with 0, the next script runs, and the reboot into stage 1 comes after the last one.
-- The scripts run at every boot of stage 0, so each one must be safe to run again. When `90-report.sh` fails after an
-  install, stage 0 stays, and a reboot runs all three again.
-- A script can use `ec2-install-boot self`, `lookup` and `export`, and every tool of stage 0. A script that reboots the
-  machine is the last one that runs.
-- The report has the last lines that the scripts print. They must not print secrets.
+- The built-in installer writes the stage 1 files, formats and fills the target OS volume, then writes
+  `/diskN/image` last. If the scripts leave no complete installation, the memory OS stays and keeps
+  `diskN/install` in S3.
+- A failing script stops the pass. The memory OS leaves later disks alone. If metadata, S3 or the registry
+  is unreachable (exit 75), the memory OS retries every ten seconds. Make scripts safe to run again.
+  Stage 1 hands over to the memory OS after five minutes of connectivity failures.
+- The memory OS clears each completed disk's install request. On the last disk, it removes `nextboot`
+  first, then the last `install`, then selects the requested OS in S3 and GRUB and reboots.
+  Without `nextboot` it stays in memory.
+- The status file includes recent boot journal output. Never print secrets.
 
 #### STAGE2_SCRIPTS
 
-During an install, stage 0 looks up the scripts together with the two images, before the wipe. It copies them with mode
-0755 into `/etc/ec2-install-boot/stage2.d/` on disk 1, and nothing else stays in that directory, also nothing that the image
-had there. Stage 0 places files only: it adds no unit and enables nothing in the installed system. Running them is the
-work of the stage 2 image. This is the contract of every stage 2 image:
+The memory OS replaces the contents of `/etc/ec2-install-boot/stage2.d/` on the selected OS volume
+with the downloaded scripts, mode 0755. The stage 2 image supplies the service that runs them.
 
 > At every boot, after the network is online, the image runs every executable file in that directory as root, in
 > sorted order, stops at the first failure, output in the journal. An empty or missing directory is not an error.
@@ -206,52 +206,49 @@ work of the stage 2 image. This is the contract of every stage 2 image:
   [ec2-boot-image-rocky](https://github.com/config0/ec2-boot-image-rocky) do it with `stage2-scripts.service`. An image
   built `FROM` them has it too. An image from elsewhere must carry the same, or `STAGE2_SCRIPTS` does nothing on it.
 - That unit also waits for the mount of `/data` (`After=data.mount`), and another image should do the same. The mount is
-  `nofail`, so the boot does not wait for it. A script that comes first writes to disk 1, and the next install wipes that.
-  When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
-- A script or a list that you change reaches a machine at its next install, not at its next boot.
+  `nofail`, so the boot does not wait for it. A script that comes first writes to the OS volume, and the next install wipes
+  that volume. When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
+- A script or a list that you change reaches a machine at its next install of that disk, not at its next boot.
 
 ## Use your own tool
 
-The machines obey only the files in the bucket and their tags. The CLI and the UI are a convenience: they write these same
-files, after checking them. A company can write its own API, pipeline or tool in place of them, or import nothing and use the AWS CLI.
-"The bucket" above is the contract.
+To inspect a request and the latest status with the AWS CLI, set `B` to the bucket name and `ID`
+to the instance ID. The status object appears after the machine first reports.
 
-`B` is the bucket and `ID` the instance ID. A file acts only at the next boot of the machine.
+```sh
+aws s3api list-objects-v2 --bucket "$B" --prefix "instances/$ID/"
+aws s3api get-object --bucket "$B" --key "instances/$ID/status" status.txt
+```
 
-| You want | The change in S3 | Reboot |
-|---|---|---|
-| Install: wipe disk 1 and install both stages | `aws s3api put-object --bucket B --key instances/ID/install` | Yes. The wipe comes at the next boot. |
-| Cancel the install | `aws s3api delete-object --bucket B --key instances/ID/install` | No |
-| Hold: stay in stage 0 with SSM, touch no disk | `aws s3api put-object --bucket B --key instances/ID/hold` | Yes, to get there |
-| Clear hold | `aws s3api delete-object --bucket B --key instances/ID/hold` | Yes, to boot on. With `install` still there, it wipes. |
-| Local: boot stage 2, even with `install` there | `aws s3api put-object --bucket B --key instances/ID/local` | Yes |
-| Clear local | `aws s3api delete-object --bucket B --key instances/ID/local` | Yes. With `install` still there, it wipes. |
-| Change a definition | `aws s3api get-object --bucket B --key definitions/NAME/definition.env def.env`, edit it, then `aws s3api put-object --bucket B --key definitions/NAME/definition.env --body def.env --if-match ETAG` | By key: the images and `STAGE2_SCRIPTS` act at the next install, `TRANSITION` at the next reboot, `STAGE0_SCRIPTS` at the next boot of stage 0 |
-| Own values of one machine, or its `DEFINITION=NAME` | the same, with the key `instances/ID/definition.env`. These keys win over the definition. | As for the key |
-| Add or replace a script | `aws s3api put-object --bucket B --key scripts/NAME --body FILE` | A stage 0 script acts at the next boot of stage 0, a stage 2 script at the next install |
-| Read the report | `aws s3api get-object --bucket B --key instances/ID/report report.txt` | No |
-| See which files a machine has | `aws s3api list-objects-v2 --bucket B --prefix instances/ID/` | No |
+A request consists of the complete set of markers under `instances/$ID/`. The following examples
+show all the request objects after removing `hold`. Preserve the settings and status objects.
 
-`put-object` writes the whole file. The CLI changes the keys you give and keeps the others, so an own tool reads the
-file first, changes the lines, and writes it back. `hold` wins over `local`, and `local` over `install`, as "The bucket" says.
+| Action | Markers |
+|---|---|
+| Cancel pending installs and stay in memory | `boot/disk0` |
+| Boot the installed OS on disk 2 | `boot/disk2` |
+| Install disk 2 and stay in memory | `boot/disk0`, `disk2/install` |
+| Install disk 2 and boot it | `boot/disk0`, `disk2/install`, `disk2/nextboot` |
+| Install both and boot disk 1 | `boot/disk0`, `disk1/install`, `disk2/install`, `disk1/nextboot` |
 
-Two things are not in S3:
+S3 changes across several objects are not atomic. Coordinate writers and confirm any wipe before
+editing. To keep a reboot from acting on a partial edit, put an empty `hold` object first.
+This does not interrupt an install already in progress.
 
-- The reboot: `aws ec2 reboot-instances --instance-ids ID`. A file acts only at the next boot.
-- Whether a machine runs, and whether its SSM agent answers: EC2 and SSM say that.
+```sh
+aws s3api put-object --bucket "$B" --key "instances/$ID/hold"
+```
 
-The machine does not ask anybody, so an own tool does these itself:
+1. Set exactly one `boot/` marker. Replace or remove `nextboot` on both disks, then do the same for
+   `install`. Use empty objects for markers. A `nextboot` without an install is invalid.
+2. List the prefix again. Check the requested disks, images and any errors under hold with
+   `ec2-install-boot instance show "$ID"` using the same bucket and region.
+3. Remove `hold` last, read back the complete request, and reboot through EC2 only if it matches.
+   On a failed write or unexpected result, stop and inspect the prefix before rebooting.
 
-- Confirm a wipe. The machine installs as soon as `install` is there.
-- Check that the images and the scripts exist. A missing one keeps the machine in stage 0 and writes nothing, but only after
-  the boot. `ec2-install-boot check --json` reads the whole bucket, EC2 and the registries, and exits 1 on an error. It can run in a pipeline.
-- Use `If-Match` when two people can edit the same definition. S3 then refuses the second write.
-
-S3 rights are the access control. `s3:PutObject` on `instances/*/install` is the right to wipe, and the same right on `hold`
-lets a person stop a machine. Whoever may write `scripts/*` or a `definition.env` is root on the machines, as "IAM permissions" says.
-A bucket policy or an IAM policy can limit a team to its own keys, such as `instances/i-0abc123/*` and `definitions/web/*`.
-S3 IAM looks at the key and the action only. It does not know EC2 tags or groups, so a team gets its machines as a list of IDs
-in the policy.
+A direct upload replaces a whole `definition.env` file. Use the ETag from the last read with
+`--if-match` to avoid overwriting a concurrent edit. The CLI's `instance set` merges individual keys.
+Restrict write access to requests, definitions and scripts as described in [IAM permissions](#iam-permissions).
 
 ## What each stage does
 
