@@ -132,7 +132,7 @@ const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRI
 const disk2PhysicallyAttached = m => !!m.DISK2_ATTACHED;
 // disk2Counts in the utility: attached volume or instances/<id>/disk2/definition.env in S3.
 const disk2SettingsActive = m => !!m.DISK2_SETTINGS_ACTIVE;
-const disk2OnPage = m => disk2SettingsActive(m) || !!m.DISK2_INSTALL;
+const disk2OnPage = m => disk2SettingsActive(m) || m.DISK2_INSTALL || (m.DISK2 && m.DISK2 !== 'unknown');
 const diskBootName = b => ({ disk0: 'memory OS', disk1: 'disk 1', disk2: 'disk 2', unknown: 'unknown' }[b] || b || 'unknown');
 
 function installedImageLabel(img) {

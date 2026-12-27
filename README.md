@@ -592,7 +592,8 @@ Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACT
 | `GET /api/workflows/ID` | Advice text from `workflow ID` |
 | `GET /api/workflows/ID/watch` | One `workflow watch --once`. Body `{"code":N,"output":"..."}` where `0` done, `1` failed, `2` could not read, `3` not yet |
 
-Use `DISK2_ATTACHED` to tell whether EC2 sees disk 2. Settings can remain in S3 after the operator detaches
+Use `DISK2_ATTACHED` to tell whether EC2 sees disk 2. `DISK2_SETTINGS_ACTIVE` tells you whether the Go utility
+looks up settings for disk 2. Settings can remain in S3 after the operator detaches
 the volume. A broken definition can also leave `DISK2_DEFINITION` empty while the volume is attached.
 
 **Instance settings and actions**
