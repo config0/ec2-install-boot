@@ -21,7 +21,7 @@ import (
 )
 
 func (b bucket) delete(ctx context.Context, key string) error {
-	if _, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key}); err != nil {
+	if err := b.deleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key}); err != nil {
 		return fmt.Errorf("delete s3://%s/%s: %w", b.name, key, err)
 	}
 	return nil

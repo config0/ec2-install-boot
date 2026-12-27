@@ -199,6 +199,16 @@ func (s *Server) s3(w http.ResponseWriter, r *http.Request, key string) {
 		}
 		w.Header().Set("ETag", etag(data))
 	case http.MethodDelete:
+		if want := r.Header.Get("If-Match"); want != "" {
+			if missing {
+				fail(http.StatusNotFound, "NoSuchKey")
+				return
+			}
+			if want != etag(old) {
+				fail(http.StatusPreconditionFailed, "PreconditionFailed")
+				return
+			}
+		}
 		os.Remove(name)
 		os.Remove(filepath.Dir(name)) // S3 has no empty folders
 		w.WriteHeader(http.StatusNoContent)
@@ -229,6 +239,7 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request) {
 	type content struct {
 		Key          string
 		LastModified string
+		ETag         string
 	}
 	var all []content
 	filepath.WalkDir(s.Dir, func(name string, d fs.DirEntry, err error) error {
@@ -238,7 +249,11 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request) {
 		key, _ := filepath.Rel(s.Dir, name)
 		info, err := d.Info()
 		if err == nil && strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
-			all = append(all, content{key, info.ModTime().UTC().Format("2006-01-02T15:04:05.000Z")})
+			tag := ""
+			if data, readErr := os.ReadFile(name); readErr == nil {
+				tag = etag(data)
+			}
+			all = append(all, content{key, info.ModTime().UTC().Format("2006-01-02T15:04:05.000Z"), tag})
 		}
 		return err
 	})

@@ -64,6 +64,7 @@ func (b bucket) get(ctx context.Context, key string) (data []byte, found bool, e
 type entry struct {
 	key      string
 	modified time.Time
+	etag     string
 }
 
 func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
@@ -82,7 +83,9 @@ func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders b
 		for _, o := range page.Contents {
 			// The S3 console makes an object with this name for each folder.
 			if includeFolders || !strings.HasSuffix(*o.Key, "/") {
-				entries = append(entries, entry{*o.Key, aws.ToTime(o.LastModified)})
+				entries = append(entries, entry{
+					key: *o.Key, modified: aws.ToTime(o.LastModified), etag: aws.ToString(o.ETag),
+				})
 			}
 		}
 	}
@@ -119,6 +122,26 @@ type changedError string
 
 func (key changedError) Error() string {
 	return "somebody else changed " + string(key) + " at the same time. Nothing was written: run the command again"
+}
+
+func (b bucket) deleteObject(ctx context.Context, in *s3.DeleteObjectInput) error {
+	_, err := b.client.DeleteObject(ctx, in)
+	return err
+}
+
+func (b bucket) deleteIfMatch(ctx context.Context, key, etag string) error {
+	in := &s3.DeleteObjectInput{Bucket: &b.name, Key: &key, IfMatch: &etag}
+	if err := b.deleteObject(ctx, in); err != nil {
+		var response *smithyhttp.ResponseError
+		if errors.As(err, &response) {
+			status := response.HTTPStatusCode()
+			if status == http.StatusPreconditionFailed || status == http.StatusConflict {
+				return changedError(key)
+			}
+		}
+		return fmt.Errorf("delete s3://%s/%s: %w", b.name, key, err)
+	}
+	return nil
 }
 
 // thisInstance is what the metadata service says about the instance this program runs on.

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -15,6 +16,58 @@ import (
 
 	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
+
+func TestBucketDeleteIfMatch(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "instances/i-1/boot/stale"
+	w.write(key, "first-body")
+	entries, err := a.bucket.list(ctx, "instances/i-1/boot/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listedEtag string
+	for _, e := range entries {
+		if e.key == key {
+			listedEtag = e.etag
+			break
+		}
+	}
+	if listedEtag == "" || listedEtag[0] != '"' {
+		t.Fatalf("list etag %q", listedEtag)
+	}
+	w.write(key, "replaced-body")
+	err = a.bucket.deleteIfMatch(ctx, key, listedEtag)
+	var changed changedError
+	if !errors.As(err, &changed) || string(changed) != key {
+		t.Fatalf("stale etag delete: err=%v", err)
+	}
+	if w.bucket()[key] != "replaced-body" {
+		t.Fatal("mismatch delete removed the object")
+	}
+	entries, err = a.bucket.list(ctx, "instances/i-1/boot/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var currentEtag string
+	for _, e := range entries {
+		if e.key == key {
+			currentEtag = e.etag
+			break
+		}
+	}
+	if currentEtag == listedEtag {
+		t.Fatal("etag must change when the body changes")
+	}
+	if err := a.bucket.deleteIfMatch(ctx, key, currentEtag); err != nil {
+		t.Fatalf("matching etag delete: %v", err)
+	}
+	w.has(key, false)
+}
 
 func accountFromStore(store fakeS3) *account {
 	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
