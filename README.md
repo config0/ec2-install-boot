@@ -602,8 +602,9 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       Change the keys given for these instances only. An empty value removes a key.
   instance boot ID... --disk 0|1|2 [--reboot] [--yes]
       Boot the selected disk next and cancel any waiting install.
-  instance install ID... [--reboot] [--yes]
-      The next boot wipes disk 1 and installs stage 1 and stage 2.
+  instance install ID... --disk 1|2|1,2 [--boot 1|2] [--reboot] [--yes]
+      Wipe the selected OS disk or disks and install stage 1 and stage 2 from their definitions.
+      Without --boot the machine stays in the memory OS after the install.
   instance clear-install ID... [--reboot] [--yes]
   instance hold ID... [--reboot] [--yes]
       The next boot stays in stage 0, with SSM, and touches no disk.
@@ -644,9 +645,9 @@ export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
                                        --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage2
 ec2-install-boot instance set i-0abc123 --definition web
-ec2-install-boot instance install i-0abc123 --reboot
+ec2-install-boot instance install i-0abc123 --disk 1 --boot 1 --reboot
 ec2-install-boot instance show i-0abc123
-ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --reboot --yes
+ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --disk 1 --boot 1 --reboot --yes
 ```
 
 What the commands promise:

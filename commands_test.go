@@ -40,6 +40,11 @@ const ownDisk1 = "instances/i-1/disk1/definition.env"
 const ownDisk2 = "instances/i-1/disk2/definition.env"
 const ownRoot = "instances/i-1/definition.env"
 
+// legacyRootInstall is the old S3 layout tests still use for clear-hold, clear-local and reboot.
+func (w *world) legacyRootInstall(id string) {
+	w.write("instances/"+id+"/install", "")
+}
+
 // newWorld has the definition default, and the running instance i-1 with the group web.
 func newWorld(t *testing.T) *world {
 	w := &world{Server: &fakeaws.Server{Dir: t.TempDir(), Instances: map[string]*fakeaws.Instance{"i-1": fakeaws.New("web")}}, t: t}
@@ -204,17 +209,25 @@ func TestWrongCommandLines(t *testing.T) {
 		"instance show i-1 --yes":                "flag provided but not defined",
 		"definition set default":                 "needs a key to set",
 		"definition create a/b --stage1-image x": `"a/b" is not a valid definition name`,
-		"definition set default --transition boot":      "it must be switchroot or kexec",
-		"definition set default --stage2-image UPPER/x": "--stage2-image",
-		"definition set default --stage0-script fix.sh": "flag provided but not defined",
-		"definition set default --stage0-scripts a.sh":  "--stage0-scripts: scripts/a.sh does not exist",
-		"instance set i-1 --stage2-scripts a.sh":        "--stage2-scripts: scripts/a.sh does not exist",
-		"instance set i-1 --definition db":              "definitions/db/definition.env does not exist",
-		"instance boot i-1 --disk 1 --disk 2":           "give --disk only once",
-		"instance boot i-1":                             "needs --disk",
-		"instance boot i-1 --disk 9":                    "--disk must be 0, 1 or 2",
-		"instance set i-1 --disk 0 --definition db":     "--disk must be 1 or 2",
-		"self report done":                              "the report is runs, stays or left",
+		"definition set default --transition boot":        "it must be switchroot or kexec",
+		"definition set default --stage2-image UPPER/x":   "--stage2-image",
+		"definition set default --stage0-script fix.sh":   "flag provided but not defined",
+		"definition set default --stage0-scripts a.sh":    "--stage0-scripts: scripts/a.sh does not exist",
+		"instance set i-1 --stage2-scripts a.sh":          "--stage2-scripts: scripts/a.sh does not exist",
+		"instance set i-1 --definition db":                "definitions/db/definition.env does not exist",
+		"instance boot i-1 --disk 1 --disk 2":             "give --disk only once",
+		"instance boot i-1":                               "needs --disk",
+		"instance boot i-1 --disk 9":                      "--disk must be 0, 1 or 2",
+		"instance boot i-1 --disk 1 --boot 2":             "flag provided but not defined",
+		"instance set i-1 --disk 0 --definition db":       "--disk must be 1 or 2",
+		"instance install i-1":                            "needs --disk",
+		"instance install i-1 --disk 1,1":                 "--disk must be 1, 2 or 1,2",
+		"instance install i-1 --disk 2,1":                 "--disk must be 1, 2 or 1,2",
+		"instance install i-1 --disk 9":                   "--disk must be 1, 2 or 1,2",
+		"instance install i-1 --disk 1 --disk 2":          "give --disk only once",
+		"instance install i-1 --boot 0":                   "--boot must be 1 or 2",
+		"instance install i-1 --disk 1 --boot 1 --boot 2": "give --boot only once",
+		"self report done":                                "the report is runs, stays or left",
 	} {
 		w.refused(line, want)
 	}
@@ -390,7 +403,7 @@ func TestScript(t *testing.T) {
 	}
 	w.ok("definition show default", "STAGE2_SCRIPTS_ORDER=10-disk.sh,fix.sh\n")
 
-	w.ok("instance install i-1", "stage 0 runs 10-disk.sh, fix.sh", "The flow wipes disk 1, installs "+w.two)
+	w.legacyRootInstall("i-1")
 	w.refused("instance reboot i-1", "a pending install", "would wipe disk 1", "instance clear-install i-1")
 	w.refused("instance reboot i-1 --yes", "a pending install")
 	w.ok("instance clear-install i-1")
@@ -443,7 +456,7 @@ func TestSaferCommands(t *testing.T) {
 	w.fails("instance hold i-2 --reboot", "names another bucket, other", "no effect")
 	w.Instances["i-1"].State = "terminated"
 	w.fails("instance local i-1", "it is terminated: this has no effect")
-	w.refused("instance install i-1 --yes", "i-1: it is terminated")
+	w.refused("instance install i-1 --disk 1 --yes", "i-1: it is terminated")
 	w.Instances["i-1"].State = "stopped"
 	w.fails("instance local i-1 --reboot", "i-1 is stopped")
 	w.rebooted("reboots without effect")
@@ -465,17 +478,21 @@ func TestSaferCommands(t *testing.T) {
 // install, clear-hold, clear-local and reboot check every instance before the first write.
 func TestRiskierCommands(t *testing.T) {
 	w := newWorld(t)
-	w.ok("instance install i-1", "install is set", "wipes disk 1, installs "+w.two+" with stage 1 "+w.one)
+	w.ok("instance install i-1 --disk 1", "disk 1 install is set", "disk 1 installs stage 1 "+w.one)
+	w.has("instances/i-1/disk1/install", true)
 	w.rebooted("instance install")
+	w.ok("instance boot i-1 --disk 0")
+	w.legacyRootInstall("i-1")
 	for _, c := range []string{"instance reboot i-1", "instance clear-hold i-1 --reboot", "instance clear-local i-1 --reboot"} {
 		w.refused(c, "pending install", "instance clear-install i-1", "instance install i-1 --reboot")
 		w.refused(c+" --yes", "pending install")
 	}
 	w.ok("instance hold i-1")
 	w.refused("instance clear-hold i-1", "a pending install")
-	w.refused("instance install i-1", "hold is set, so nothing will be installed")
-	w.ok("instance clear-hold i-1 --yes")
+	w.ok("instance install i-1 --disk 1 --yes", "disk 1 install is set")
+	w.ok("instance boot i-1 --disk 0")
 	w.ok("instance local i-1", "install is left in S3")
+	w.legacyRootInstall("i-1")
 	w.refused("instance clear-local i-1", "a pending install")
 	w.ok("instance local i-1 --reboot", "i-1: rebooted") // local beside install: the reboot does not wipe
 	w.rebooted("instance local --reboot", "i-1")
@@ -484,8 +501,10 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance clear-local i-1 --yes")
 	w.refused("instance clear-local i-1 --reboot", "pending install")
 	w.refused("instance clear-local i-1 --reboot --yes", "pending install")
-	w.ok("instance install i-1 --reboot", "i-1: rebooted")
+	w.legacyRootInstall("i-1")
+	w.ok("instance install i-1 --disk 1 --reboot", "i-1: rebooted")
 	w.rebooted("instance install --reboot", "i-1")
+	w.ok("instance boot i-1 --disk 0")
 	w.ok("instance clear-install i-1")
 
 	w.aged("instances/i-1/hold", "", 3*time.Hour)
@@ -498,20 +517,20 @@ func TestRiskierCommands(t *testing.T) {
 		"i-a2": func(i *fakeaws.Instance) { i.NoMetaTags = true },
 		"i-a3": func(i *fakeaws.Instance) { i.NoProfile = true },
 		"i-a4": func(i *fakeaws.Instance) { delete(i.Tags, "ec2-install-boot-bucket") },
-		"i-a5": func(i *fakeaws.Instance) { i.Volumes = append(i.Volumes, "/dev/sdc") },
+		"i-a5": func(*fakeaws.Instance) {},
 	} {
 		w.Instances[id] = fakeaws.New("")
 		change(w.Instances[id])
 	}
-	w.refused("instance install i-1 i-a1 --reboot --yes", "i-a1: it is stopped, so it cannot be rebooted")
-	w.refused("instance install i-1 i-a2 --yes", "i-a2: tags are not allowed in its metadata")
-	w.refused("instance install i-1 i-a3 --yes", "i-a3: it has no instance profile")
-	w.refused("instance install i-1 i-a4 --yes", "i-a4: it has no tag ec2-install-boot-bucket")
-	w.refused("instance install i-1 i-99 --yes", "EC2 does not know i-99", "instance forget i-99")
-	w.ok("instance install i-a5", "/dev/sdc", "Their labels cannot be seen from here")
-	w.refused("instance install i-1 i-a1", "this is for 2 instances", "INSTANCE_ID", "--yes")
-	w.ok("instance install i-1 i-1") // the same instance
-	w.ok("instance clear-install i-1")
+	w.refused("instance install i-1 i-a1 --disk 1 --reboot --yes", "i-a1: it is stopped, so it cannot be rebooted")
+	w.refused("instance install i-1 i-a2 --disk 1 --yes", "i-a2: tags are not allowed in its metadata")
+	w.refused("instance install i-1 i-a3 --disk 1 --yes", "i-a3: it has no instance profile")
+	w.refused("instance install i-1 i-a4 --disk 1 --yes", "i-a4: it has no tag ec2-install-boot-bucket")
+	w.refused("instance install i-1 i-99 --disk 1 --yes", "EC2 does not know i-99", "instance forget i-99")
+	w.refused("instance install i-a5 --disk 2", "/dev/sdc", "nothing was written")
+	w.refused("instance install i-1 i-a1 --disk 1", "this is for 2 instances", "INSTANCE_ID", "--yes")
+	w.ok("instance install i-1 i-1 --disk 1") // the same instance
+	w.ok("instance boot i-1 --disk 0")
 
 	// An instance that reads another bucket: an install may be pending there, and nobody can see it from here.
 	w.Instances["i-a6"] = fakeaws.New("")
@@ -525,25 +544,26 @@ func TestRiskierCommands(t *testing.T) {
 
 	// The images. What nobody can tell does not stop an install, what is missing does.
 	w.ok("instance set i-1 --stage2-image " + w.two + "x")
-	w.refused("instance install i-1", "the registry does not give the image "+w.two+"x")
+	w.refused("instance install i-1 --disk 1", "the registry does not give the image "+w.two+"x")
 	w.ok("instance set i-1 --stage2-image " + always(t, 429) + "/x:1")
-	w.ok("instance install i-1", "not checked: ", "429")
-	w.ok("instance clear-install i-1")
+	w.ok("instance install i-1 --disk 1", "not checked: ", "429")
+	w.ok("instance boot i-1 --disk 0")
 	w.write(ownDisk1, "STAGE2_IMAGE=\"quoted\"\n")
-	w.refused("instance install i-1", "could not parse reference")
+	w.refused("instance install i-1 --disk 1", "could not parse reference")
 	w.write(defaultFile, "STAGE2_IMAGE="+w.two+"\n")
 	w.write(ownDisk1, "")
-	w.refused("instance install i-1 --yes", "no STAGE1_IMAGE in "+ownDisk1+", "+defaultFile)
+	w.refused("instance install i-1 --disk 1 --yes", "no STAGE1_IMAGE in "+ownDisk1+", "+defaultFile)
 	for _, list := range []string{"STAGE0_SCRIPTS=gone.sh", "STAGE2_SCRIPTS=gone.sh"} {
 		w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n"+list+"\n")
-		w.refused("instance install i-1 --yes", ownDisk1+" has "+list+", but scripts/gone.sh does not exist")
+		w.refused("instance install i-1 --disk 1 --yes", ownDisk1+" has "+list+", but scripts/gone.sh does not exist")
 	}
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=a.sh b.sh\n")
-	w.refused("instance install i-1 --yes", `STAGE2_SCRIPTS is "a.sh b.sh": "a.sh b.sh" is not the name of a script`)
+	w.refused("instance install i-1 --disk 1 --yes", `STAGE2_SCRIPTS is "a.sh b.sh": "a.sh b.sh" is not the name of a script`)
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n")
-	w.ok("instance install i-1", "warning: STAGE1_IMAGE comes from "+ownDisk1+" and STAGE2_IMAGE from "+defaultFile)
+	w.ok("instance install i-1 --disk 1", "disk 1 warning: STAGE1_IMAGE comes from "+ownDisk1+" and STAGE2_IMAGE from "+defaultFile)
 
-	w.ok("instance install i-1 --reboot", "rebooted")
+	w.ok("instance install i-1 --disk 1 --reboot", "rebooted")
+	w.legacyRootInstall("i-1")
 	w.refused("instance reboot i-1 --yes", "pending install")
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=gone.sh\n")
 	w.refused("instance reboot i-1", "stage 0 cannot install yet", "scripts/gone.sh does not exist", "instance clear-install i-1")
@@ -567,22 +587,22 @@ func TestFailureInTheMiddle(t *testing.T) {
 		t.Helper()
 		for n := 1; n <= 5; n++ {
 			id := fmt.Sprint("i-", n)
-			w.has("instances/"+id+"/install", slices.Contains(want, id))
+			w.has("instances/"+id+"/disk1/install", slices.Contains(want, id))
 		}
 	}
-	const all = "instance install i-1 i-2 i-3 i-4 i-5 --reboot --yes"
+	const all = "instance install i-1 i-2 i-3 i-4 i-5 --disk 1 --reboot --yes"
 
 	failing = "ec2:RebootInstances(dry run) i-1 i-2 i-3 i-4 i-5"
 	w.refused(all, "nothing was rebooted", "ec2:RebootInstances")
 	installed()
 
-	failing = "s3:PutObject instances/i-3/install"
+	failing = "s3:PutObject instances/i-3/disk1/install"
 	w.fails(all, "i-2: rebooted", "Not done: i-4 i-5")
 	installed("i-1", "i-2")
 	w.rebooted(all, "i-1", "i-2")
 
 	failing = "ec2:RebootInstances i-3"
-	w.fails(all, "install is set and i-3 was NOT rebooted", "instance clear-install i-3", "Not done: i-4 i-5")
+	w.fails(all, "disk 1 install is set and i-3 was NOT rebooted", "instance show i-3", "Not done: i-4 i-5")
 	installed("i-1", "i-2", "i-3")
 
 	// forget deletes install first and hold last.
@@ -598,6 +618,7 @@ func TestFailureInTheMiddle(t *testing.T) {
 	w.has("instances/i-99/hold", true)
 	failing = ""
 	w.ok("instance forget i-99", "deleted 3 files: definition.env report hold")
+	w.legacyRootInstall("i-1")
 	w.refused("instance forget i-1", "i-1 is running and has hold or install")
 }
 
@@ -727,7 +748,7 @@ func TestInstanceListAndShow(t *testing.T) {
 	// 403 is what S3 also says about a missing file. It never reads as "not there".
 	denied = "s3:GetObject definitions/web/definition.env"
 	w.refused("instance show i-1", "AccessDenied", "s3:ListBucket")
-	w.refused("instance install i-1 --yes", "nothing was written")
+	w.refused("instance install i-1 --disk 1 --yes", "nothing was written")
 	w.Fail = nil
 
 	w.Instances["i-d2"] = fakeaws.New("web")
@@ -841,7 +862,7 @@ func TestCheck(t *testing.T) {
 	w.refused("check", "ERROR "+defaultFile+": line 1 is not KEY=value")
 	w.ok("instance list", "i-1", broken)
 	w.ok("instance show i-2", "DISK1_STAGE1_IMAGE=not read", broken)
-	w.refused("instance install i-2 --yes", broken)
+	w.refused("instance install i-1 --disk 1 --yes", broken)
 	w.refused("definition set default --transition kexec", broken)
 
 	w.Fail = func(call string) (int, string) {
@@ -1273,6 +1294,53 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b4") || strings.Count(got, "i-b4\n") != 1 {
 		t.Errorf("malformed disk2, disk1 web --ids must list i-b4 once:\n%s", got)
 	}
+}
+
+func TestInstanceInstall(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
+	w.Calls()
+	w.ok("instance install i-1 --disk 1", "disk 1 install is set", "after the install stays in the memory OS")
+	if _, ok := w.bucket()["instances/i-1/disk1/install"]; !ok {
+		t.Fatal("disk1/install missing")
+	}
+	if _, ok := w.bucket()["instances/i-1/boot/disk0"]; !ok {
+		t.Fatal("boot/disk0 missing")
+	}
+	w.rebooted("install without reboot")
+	w.ok("instance boot i-1 --disk 0")
+
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"))
+	w.ok("instance install i-1 --disk 1,2 --boot 2 --reboot --yes", "disk 1 install is set", "disk 2 install is set", "after the install boots disk2")
+	b := w.bucket()
+	for _, key := range []string{
+		"instances/i-1/disk1/install",
+		"instances/i-1/disk2/install",
+		"instances/i-1/disk2/nextboot",
+	} {
+		if _, ok := b[key]; !ok {
+			t.Fatalf("missing %s", key)
+		}
+	}
+	if _, ok := b["instances/i-1/disk1/nextboot"]; ok {
+		t.Fatal("unexpected disk1/nextboot")
+	}
+	w.rebooted("install both with boot 2", "i-1")
+	w.ok("instance boot i-1 --disk 0")
+
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	w.refused("instance install i-1 --disk 1 --boot 1", "disk 1 runs now", "--yes")
+	w.ok("instance install i-1 --disk 1 --boot 1 --yes", "after the install boots disk1")
+	w.has("instances/i-1/disk1/nextboot", true)
+	w.ok("instance install i-1 --disk 2 --boot 1", "disk 2 install is set")
+	w.has("instances/i-1/disk1/install", false)
+	w.has("instances/i-1/disk2/install", true)
+	w.has("instances/i-1/disk1/nextboot", true)
+	w.has("instances/i-1/install", false)
+	w.ok("instance boot i-1 --disk 0")
+	w.has("instances/i-1/disk2/install", false)
+	w.has("instances/i-1/disk1/nextboot", false)
 }
 
 func TestInstanceBoot(t *testing.T) {

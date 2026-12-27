@@ -489,7 +489,7 @@ func instanceBoot(ctx context.Context, c *call) error {
 	return c.executeOperatorRequest(ctx, operatorRequest{boot: c.disk})
 }
 
-// instanceInstall writes boot/disk0 with install and nextboot (section 2). Flags are wired in a later change.
+// instanceInstall writes boot/disk0 with install and nextboot (section 2).
 func instanceInstall(ctx context.Context, c *call) error {
 	if c.installMask <= 0 || c.installMask > 3 {
 		return errors.New("nothing was written: no disk is selected for install")

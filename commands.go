@@ -53,7 +53,7 @@ func init() {
 		{"instance show", "ID [--json]", "What is set, where each key comes from, where the instance is and what its next boot does.", "json", instanceShow, nil},
 		{"instance set", "ID... [--disk 1|2] [--definition NAME] " + keyArgs, "Change the keys given for these instances only. An empty value removes a key.", "keys definition disk", instanceSet, nil},
 		{"instance boot", "ID... --disk 0|1|2 [--reboot] [--yes]", "Boot the selected disk next and cancel any waiting install.", "reboot yes disk", instanceBoot, nil},
-		{"instance install", "ID... [--reboot] [--yes]", "The next boot wipes disk 1 and installs stage 1 and stage 2.", "reboot yes", riskier("install", true), nil},
+		{"instance install", "ID... --disk 1|2|1,2 [--boot 1|2] [--reboot] [--yes]", "Wipe the selected OS disk or disks and install stage 1 and stage 2 from their definitions.\nWithout --boot the machine stays in the memory OS after the install.", "reboot yes disk boot", instanceInstall, nil},
 		{"instance clear-install", "ID... [--reboot] [--yes]", "", "reboot yes", safer("install", false), nil},
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", safer("hold", true), nil},
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", riskier("hold", false), nil},
@@ -176,7 +176,7 @@ type call struct {
 	given             map[string]string // the keys to set
 	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
 	diskGiven         bool              // instance boot requires --disk; instance set uses disk only when this is set
-	installMask       int               // instance install: bitmask 1 disk 1, 2 disk 2 (not wired to flags yet)
+	installMask       int               // instance install: bitmask 1 disk 1, 2 disk 2
 	installNextboot   int               // instance install: 0 memory OS, 1 or 2 boot that disk after install
 }
 
@@ -244,16 +244,39 @@ func dispatch(args []string, out io.Writer) error {
 				if o.diskGiven {
 					return errors.New("give --disk only once")
 				}
-				if v != "1" && v != "2" {
-					if c.name != "instance boot" {
-						return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+				switch c.name {
+				case "instance install":
+					switch v {
+					case "1", "2":
+						o.installMask = int(v[0] - '0')
+					case "1,2":
+						o.installMask = 3
+					default:
+						return fmt.Errorf("--disk must be 1, 2 or 1,2, not %q", v)
 					}
-					if v != "0" {
-						return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
+				default:
+					if v != "1" && v != "2" {
+						if c.name != "instance boot" {
+							return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+						}
+						if v != "0" {
+							return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
+						}
 					}
+					o.disk = int(v[0] - '0')
 				}
-				o.disk = int(v[0] - '0')
 				o.diskGiven = true
+				return nil
+			})
+		case "boot":
+			flags.Func("boot", "", func(v string) error {
+				if o.installNextboot != 0 {
+					return errors.New("give --boot only once")
+				}
+				if v != "1" && v != "2" {
+					return fmt.Errorf("--boot must be 1 or 2, not %q", v)
+				}
+				o.installNextboot = int(v[0] - '0')
 				return nil
 			})
 		}
@@ -300,6 +323,9 @@ func dispatch(args []string, out io.Writer) error {
 	}
 	if c.name == "instance boot" && !o.diskGiven {
 		return fmt.Errorf("%s needs --disk 0, 1 or 2. The usage:\n%s", c.name, c.usage())
+	}
+	if c.name == "instance install" && !o.diskGiven {
+		return fmt.Errorf("%s needs --disk 1, 2 or 1,2. The usage:\n%s", c.name, c.usage())
 	}
 	ctx := context.Background()
 	var err error
