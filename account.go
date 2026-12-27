@@ -149,6 +149,8 @@ func (i instance) live() bool { return i.state != "terminated" && i.state != "sh
 // The tags that tell an instance where to look.
 const bucketTag, groupTag = "ec2-install-boot-bucket", "ec2-install-boot-group-id"
 
+var errDescribeInstances = errors.New("cannot read the instances from EC2, which needs the right ec2:DescribeInstances")
+
 // instances asks EC2 with a filter. Unlike a list of IDs, a filter leaves out IDs that do not exist.
 func (a *account) instances(ctx context.Context, filter string, values ...string) (map[string]instance, error) {
 	found := map[string]instance{}
@@ -158,7 +160,7 @@ func (a *account) instances(ctx context.Context, filter string, values ...string
 		for pages.HasMorePages() {
 			page, err := pages.NextPage(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("cannot read the instances from EC2, which needs the right ec2:DescribeInstances: %w", err)
+				return nil, fmt.Errorf("%w: %w", errDescribeInstances, err)
 			}
 			for _, r := range page.Reservations {
 				for _, i := range r.Instances {

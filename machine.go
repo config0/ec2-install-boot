@@ -246,7 +246,11 @@ func (a *account) look(ctx context.Context, ids []string) ([]machine, error) {
 func folders(entries []entry) map[string]map[string]time.Time {
 	found := map[string]map[string]time.Time{}
 	for _, e := range entries {
-		id, name, _ := strings.Cut(strings.TrimPrefix(e.key, "instances/"), "/")
+		rel, ok := strings.CutPrefix(e.key, "instances/")
+		if !ok {
+			continue
+		}
+		id, name, _ := strings.Cut(rel, "/")
 		if found[id] == nil {
 			found[id] = map[string]time.Time{}
 		}

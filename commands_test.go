@@ -823,11 +823,6 @@ func TestCheck(t *testing.T) {
 	w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
 }
 
-func checkStatus(word, boot, disk1, disk2 string) string {
-	at := time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC).Format(time.RFC3339)
-	return at + " abc " + word + "\nBOOT=" + boot + "\nDISK1=" + disk1 + "\nDISK2=" + disk2 + "\n"
-}
-
 func TestCheckOperatorFindings(t *testing.T) {
 	type row struct{ LEVEL, OBJECT, PROBLEM string }
 	type result struct {
@@ -836,7 +831,7 @@ func TestCheckOperatorFindings(t *testing.T) {
 	}
 	t.Run("valid with status", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("instances/i-1/status", checkStatus(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
 		w.write("instances/i-1/boot/disk1", "")
 		w.ok("check", "no errors in")
 	})
@@ -847,7 +842,7 @@ func TestCheckOperatorFindings(t *testing.T) {
 	})
 	t.Run("missing second volume", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("instances/i-1/status", checkStatus(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
 		w.write("instances/i-1/boot/disk2", "")
 		w.refused("check", "ERROR instance i-1", "/dev/sdc")
 	})
@@ -860,13 +855,88 @@ func TestCheckOperatorFindings(t *testing.T) {
 	})
 	t.Run("unknown file warning", func(t *testing.T) {
 		w := newWorld(t)
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
 		w.write("instances/i-1/stray", "")
-		w.ok("check", "WARNING instance i-1", "stray: nothing reads")
+		var r result
+		var stray, local int
+		out, err := w.run("check --json", nil)
+		if err != nil {
+			t.Fatalf("check: %v\n%s", err, out)
+		}
+		if json.Unmarshal([]byte(out), &r) != nil {
+			t.Fatal("json")
+		}
+		stray = 0
+		for _, f := range r.Findings {
+			if strings.Contains(f.PROBLEM, "stray:") {
+				stray++
+			}
+		}
+		if stray != 1 {
+			t.Fatalf("want 1 stray warning, got %d findings %v", stray, r.Findings)
+		}
+		w.write("instances/i-1/local", "")
+		out, err = w.run("check --json", nil)
+		if err != nil {
+			t.Fatalf("check: %v\n%s", err, out)
+		}
+		if json.Unmarshal([]byte(out), &r) != nil {
+			t.Fatal("json")
+		}
+		local, stray = 0, 0
+		for _, f := range r.Findings {
+			if strings.Contains(f.PROBLEM, "local:") {
+				local++
+			}
+			if strings.Contains(f.PROBLEM, "stray:") {
+				stray++
+			}
+		}
+		if local != 1 || stray != 1 {
+			t.Fatalf("want 1 local and 1 stray warning, got local=%d stray=%d %v", local, stray, r.Findings)
+		}
+	})
+	t.Run("s3 status read fails", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/status", statusBody(runs, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:GetObject instances/i-1/status" {
+				return 403, "AccessDenied"
+			}
+			return 0, ""
+		}
+		w.fails("check", "AccessDenied")
+		w.fails("check --json", "AccessDenied")
+	})
+	t.Run("EC2 outage does not imply termination", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/stray", "")
+		w.write("i-1/misplaced", "")
+		w.Fail = func(call string) (int, string) {
+			if call == "ec2:DescribeInstances" {
+				return 403, "UnauthorizedOperation"
+			}
+			return 0, ""
+		}
+		out := w.ok("check --json", "stray:", "i-1/misplaced", "ec2:DescribeInstances")
+		if strings.Contains(out, "instance forget") {
+			t.Errorf("suggested deletion without EC2 information: %s", out)
+		}
+	})
+	t.Run("disk2 inherits group on attached volume", func(t *testing.T) {
+		w := newWorld(t)
+		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+		w.write("instances/i-1/status", statusBody(starts, "disk2", "", "img2"))
+		w.write("instances/i-1/boot/disk2", "")
+		w.write(ownDisk1, "")
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"x\n")
+		w.refused("check", "the registry does not give the image "+w.two+"x")
 	})
 	t.Run("disk2 install missing script", func(t *testing.T) {
 		w := newWorld(t)
 		w.Instances["i-1"].Volumes = []string{"/dev/sdc"}
-		w.write("instances/i-1/status", checkStatus(runs, "disk0", "", ""))
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 		w.write(ownDisk2, "STAGE2_SCRIPTS=gone.sh\n")
 		w.write("instances/i-1/disk2/install", "")
 		w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")

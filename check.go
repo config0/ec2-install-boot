@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -89,26 +90,7 @@ func disk2Requested(names []string) bool {
 	return slices.Contains(names, bootDisk2) || slices.Contains(names, "disk2/install") || slices.Contains(names, "disk2/nextboot")
 }
 
-func disk2Participating(names []string) bool {
-	return disk2Requested(names) || slices.Contains(names, "disk2/definition.env")
-}
-
-// instanceLayoutKey is a current object name under instances/<id>/ (section 1).
-func instanceLayoutKey(rel string) bool {
-	switch rel {
-	case "hold", "status":
-		return true
-	case bootDisk0, bootDisk1, bootDisk2:
-		return true
-	case "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot":
-		return true
-	case "disk1/definition.env", "disk2/definition.env":
-		return true
-	}
-	return false
-}
-
-const retiredInstanceObject = "nothing reads an object with this name. Delete it, or give it the right name"
+const unknownBucketObject = "nothing reads an object with this name. Delete it, or give it the right name"
 
 func appendOperatorFindings(find func(level, object, problem string), object string, errs, warns []string) {
 	for _, e := range errs {
@@ -159,16 +141,10 @@ func check(ctx context.Context, c *call) error {
 			}
 		case len(parts) == 2 && parts[0] == "scripts":
 		default:
-			instID, rel, under := strings.Cut(strings.TrimPrefix(e.key, "instances/"), "/")
-			if under && validID.MatchString(instID) {
-				switch {
-				case instanceLayoutKey(rel):
-				case slices.Contains([]string{"definition.env", "local", "install", "report"}, rel):
-					find("WARNING", e.key, retiredInstanceObject)
-				}
+			if len(parts) >= 3 && parts[0] == "instances" && validID.MatchString(parts[1]) {
 				continue
 			}
-			find("WARNING", e.key, retiredInstanceObject)
+			find("WARNING", e.key, unknownBucketObject)
 		}
 	}
 
@@ -186,6 +162,19 @@ func check(ctx context.Context, c *call) error {
 	}
 
 	machines, ec2Err := c.fleet(ctx)
+	if ec2Err != nil {
+		if !errors.Is(ec2Err, errDescribeInstances) {
+			return ec2Err
+		}
+		// S3 still tells us which request files are present. Only EC2 can tell us a machine is gone.
+		byID := folders(entries)
+		for _, id := range slices.Sorted(maps.Keys(byID)) {
+			if validID.MatchString(id) {
+				_, _, warns := classifyRequest(slices.Sorted(maps.Keys(byID[id])))
+				appendOperatorFindings(find, "instance "+id, nil, warns)
+			}
+		}
+	}
 	for _, m := range machines {
 		object := "instance " + m.label()
 		if !m.known || !m.live() {
@@ -211,7 +200,7 @@ func check(ctx context.Context, c *call) error {
 			}
 		}
 		c.checkAnswer(ctx, object, m.answer, find)
-		if disk2Participating(slices.Sorted(maps.Keys(m.files))) {
+		if disk2Counts(m.instance, m.files) || disk2Requested(slices.Sorted(maps.Keys(m.files))) {
 			m2, err := c.machineOfDisk(ctx, m.id, m.instance, true, m.files, 2)
 			if err != nil {
 				return err
