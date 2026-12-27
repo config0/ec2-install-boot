@@ -709,3 +709,50 @@ func TestPlanWorkflowDeployExplicitStaleStatusNeedsYes(t *testing.T) {
 		t.Fatalf("with yes: %s", plan.Refusal)
 	}
 }
+
+func TestOperatorRunningOSHoldIsNotMemoryOS(t *testing.T) {
+	t.Parallel()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+	m.files = map[string]time.Time{"hold": time.Now(), bootDisk0: time.Now()}
+	run := operatorRunningOS(m)
+	if !run.Certain || run.Disk != 1 {
+		t.Fatalf("hold must not override status: got %+v", run)
+	}
+}
+
+func TestPlanWorkflowDeployHoldWhileOS1RunsNeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+	m.files = map[string]time.Time{"hold": time.Now(), bootDisk0: time.Now()}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") || !strings.Contains(plan.Refusal, "runs now") {
+		t.Fatalf("deploy disk 1 while OS 1 runs under hold must confirm: %q", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployConflictingBootUnderHoldNeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", "b")))
+	m.files = map[string]time.Time{"hold": time.Now(), bootDisk1: time.Now(), bootDisk2: time.Now()}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") || !strings.Contains(plan.Refusal, "may run now") {
+		t.Fatalf("conflicting boot markers under hold must confirm: %q", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowDeployNoStatusBootDisk2ExplicitDisk1NeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ts := mustUTC(2026, 1, 2, 10, 0)
+	m := withDisk2(testMachineRunning(t))
+	m.files = map[string]time.Time{bootDisk2: ts}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") || !strings.Contains(plan.Refusal, "may run now") {
+		t.Fatalf("boot disk2 without status must confirm disk 1 deploy: %q", plan.Refusal)
+	}
+}

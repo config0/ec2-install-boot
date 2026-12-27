@@ -544,123 +544,73 @@ func installedDiskImage(m machine, disk int) string {
 	return m.status.disk2
 }
 
-func bootNewerThanStatus(m machine) bool {
-	statusAt := m.files["status"]
-	if statusAt.IsZero() {
-		return false
-	}
-	for _, key := range []string{bootDisk1, bootDisk2, bootDisk0} {
-		if t, ok := m.files[key]; ok && t.After(statusAt) {
-			return true
-		}
-	}
-	return false
-}
-
-func conflictingOSBoot(m machine) bool {
-	_, has1 := m.files[bootDisk1]
-	_, has2 := m.files[bootDisk2]
-	return has1 && has2
-}
-
 // runningOSEvidence is which OS is up from the machine the operator loaded (section 8), not a preview.
 type runningOSEvidence struct {
-	Disk    int  // 0 memory OS, 1 or 2 installed OS when Certain
-	Certain bool // false when status is missing, invalid or disagrees with a newer boot/ marker
+	Disk    int
+	Certain bool
 }
 
 // operatorRunningOS is the single decision for implicit deploy target and wipe confirmation (sections 8 and 11).
 func operatorRunningOS(m machine) runningOSEvidence {
-	if _, ok := m.files["hold"]; ok {
-		return runningOSEvidence{Disk: 0, Certain: true}
-	}
-	if conflictingOSBoot(m) {
+	_, h1 := m.files[bootDisk1]
+	_, h2 := m.files[bootDisk2]
+	if h1 && h2 {
 		return runningOSEvidence{}
 	}
-	req := requestedBoot(m)
-	switch m.status.word {
-	case runs, stays:
-		if bootNewerThanStatus(m) && (req == "disk1" || req == "disk2") {
+	mk := ""
+	if h1 {
+		mk = "disk1"
+	} else if h2 {
+		mk = "disk2"
+	}
+	w := m.status.word
+	if w == "" {
+		if mk != "" {
 			return runningOSEvidence{}
 		}
 		return runningOSEvidence{Disk: 0, Certain: true}
-	case starts:
-		if bootNewerThanStatus(m) && req != m.status.boot {
+	}
+	if mk != "" {
+		mt := m.files[bootDisk1]
+		if h2 {
+			mt = m.files[bootDisk2]
+		}
+		want := m.status.boot
+		if w == runs || w == stays {
+			want = "disk0"
+		}
+		if st := m.files["status"]; !st.IsZero() && !mt.Before(st) && mk != want {
 			return runningOSEvidence{}
 		}
-		switch m.status.boot {
-		case "disk1":
-			return runningOSEvidence{Disk: 1, Certain: true}
-		case "disk2":
-			return runningOSEvidence{Disk: 2, Certain: true}
-		default:
-			return runningOSEvidence{Disk: 0, Certain: true}
-		}
-	case "":
-		if req == "disk1" || req == "disk2" {
-			return runningOSEvidence{}
-		}
+	}
+	if w == runs || w == stays {
 		return runningOSEvidence{Disk: 0, Certain: true}
-	default:
-		return runningOSEvidence{}
 	}
-}
-
-func installMayWipeRunning(m machine, disk int) bool {
-	run := operatorRunningOS(m)
-	if run.Certain {
-		return run.Disk == disk
+	if w == starts && m.status.boot == "disk1" {
+		return runningOSEvidence{Disk: 1, Certain: true}
 	}
-	if m.status.word == "" {
-		switch requestedBoot(m) {
-		case "disk1", "disk2":
-			return true
-		}
-		return false
+	if w == starts && m.status.boot == "disk2" {
+		return runningOSEvidence{Disk: 2, Certain: true}
 	}
-	if diskHasInstalledOS(m, disk) {
-		return true
-	}
-	if bootNewerThanStatus(m) && requestedBoot(m) == fmt.Sprintf("disk%d", disk) {
-		return true
-	}
-	return false
+	return runningOSEvidence{Disk: 0, Certain: true}
 }
 
 // operatorInstallWipeCautions is why setup, deploy and instance install need --yes before they wipe (sections 10–11).
 func operatorInstallWipeCautions(m machine, installMask int, nextboot int) []string {
 	run := operatorRunningOS(m)
 	var reasons []string
-	for _, disk := range []int{1, 2} {
-		if installMask&(1<<(disk-1)) == 0 || !installMayWipeRunning(m, disk) {
+	for d := 1; d <= 2; d++ {
+		if installMask&(1<<(d-1)) == 0 || (run.Certain && run.Disk != d) {
 			continue
 		}
-		if run.Certain && run.Disk == disk {
-			reasons = append(reasons, fmt.Sprintf("disk %d runs now, and the install wipes it", disk))
-		} else {
-			reasons = append(reasons, fmt.Sprintf("disk %d may run now, and the install wipes it", disk))
+		verb := "may run now"
+		if run.Certain && run.Disk == d {
+			verb = "runs now"
 		}
+		reasons = append(reasons, fmt.Sprintf("disk %d %s, and the install wipes it", d, verb))
 	}
-	if nextboot == 0 {
-		mayRun := run.Certain && run.Disk != 0
-		if !run.Certain {
-			if m.status.word == "" {
-				switch requestedBoot(m) {
-				case "disk1", "disk2":
-					mayRun = true
-				}
-			} else if diskHasInstalledOS(m, 1) || diskHasInstalledOS(m, 2) {
-				mayRun = true
-			} else if bootNewerThanStatus(m) {
-				switch requestedBoot(m) {
-				case "disk1", "disk2":
-					mayRun = true
-				}
-			}
-		}
-		if mayRun {
-			reasons = append(reasons, "no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
-		}
+	if nextboot == 0 && (!run.Certain || run.Disk != 0) {
+		reasons = append(reasons, "no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
 	}
 	return reasons
 }
