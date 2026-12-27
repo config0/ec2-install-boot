@@ -4,6 +4,7 @@
 #   --target os         stage 0 as an OCI image. An operator adds an own agent on top of it.
 #   --target disk       vmlinuz, initrd.img and disk.raw made from "os", pushed as the tag "disk"
 #   --target boot       the same files and the CLI
+#   --target cli-bin    the CLI alone, for a local export to out/ec2-install-boot
 #   --target cli-image  the CLI alone, for operators, pushed as the tag "cli"
 #   --target stage1     stage 1 made from the boot image STAGE1_BASE: /stage1-vmlinuz,
 #                       /stage1-initrd.img and /stage1.sha256. Its kernel is that of STAGE1_BASE.
@@ -59,6 +60,9 @@ FROM source AS cli
 ARG COMMIT=unknown
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$COMMIT" -o /ec2-install-boot .
+
+FROM scratch AS cli-bin
+COPY --from=cli /ec2-install-boot /ec2-install-boot
 
 FROM source AS cli-others
 ARG COMMIT=unknown
