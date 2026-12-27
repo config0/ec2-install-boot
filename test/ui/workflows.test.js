@@ -16,6 +16,17 @@ const expected = /Failed to load resource: the server responded with a status of
 const same = (got, want, what) => {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
 };
+const fieldsEq = (raw, want) => {
+  const got = JSON.parse(raw);
+  const wk = Object.keys(want).sort();
+  const gk = Object.keys(got).sort();
+  if (JSON.stringify(gk) !== JSON.stringify(wk)) throw new Error(`JSON keys: got ${gk.join()}, want ${wk.join()}`);
+  for (const k of wk) {
+    if (got[k] !== want[k]) throw new Error(`${k}: got ${JSON.stringify(got[k])}, want ${JSON.stringify(want[k])}`);
+  }
+};
+const rebootCalls = calls => calls.filter(c => c.startsWith('ec2:RebootInstances ') && !c.includes('(dry run)'));
+const s3Mutations = calls => calls.filter(c => c.startsWith('s3:PutObject ') || c.startsWith('s3:DeleteObject '));
 const has = (text, part, what) => {
   if (!text.includes(part)) throw new Error(`${what}: ${JSON.stringify(text)} has no ${JSON.stringify(part)}`);
 };
@@ -294,6 +305,58 @@ async function waitForServer() {
     await workflows().getByRole('button', { name: 'Watch' }).click();
     await wfWatchNote().locator('.note.is-bad', { hasText: 'Workflow failed.' }).waitFor({ timeout: 15000 });
     await page.unroute('**/api/workflows/' + id + '/watch');
+
+    // Deploy disk 1 while OS 1 runs needs yes. Cancel the second dialog, then accept.
+    await settled('OS 1');
+    await wfDisk().selectOption('1');
+    await wfDef().selectOption('web');
+    await wfBoot().selectOption('1');
+    const wantDeploy = { disk: '1', definition: 'web', boot: '1' };
+    const deployAPI = '/api/workflows/' + id + '/deploy';
+    const deployResponse = (wantYes, ok) => page.waitForResponse(r => {
+      const req = r.request();
+      if (req.method() !== 'POST' || !req.url().includes(deployAPI)) return false;
+      fieldsEq(req.postData(), { ...wantDeploy, yes: wantYes });
+      return ok ? r.ok() : r.status() === 409;
+    });
+    let deployPosts = 0;
+    const countDeploy = r => {
+      if (r.method() === 'POST' && r.url().includes(deployAPI)) deployPosts++;
+    };
+    page.on('request', countDeploy);
+    const keysBeforeDeploy = (await keys('instances/' + id + '/')).slice().sort();
+    await calls();
+    await workflows().getByRole('button', { name: 'Deploy', exact: true }).click();
+    await dialog.locator('button[value=ok]').waitFor();
+    const needYes = deployResponse(false, false);
+    await dialog.locator('button[value=ok]').click();
+    const refused = await needYes;
+    same((await refused.json()).need_yes, true, 'deploy disk 1 running need_yes');
+    const needYesSide = await calls();
+    same([...rebootCalls(needYesSide), ...s3Mutations(needYesSide)], [], 'need_yes wrote and rebooted nothing');
+    same((await keys('instances/' + id + '/')).slice().sort(), keysBeforeDeploy, 'need_yes left S3');
+    await dialog.locator('button[value=ok]').waitFor();
+    await dialog.locator('button[value=cancel]').click();
+    same(deployPosts, 1, 'cancel need_yes sends no retry');
+
+    deployPosts = 0;
+    await calls();
+    await workflows().getByRole('button', { name: 'Deploy', exact: true }).click();
+    await dialog.locator('button[value=ok]').waitFor();
+    const needYes2 = deployResponse(false, false);
+    await dialog.locator('button[value=ok]').click();
+    const refused2 = await needYes2;
+    same((await refused2.json()).need_yes, true, 'deploy disk 1 need_yes on retry');
+    await dialog.locator('button[value=ok]').waitFor();
+    const accepted = deployResponse(true, true);
+    await dialog.locator('button[value=ok]').click();
+    await accepted;
+    same(rebootCalls(await calls()), [`ec2:RebootInstances ${id}`], 'deploy disk 1 yes one reboot');
+    page.off('request', countDeploy);
+
+    await workflowDone();
+    await settled('OS 1');
+    has((await (await fetch(BASE + 'api/instances/' + id)).json()).CURRENT_BOOT || '', 'disk1', 'deploy disk 1 ends on OS 1');
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
   }
