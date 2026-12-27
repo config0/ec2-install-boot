@@ -54,7 +54,7 @@ COPY --from=unit-full /ok /ok-full
 COPY --from=unit-stage1 /ok /ok-stage1
 COPY --from=unit-disks /tmp/ok /ok-disks
 
-# COMMIT is what "version" and the reports of stage 0 say.
+# COMMIT is what "version" and the status from stage 0 say.
 FROM source AS cli
 ARG COMMIT=unknown
 RUN --mount=type=cache,target=/root/.cache/go-build \

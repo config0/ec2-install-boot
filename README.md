@@ -252,93 +252,101 @@ Restrict write access to requests, definitions and scripts as described in [IAM 
 
 ## What each stage does
 
-```
-Stage 0 boots (/stage0.true exists), says so in its report, and reads S3:
-├─ hold          stay in memory with SSM, touch no disk, keep the flag.
-├─ scripts       STAGE0_SCRIPTS names some: run them in place of everything below, which is the built-in
-│                flow. One of them can call it. If one fails, or none of them leaves stage 0: stay.
-├─ install (and no local)
-│                Look up STAGE1_IMAGE and STAGE2_IMAGE in their registries and STAGE2_SCRIPTS in the bucket,
-│                and find disk 1. If one of them is missing: stay, write nothing.
-│                Write the stage 1 kernel and initramfs to disk 0 beside the old ones, sync, check them
-│                against stage1.sha256 as read back from the disk, and rename them; stage1-vmlinuz last.
-│                When the first bytes of STAGE2_IMAGE arrive, wipe disk 1 and unpack the image onto it, with
-│                the scripts. Delete install. Remove /stage0.true. Reboot.
-└─ else          disk 0 has no stage 1: stay in memory and say so. A new instance waits here.
-                 the flag holds a reason from stage 1: say it, empty the flag, and stay.
-                 else: remove /stage0.true and reboot into stage 1.
+GRUB selects a starting point on disk 0. The boot scripts then read the request in S3.
+[Stage 1](stage1/rootfs/usr/local/lib/ec2-install-boot/stage1.sh) writes status but leaves the
+request files alone. The [memory OS](stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh)
+handles installs and updates the request as each disk finishes.
 
-Stage 1 boots (/stage0.true missing) and reads S3:
-├─ hold          hand over to stage 0: create /stage0.true and reboot.
-├─ else local    boot stage 2. install is left in S3.
-├─ else install  hand over to stage 0.
-└─ else          boot stage 2: by switch root, or with TRANSITION=kexec by kexec.
-```
+| Request | If GRUB started stage 1 | If GRUB started the memory OS |
+|---|---|---|
+| Hold | Clear the GRUB selection and reboot | Stay with SSM without mounting the disks |
+| Invalid request | Return to the memory OS | Explain the error and stay |
+| Disk 0 or no selection | Return to the memory OS | Run any requested installs, otherwise stay |
+| Installed OS | Start it if it is this stage 1's disk. Otherwise select the other stage 1 and reboot | Refresh the selected OS's kernel options, select its stage 1 and reboot |
 
-What stage 1 cannot do itself hands over to stage 0:
+A disk needs nonempty `image`, `stage1-vmlinuz` and `stage1-initrd.img` files in its directory on
+disk 0. Stage 1 mounts the selected OS by label and checks its init files and installed image name
+against disk 0. If the OS is missing or damaged, or systemd refuses the transition, stage 1 tries
+to leave a reason in `/note` on disk 0 and reboot into the memory OS. After checking for hold,
+the memory OS consumes a note once, reports it and stays for inspection.
 
-- Disk 1 has no OS: no disk labelled `TARGET_ROOT`, no `/etc/ec2-install-boot.installed` on it (stage 0 writes that
-  file last), or no `/sbin/init` and `/usr/lib/systemd/systemd`. Also a mistake in a `definition.env`, and a switch root
-  that fails. Stage 1 writes the reason into `/stage0.true`. Stage 0 then says it in its report, empties the
-  flag and stays: a reboot tries stage 1 again, and `install` installs again.
-- The metadata service or S3 cannot be reached for 5 minutes. The flag is empty, and stage 0 boots stage 1
-  again once S3 answers.
+The [boot loop](rootfs/usr/local/lib/ec2-install-boot/boot.sh) retries connectivity failures every
+ten seconds. After five minutes stage 1 returns to the memory OS without a failure note. The memory OS
+keeps trying. If GRUB cannot load either boot environment, S3 changes alone cannot recover the instance.
 
-If the metadata service, S3 or the registry cannot be reached (a network error, a time out, a download that
-breaks off, an answer 5xx, or 429: the pull limit is used up), the script says so and runs again every 10
-seconds. After 5 minutes stage 0 reboots, into stage 0 again, and stage 1 hands over to stage 0. Every other
-failure in stage 0, such as a wrong definition, missing rights, an image without an init or one of your scripts that
-fails, stops it at once: the instance stays in stage 0, the report says why, and `install` stays in S3.
+### The status
 
-A stage 1 image that does not boot cannot be recovered from S3: GRUB has no fallback. Rebuild the machine
-from the AMI.
+`instances/<instance id>/status` is what the machine writes for operators and the CLI. Stage 2 writes nothing.
+A failed write never stops a boot.
 
-### The report
+The first line is `<time> <build version or unknown> <word>`. Next come `BOOT=`, `DISK1=` and `DISK2=`
+with the image name on each OS disk, or empty when none. Then come the last lines of `ec2-install-boot.service`.
 
-`instances/<instance id>/report` has one line `<time> <commit of stage 0> <word>` and then the last 10 lines that the
-boot service printed. The word is `runs` (stage 0 has started, or tries again), `stays` (it waits for you) or
-`left` (it reboots into stage 1). A report that cannot be written never stops a boot. Stage 1 and stage 2 write
-none. `ec2-install-boot instance show` reads it.
+| Word | Meaning | BOOT |
+|---|---|---|
+| `runs` | The memory OS is working, often during an install | `disk0` |
+| `stays` | The memory OS waits. The log says why | `disk0` |
+| `starts` | Stage 1 is starting its OS | `disk1` or `disk2` |
 
-### The switch root
+With `hold` the memory OS does not mount the OS disks. `DISK1` and `DISK2` are copied from the previous status.
 
-Stage 1 mounts disk 1 read-only on `/mnt/target`. Stage 2 checks and remounts it read-write, as at any boot.
+`ec2-install-boot instance show` and `instance list` add `SYNC`, `CURRENT_BOOT` and `REQUESTED_BOOT`.
+`CURRENT_BOOT` comes from `BOOT=` in the newest status. It is `unknown` when status is missing.
+`REQUESTED_BOOT` comes from the request files. `SYNC` is `needs a reboot` when the request and status disagree,
+or when `hold`, a `boot/` file or a `diskN/install` is newer than the status. Otherwise it is `in sync`.
+Without valid status, `SYNC` is blank.
+When `STATUS` is `starts` and `CURRENT_BOOT` is `disk1` or `disk2`, that OS is the one that was starting.
+The utility uses that to see which disk a deploy would wipe.
 
-- The kernel and its command line stay those of stage 1, with `selinux=0`. Files unpacked from an OCI
-  image carry no SELinux labels.
-- When disk 1 has no `/lib/modules/$(uname -r)`, the modules of stage 1 are copied there. For a stage 2
-  with the kernel of stage 1 this does nothing.
-- systemd switches root only from an initrd, and then deletes the old root from RAM. It reads whether it
-  is in an initrd from `/etc/initrd-release` when it starts. So stage 1 writes that file, makes PID 1 run
-  itself again (`systemctl daemon-reexec`), and isolates `ec2-install-boot-switch-root.target`. That stops
-  every service of stage 1. Then `switch-root.sh` stops udev, kills what a stopped service left, takes the
-  network down (links down, addresses flushed, the state of systemd-networkd and NetworkManager in `/run`
-  deleted), and runs `systemctl switch-root /mnt/target`. systemd-networkd or NetworkManager of stage 2 then
-  get their own DHCP lease, and chrony or systemd-timesyncd of stage 2 take over the time.
+### Switch root and kexec
 
-### Disk 1
+Stage 1 is built as an initramfs. GRUB passes `rd.systemd.unit=multi-user.target` and `eib.disk=1` or `2`.
+`/etc/initrd-release` is in the image so PID 1 treats stage 1 as an initramfs.
 
-Disk 1 is the NVMe disk besides disk 0 that has the label `TARGET_ROOT`, not counting instance store. If two
-disks have it, the install fails. If no disk has it, disk 1 is a blank disk: one with no filesystem and no
-partition table. If there are more blank disks, it is the one with the first EBS device name (`sdb` before
-`sdc`). A disk that has anything on it and not the label `TARGET_ROOT` is never wiped. If no disk qualifies,
-the install fails and names the disks: wipe one (`wipefs -a`) or give it the label `TARGET_ROOT`. An image
-larger than disk 1 fails and says that disk 1 is too small.
+For `TRANSITION=switchroot`, stage 1 mounts the OS volume read-only on `/mnt/target`, copies kernel modules
+from stage 1 when stage 2 has none for this kernel, writes status `starts`, and isolates
+`ec2-install-boot-switch-root.target`. Then `switch-root.sh` stops udev, kills stray processes, brings
+network links down and clears network state under `/run` before `systemctl switch-root`. Stage 2 keeps the
+kernel and command line from disk 0, with `selinux=0` because OCI layers carry no SELinux labels, and brings
+up its own network and time sync.
 
-A filesystem labelled `PERSISTENT`, on any disk, is mounted on `/data` in stage 2: the install adds
-`LABEL=PERSISTENT /data <its type> defaults,nofail 0 2` to its `/etc/fstab`. The install never formats or
-changes it. Stage 2 checks it at boot, so make it with features its fsck knows. For ext4 and Rocky 9:
+For `TRANSITION=kexec`, stage 1 loads the newest `/boot/vmlinuz-*` on the OS volume that has a matching initrd,
+adds `root=LABEL=DISK1` or `DISK2`, `console=ttyS0`, `selinux=0`, `systemd.tty.term.console=dumb` and the
+`KERNEL_OPTIONS` stored in `/diskN/options.cfg` on disk 0, then runs `systemctl kexec`.
+
+Published stage 1 image tags from older builds may not include the initramfs layout above. Use a stage 1 and
+stage 2 pair from the same build, as in the table below.
+
+### OS disks and labels
+
+Disk 0 is labelled `BOOT_CTRL`. It holds GRUB, the memory OS, `/disk1/` and `/disk2/` for each stage 1, and
+`/grub-disk1` or `/grub-disk2` to choose which stage 1 GRUB loads.
+
+OS 1 is the whole volume labelled `DISK1`, normally the AMI disk at `/dev/sdb` or `/dev/xvdb`. OS 2 is labelled
+`DISK2`, usually a volume you attach at `/dev/sdc` or `/dev/xvdc`. The name inside Linux such as `/dev/nvme1n1`
+can change between boots.
+
+The memory OS picks the target volume in [disks.sh](stage0/rootfs/usr/local/lib/ec2-install-boot/disks.sh).
+It excludes the boot disk and NVMe instance storage. A unique matching filesystem label takes priority.
+Without a match, only a disk without signatures is eligible. The memory OS reads the EBS name from
+the NVMe controller and looks for `sdb` or `xvdb` for disk 1, and `sdc` or `xvdc` for disk 2.
+Duplicate target labels and ambiguous matches stop the install. When EBS names are unavailable,
+as in QEMU, only disk 1 may use a sole blank disk. Disk 2 needs its label.
+
+A filesystem labelled `PERSISTENT` on any volume is mounted at `/data` in stage 2. The install adds a `nofail`
+`fstab` line and never formats or changes that volume. Stage 2 runs `fsck` at boot, so create ext4 with flags
+the target understands. On Rocky 9 use
 `mkfs.ext4 -L PERSISTENT -O ^orphan_file,^metadata_csum_seed`.
 
-The images are streamed from the registry to the disk. Nothing passes through RAM or `/tmp`, so an image
-larger than the RAM installs. Disk 1 is wiped only when the first bytes of its image arrive: a registry that has the
-image and sends no data leaves the old system on it.
+The memory OS streams the image to disk without staging the whole download in RAM or `/tmp`.
+It formats the OS volume only when the first stage 2 bytes arrive. If the registry sends no data,
+the old volume contents remain, but the completion marker on disk 0 has already been cleared.
 
-Stage 0 and stage 1 take the time from the Amazon Time Sync Service at `169.254.169.123`.
+The memory OS and stage 1 set the clock from the Amazon Time Sync Service at `169.254.169.123`.
 
 ## Stage 1 and stage 2 images
 
-The boot image repositories publish a stage 1 and a stage 2 tag for every build, as `<tag>-stage1` and
+Releases from the boot image repositories use paired tags, `<tag>-stage1` and
 `<tag>-stage2`, from the same CI run, so the pair has the same kernel. The short tag without a suffix is
 the same image as `<tag>-stage2`. See [Own images](docs/own-images.md) to build your own pair.
 
@@ -358,8 +366,7 @@ ext4, ena, virtio). A stage 2 without modules of its own for that kernel gets a 
 `STAGE2_IMAGE` must run the scripts in `/etc/ec2-install-boot/stage2.d/`, as "Scripts" says. It must have `/sbin/init` and
 `/usr/lib/systemd/systemd`. With `TRANSITION=kexec` it must also
 have `/boot/vmlinuz-<version>` and `initrd.img-<version>` or `initramfs-<version>.img`, and the initrd must
-be able to mount root by label from an NVMe disk. Stage 1 boots it with
-`root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0`.
+be able to mount root by label from an NVMe disk. See [Switch root and kexec](#switch-root-and-kexec).
 
 Both images must be public, or in a private ECR repository (`<account>.dkr.ecr.<region>.amazonaws.com/...`),
 which the instance reads with a token it gets with its role. No other registry gets a login. They must be

@@ -2,7 +2,7 @@ version: '3'
 
 vars:
   IMAGE: docker.io/config0/ec2-install-boot
-  # What "ec2-install-boot version" and the reports of stage 0 say.
+  # What "ec2-install-boot version" and the status from stage 0 say.
   COMMIT:
     sh: git describe --always --dirty --abbrev=40 --exclude='*'
   # The boot images that the QEMU test builds stage 1 from and installs as stage 2: commit tags on
@@ -12,7 +12,7 @@ vars:
 
 tasks:
   build:
-    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw (stage 0, the flag, no stage 1) and the CLI out/ec2-install-boot
+    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw (the memory OS, no boot selection or stage 1) and the CLI out/ec2-install-boot
     cmds:
       - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
