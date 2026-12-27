@@ -192,6 +192,61 @@ var (
 
 func flagOf(key string) string { return strings.ToLower(strings.ReplaceAll(key, "_", "-")) }
 
+// setInstallDisk is the --disk flag of instance install: 1, 2 or 1,2.
+func (c *call) setInstallDisk(v string) error {
+	if c.diskGiven {
+		return errors.New("give --disk only once")
+	}
+	switch v {
+	case "1", "2":
+		c.installMask = int(v[0] - '0')
+	case "1,2":
+		c.installMask = 3
+	default:
+		return fmt.Errorf("--disk must be 1, 2 or 1,2, not %q", v)
+	}
+	c.diskGiven = true
+	return nil
+}
+
+// setOperatorBootDisk is the --disk flag of instance boot and workflow boot: 0, 1 or 2.
+func (c *call) setOperatorBootDisk(v string) error {
+	if c.diskGiven {
+		return errors.New("give --disk only once")
+	}
+	if v != "0" && v != "1" && v != "2" {
+		return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
+	}
+	c.disk = int(v[0] - '0')
+	c.diskGiven = true
+	return nil
+}
+
+// setSettingsDisk is the --disk flag of instance set and workflow deploy: 1 or 2.
+func (c *call) setSettingsDisk(v string) error {
+	if c.diskGiven {
+		return errors.New("give --disk only once")
+	}
+	if v != "1" && v != "2" {
+		return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+	}
+	c.disk = int(v[0] - '0')
+	c.diskGiven = true
+	return nil
+}
+
+// setInstallBootTarget is the --boot flag of instance install: 1 or 2.
+func (c *call) setInstallBootTarget(v string) error {
+	if c.installNextboot != 0 {
+		return errors.New("give --boot only once")
+	}
+	if v != "1" && v != "2" {
+		return fmt.Errorf("--boot must be 1 or 2, not %q", v)
+	}
+	c.installNextboot = int(v[0] - '0')
+	return nil
+}
+
 // dispatch finds the command in the table, reads its flags and runs it.
 func dispatch(args []string, out io.Writer) error {
 	var c command
@@ -264,44 +319,17 @@ func dispatch(args []string, out io.Writer) error {
 			}
 		case "disk":
 			flags.Func("disk", "", func(v string) error {
-				if o.diskGiven {
-					return errors.New("give --disk only once")
-				}
 				switch c.name {
 				case "instance install":
-					switch v {
-					case "1", "2":
-						o.installMask = int(v[0] - '0')
-					case "1,2":
-						o.installMask = 3
-					default:
-						return fmt.Errorf("--disk must be 1, 2 or 1,2, not %q", v)
-					}
+					return o.setInstallDisk(v)
 				case "workflow boot", "instance boot":
-					if v != "0" && v != "1" && v != "2" {
-						return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
-					}
-					o.disk = int(v[0] - '0')
+					return o.setOperatorBootDisk(v)
 				default:
-					if v != "1" && v != "2" {
-						return fmt.Errorf("--disk must be 1 or 2, not %q", v)
-					}
-					o.disk = int(v[0] - '0')
+					return o.setSettingsDisk(v)
 				}
-				o.diskGiven = true
-				return nil
 			})
 		case "boot":
-			flags.Func("boot", "", func(v string) error {
-				if o.installNextboot != 0 {
-					return errors.New("give --boot only once")
-				}
-				if v != "1" && v != "2" {
-					return fmt.Errorf("--boot must be 1 or 2, not %q", v)
-				}
-				o.installNextboot = int(v[0] - '0')
-				return nil
-			})
+			flags.Func("boot", "", func(v string) error { return o.setInstallBootTarget(v) })
 		}
 	}
 	// The flag package stops at the first argument that is not a flag. Go on after it.
