@@ -374,52 +374,96 @@ for amd64.
 
 ## IAM permissions
 
-The instance role, on a bucket in the region of the instance. Stage 0 and stage 1 use the same role:
+Give each instance role rights on one bucket in the region of the instance. The memory OS and stage 1 share that role.
+Scope instance paths to this machine only. The example uses `i-0abc123`.
 
-- `s3:GetObject` on `definitions/*`, `scripts/*` and `instances/*`
-- `s3:PutObject` on `instances/*/report`
-- `s3:DeleteObject` on `instances/*/install`
-- `s3:ListBucket` on the bucket. Without it S3 answers "access denied" for a missing file, and the boot stops there.
-- for an image in a private ECR repository: `ecr:GetAuthorizationToken` on `*`, and `ecr:BatchGetImage` and
-  `ecr:GetDownloadUrlForLayer` on the repository.
-- `AmazonSSMManagedInstanceCore` for the SSM agent of stage 0 and stage 2.
+| Instance permission | Scope |
+|---|---|
+| `s3:ListBucket` | The bucket. The boot scripts list `instances/i-0abc123/` and its `boot/` prefix. |
+| `s3:GetObject` | `definitions/*/definition.env`, `scripts/*` and `instances/i-0abc123/*` |
+| `s3:PutObject` | `instances/i-0abc123/status`, `instances/i-0abc123/boot/disk1` and `instances/i-0abc123/boot/disk2` |
+| `s3:DeleteObject` | Under `instances/i-0abc123/` only, allow `boot/*`, `disk1/install`, `disk1/nextboot`, `disk2/install` and `disk2/nextboot`. |
 
-"Allow tags in instance metadata" must be on. The instance needs 2 GB of RAM.
+Stage 1 only writes status. The memory OS also clears completed requests and selects the next OS.
+Neither needs write access to `hold`, scripts or definitions.
 
-Whoever may write `scripts/*` and a `definition.env` is root on the machines. Every machine can read all of `scripts/*`, so
-no script may hold a password or a token.
+**Private ECR images**
 
-The operator who runs the CLI:
+- `ecr:GetAuthorizationToken` on `*`
+- `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` on the repository
 
-- `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `definitions/*`, `scripts/*` and `instances/*`, and
-  `s3:ListBucket` on the bucket
-- `ec2:DescribeInstances`, to read the tags and the state of the instances
-- `ec2:RebootInstances` on the instances, for `--reboot` and `instance reboot`
-- `ssm:DescribeInstanceInformation`, optional: without it the columns `SSM` say `not read`
-- for `check` and `instance install` with an image in a private ECR repository, the same `ecr` rights as the role. Without
-  them the image is reported as not checked.
+**SSM on the machine**
 
-Turn on versioning of the bucket. It is the undo for every file that is changed or deleted.
+- `AmazonSSMManagedInstanceCore` for the SSM agent in the memory OS and stage 2.
+  Operators need their own permissions to start a Session Manager session.
+
+Turn on instance metadata tags and give the instance at least 2 GB of RAM.
+
+Treat access to change scripts and definitions as root access on the machines that use them. Every instance can read all of
+`scripts/*`, so no script may hold a password or a token.
+
+**Operator who runs the CLI**
+
+- `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` on `definitions/<name>/definition.env`, `scripts/<name>`, and under
+  `instances/<id>/` on `hold`, `status`, `boot/*`, `disk1/definition.env`, `disk1/install`, `disk1/nextboot`,
+  `disk2/definition.env`, `disk2/install`, and `disk2/nextboot`, plus `s3:ListBucket` on the bucket.
+  `instance forget` also needs delete access to any other objects under the retired instance prefix.
+- `ec2:DescribeInstances` for tags and state
+- `ec2:RebootInstances` for `--reboot`, `instance reboot`, and workflow commands that reboot
+- `ssm:DescribeInstanceInformation`, optional for `instance list` and `instance show`. Without it `SSM` is
+  `not read`. Workflows also use it to see that SSM pinged after a new status. That wait is not an SSM session.
+- For `check` and installs that pull a private ECR image, the same `ecr` rights as the instance role. Without them
+  the image is `not checked`.
+
+Enable bucket versioning to retain prior object versions. Restoring request files cannot undo a disk wipe.
 
 ## Recover a broken machine
 
-Every reboot goes through stage 1 or stage 0, and both read S3 first. `ec2-install-boot instance show i-0abc123` says
-where the machine is and what its next boot does.
+Every boot reads S3 in stage 1 or the memory OS. Start with `ec2-install-boot instance show i-0abc123` or
+`ec2-install-boot workflow i-0abc123`. `STATUS` is `runs`, `stays`, or `starts` from `instances/<id>/status`.
+`STATUS_LOG` is the tail of the boot service. `STATE` and `ERRORS` say whether the request in S3 is valid.
 
-- Stage 2 does not come up, or does not answer: `ec2-install-boot instance install i-0abc123 --reboot`.
-  Stage 1 hands over to stage 0, which installs both stages again.
-- To look at the machine without touching its disks: `ec2-install-boot instance hold i-0abc123 --reboot`, then
-  SSM into stage 0. `ec2-install-boot instance clear-hold i-0abc123 --reboot` boots stage 2 again.
-- `NOW=stage 0 stays`, and the report says that stage 1 could not boot stage 2: install again, as above. After a
-  repair of the files in S3, `ec2-install-boot instance reboot i-0abc123` twice does it too: the first reboot only takes
-  the reason away.
-- `NOW=stage 0 stays`, and the report says that the scripts are done: none of `STAGE0_SCRIPTS` called the built-in flow, or
-  that flow found no stage 1 on disk 0. Add a script that calls it, or set `install` with `ec2-install-boot instance install i-0abc123 --reboot`.
-- `NOW=stage 0 runs`, with new lines at every look: a registry or S3 cannot be reached. It goes on by itself.
-- Many machines stopped in stage 0 at once: `ec2-install-boot check`. It names the file with the mistake.
-- The machine cycles between stage 1 and stage 0: `ec2-install-boot instance hold i-0abc123`. Stage 0 stays at its next pass.
-- No SSM 10 minutes after a reboot: `ec2-install-boot instance hold i-0abc123 --reboot`. If no new report comes 10
-  minutes after that either, stage 1 itself does not boot: rebuild the machine from the AMI.
+**Reach the memory OS with SSM and leave OS disks alone**
+
+`ec2-install-boot workflow repair i-0abc123` writes `hold` and reboots once. Neither OS disk is wiped. After watch
+succeeds, connect with `aws ssm start-session --target i-0abc123`. The utility prints how to mount `DISK1` or `DISK2` read only and
+lists `workflow boot`, `workflow deploy`, or `workflow resume` as next steps.
+
+`ec2-install-boot instance hold i-0abc123 --reboot` does the same hold write when you prefer the `instance` command.
+
+**After repair, pick a next step**
+
+- Boot the previous OS without reinstalling (rollback). `ec2-install-boot workflow boot i-0abc123 --disk 1` cancels pending installs on both disks.
+- Wipe one disk and install again. `ec2-install-boot workflow deploy i-0abc123 --disk 2 --definition web-v42`
+- Continue what S3 already asks. `ec2-install-boot workflow resume i-0abc123` clears `hold` when it is set. Use
+  `--yes` to confirm a pending install. After a partial failure, resume retries the remaining install even without a hold.
+
+**Failed or stuck workflow**
+
+`ec2-install-boot workflow watch i-0abc123` follows until the goal is met. It looks for a status
+newer than the request that matches the target, followed by a newer SSM ping. With `--once` it polls once
+and returns `0` for done, `1` for failure, `2` for a read error or `3` for pending.
+
+Watch reports failure when an OS boot ends in the memory OS, or an install is still pending when the
+memory OS stops to wait. Repair can leave installs pending under hold. Watch also checks for ten minutes
+without progress and a fifteen-minute deadline per disk during installs.
+
+With `--no-wait`, the workflow writes and verifies the request and asks EC2 to reboot, then exits.
+Run `workflow watch` afterward to follow the same request.
+
+**Typical symptoms**
+
+- Stage 2 hangs or never answers SSM after it should be up. Use `workflow repair`, inspect on the memory OS, then
+  `workflow deploy` to the bad disk or `workflow boot` to the good one.
+- `STATUS` is `stays` and `STATUS_LOG` says stage 1 could not start the OS. Fix settings or redeploy that disk.
+- `STATUS` is `runs` and the log grows. Registry or S3 may be unreachable. The memory OS retries by itself.
+- S3 has a mistake (`STATE` is `0` or `ERRORS` is non empty). Fix or delete the bad objects. `ec2-install-boot check`
+  scans the bucket and names broken requests on live instances.
+- Many machines stuck in the memory OS after you changed a definition or script. Run `check`.
+- The machine flips between stage 1 and the memory OS. `workflow repair` or `instance hold` stops the loop at the
+  next memory OS pass.
+- No new status and no SSM progress ten minutes after reboot. Treat as failed watch. `workflow repair` again. If the
+  memory OS never appears, stage 1 or GRUB on disk 0 may be broken. Rebuild the instance from the AMI.
 
 ## The UI
 
