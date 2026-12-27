@@ -55,15 +55,41 @@ disk_install_requested() {
   [ "$(disk_setting "$1" INSTALL)" = yes ]
 }
 
+# want1 and want2 name variables that receive yes or no for the install markers
+# still expected once target has finished.
+install_remaining_markers() {
+  local target=$1 _want1=$2 _want2=$3
+  check_install_disk "$target"
+  case $target in
+    disk1)
+      printf -v "$_want1" yes
+      if disk_install_requested disk2; then
+        printf -v "$_want2" yes
+      else
+        printf -v "$_want2" no
+      fi
+      ;;
+    disk2)
+      printf -v "$_want1" no
+      printf -v "$_want2" yes
+      ;;
+  esac
+}
+
 # Fetch a fresh self show and compare it to the settings checked at install start.
 # want1 and want2 are yes or no for DISK1_INSTALL and DISK2_INSTALL.
+# before_wipe=yes stops with a failure instead of exit 0, so unpack never treats supersession as success.
 stop_install_on_supersession() {
   say "a newer request is in S3: stopping the install"
   exit 0
 }
 
+stop_install_before_wipe() {
+  die "a newer request is in S3: stopping before wipe"
+}
+
 assert_install_request_unchanged() {
-  local want1=$1 want2=$2 expected_at expected_nextboot got1 got2
+  local want1=$1 want2=$2 before_wipe=${3:-no} expected_at expected_nextboot got1 got2
   expected_at=$(value REQUEST_AT)
   [ -n "$expected_at" ] || die "REQUEST_AT is missing"
   expected_nextboot=$(value NEXTBOOT)
@@ -71,13 +97,21 @@ assert_install_request_unchanged() {
   state=$(ec2-install-boot self show) || exit $?
   [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
   if [ "$(value REQUEST_AT)" != "$expected_at" ]; then
-    stop_install_on_supersession
+    if [ "$before_wipe" = yes ]; then
+      stop_install_before_wipe
+    else
+      stop_install_on_supersession
+    fi
   fi
   if [ "$(value HOLD)" != no ] ||
     [ -n "$(value PROBLEM)" ] ||
     [ "$(value BOOT)" != disk0 ] ||
     [ "$(value NEXTBOOT)" != "$expected_nextboot" ]; then
-    stop_install_on_supersession
+    if [ "$before_wipe" = yes ]; then
+      stop_install_before_wipe
+    else
+      stop_install_on_supersession
+    fi
   fi
   if [ "$(value DISK1_INSTALL)" = yes ]; then got1=yes; else got1=no; fi
   if [ "$(value DISK2_INSTALL)" = yes ]; then got2=yes; else got2=no; fi
@@ -216,13 +250,7 @@ run_one_disk_install() {
   local target=$1 name rc list want1 want2
   check_install_disk "$target"
   [ -n "${install_device[$target]:-}" ] || die "install on $target has no device from preflight"
-  if [ "$target" = disk1 ]; then
-    want1=yes
-    disk_install_requested disk2 && want2=yes || want2=no
-  else
-    want1=no
-    want2=yes
-  fi
+  install_remaining_markers "$target" want1 want2
   assert_install_request_unchanged "$want1" "$want2"
   memory_status runs
   begin_install "$target"
@@ -271,7 +299,7 @@ run_installs() {
 # install_builtin <diskN>: one disk through write_disk_stage1, install_os and finish_install.
 # The caller runs begin_install first. No S3 writes and no reboot.
 install_builtin() {
-  local target=$1 disk_dev n label stage2 transition kernel_opts stage1
+  local target=$1 disk_dev n label stage2 transition kernel_opts stage1 want1 want2
   check_install_disk "$target"
   disk_install_requested "$target" || die "built-in install is not requested for $target"
   disk_dev=${install_device[$target]:-}
@@ -282,7 +310,10 @@ install_builtin() {
   stage2=$(disk_setting "$target" STAGE2_IMAGE)
   transition=$(disk_setting "$target" TRANSITION)
   kernel_opts=$(disk_setting "$target" KERNEL_OPTIONS)
+  install_remaining_markers "$target" want1 want2
+  assert_install_request_unchanged "$want1" "$want2"
   write_disk_stage1 "$target" "$stage1"
-  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d"
+  assert_install_request_unchanged "$want1" "$want2"
+  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d" "$want1" "$want2"
   finish_install "$target" "$stage2" "$transition" "$kernel_opts"
 }

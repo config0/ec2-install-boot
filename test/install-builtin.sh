@@ -19,8 +19,19 @@ work=$tmp/work
 root=$tmp/root
 pass=0
 failures=0
+request_at=2026-12-26T12:00:00.123456789Z
+request_at_new=2026-12-26T13:00:00.000000000Z
 
 say() { :; }
+
+write_show_file() {
+  printf '%s' "$state" > "$work/show.state"
+}
+
+supersede_show_file() {
+  sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" "$work/show.state" > "$work/show.state.new"
+  mv -f "$work/show.state.new" "$work/show.state"
+}
 die() { echo "die: $*" >&2; exit 1; }
 
 wipefs() { echo "$*" > "$work/wipe"; }
@@ -49,20 +60,28 @@ drop_disk_caches() { :; }
 # Use real tar streams and the real unpack pipeline. The device commands above
 # only record the requests. The filesystem and boot images are tiny fixtures.
 ec2-install-boot() {
-  [ "$1" = export ] || die "unexpected ec2-install-boot $*"
-  case $2 in
-    s1-*)
-      [ "$failure" != stage1 ] || return 1
-      tar -C "$work/payload" -cf - stage1-vmlinuz stage1-initrd.img stage1.sha256 ;;
-    s2-*)
-      [ "$failure" != no_data ] || return 75
-      tar -C "$work/os" -cf - . ;;
-    *) die "unexpected image $2" ;;
+  case "$1 $2" in
+    "export s"*)
+      case $2 in
+        s1-*)
+          [ "$cancel" != stage1 ] || supersede_show_file
+          [ "$failure" != stage1 ] || return 1
+          tar -C "$work/payload" -cf - stage1-vmlinuz stage1-initrd.img stage1.sha256 ;;
+        s2-*)
+          [ "$cancel" != stage2 ] || supersede_show_file
+          [ "$failure" != no_data ] || return 75
+          tar -C "$work/os" -cf - . ;;
+        *) die "unexpected image $2" ;;
+      esac
+      ;;
+    "self show") cat "$work/show.state" ;;
+    *) die "unexpected ec2-install-boot $*" ;;
   esac
 }
 
 base_state() {
   state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state+="REQUEST_AT=$request_at"$'\n'
   state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   state+=$'DISK1_STAGE1_IMAGE=\nDISK1_STAGE2_IMAGE=\nDISK1_TRANSITION=\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
@@ -71,6 +90,7 @@ base_state() {
 
 patch_state() {
   state=$(sed "s/^${1}=.*/${1}=${2}/" <<< "$state")
+  write_show_file
 }
 
 reset_fixture() {
@@ -79,6 +99,8 @@ reset_fixture() {
   mkdir -p "$disk0/disk1" "$disk0/disk2" "$work/disk1/stage2.d" "$work/disk2/stage2.d"
   install_device=()
   failure=
+  cancel=
+  write_show_file
   mkdir -p "$work/payload" "$work/os/etc" "$work/os/sbin"
   printf vmlinuz > "$work/payload/stage1-vmlinuz"
   printf initrd > "$work/payload/stage1-initrd.img"
@@ -97,6 +119,7 @@ set_install_disk() {
   patch_state "DISK${n}_TRANSITION" switchroot
   patch_state "DISK${n}_KERNEL_OPTIONS" ''
   install_device[$diskN]=$tmp/device-$n
+  write_show_file
   printf '#!/bin/bash\n# disk %s only\n' "$diskN" > "$work/$diskN/stage2.d/10-${diskN}.sh"
 }
 
@@ -134,6 +157,7 @@ fi
 reset_fixture
 set_install_disk disk1
 set_install_disk disk2
+patch_state DISK1_INSTALL no
 printf only-disk1 > "$work/disk1/stage2.d/only"
 printf only-disk2 > "$work/disk2/stage2.d/only"
 begin_install disk2
@@ -181,6 +205,52 @@ failure=no_data
 expect_rc stage2_network_retry 75 install_builtin disk2
 expect_rc no_format_without_data 1 test -e "$work/wipe"
 expect_rc no_marker_without_data 1 has_image disk2
+
+# Operator cancels after stage 1 bytes: graceful stop, OS volume untouched.
+reset_fixture
+set_install_disk disk1
+printf 'os-intact' > "$tmp/device-1"
+cancel=stage1
+expect_rc cancel_after_stage1 0 install_builtin disk1
+if [ "$(cat "$tmp/device-1")" = os-intact ] && [ ! -e "$work/wipe" ] && ! has_image disk1; then
+  echo "PASS: cancel after stage1 leaves OS volume intact"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancel after stage1"
+  failures=$((failures + 1))
+fi
+
+# Operator cancels after the first stage 2 bytes: fail before wipefs, OS volume intact.
+reset_fixture
+set_install_disk disk1
+printf 'os-intact' > "$tmp/device-1"
+cancel=stage2
+expect_die cancel_before_wipe "stopping before wipe" install_builtin disk1
+if [ "$(cat "$tmp/device-1")" = os-intact ] && [ ! -e "$work/wipe" ] && ! has_image disk1; then
+  echo "PASS: cancel before wipe leaves OS volume intact"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancel before wipe"
+  failures=$((failures + 1))
+fi
+
+# Built-in child reads the saved request snapshot, not a fresh setting change.
+reset_fixture
+set_install_disk disk1
+printf 'script-intact' > "$tmp/device-1"
+write_install_context disk1
+printf disk1 > "$work/active-disk"
+state=$(< "$work/disk1/request.state")
+supersede_show_file
+run_builtin_child() { EIB_DISK=1 run_script_builtin; }
+expect_rc builtin_child_cancel 0 run_builtin_child
+if [ "$(cat "$tmp/device-1")" = script-intact ] && [ ! -e "$work/wipe" ]; then
+  echo "PASS: built-in child cancel before wipe"
+  pass=$((pass + 1))
+else
+  echo "FAIL: built-in child cancel before wipe"
+  failures=$((failures + 1))
+fi
 
 echo "install-builtin.sh: $pass passed, $failures failed"
 [ "$failures" -eq 0 ]

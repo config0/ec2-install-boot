@@ -365,5 +365,39 @@ else
   failures=$((failures + 1))
 fi
 
+# Cancellation during a stage 0 script before built-in runs: no S3 cleanup, no second disk.
+reset_fixture
+set_requested disk1
+set_requested disk2
+patch_state DISK1_STAGE0_SCRIPTS cancel.sh
+write_script disk1 cancel.sh "show_state=\$(sed 's/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/' <<< \"\$show_state\")"
+expect_die cancel_in_stage0_script "completion marker" run_installs
+if [ ! -s "$work/s3-log" ] && ! grep -Fq 'begin_install disk2' "$work/calls-log" && [ ! -e "$work/active-disk" ]; then
+  echo "PASS: cancel in stage0 script stops before disk2"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancel in stage0 script"
+  failures=$((failures + 1))
+fi
+
+# Cancellation while install_builtin runs: newer request, no completion on disk 1.
+reset_fixture
+set_requested disk1
+install_builtin() {
+  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" <<< "$show_state")
+  log_call "install_builtin $1"
+  exit 0
+}
+expect_rc cancel_during_builtin 0 run_installs
+if [ ! -s "$work/s3-log" ] && ! [ -e "$disk0/disk1/image" ] &&
+  ! grep -Fq complete_install_request "$work/calls-log"; then
+  echo "PASS: cancel during builtin stops before completion"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancel during builtin"
+  echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
 echo "run-installs.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

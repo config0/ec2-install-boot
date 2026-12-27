@@ -59,10 +59,16 @@ format() {
     mkdir -p $root && mount "$1" $root
 }
 
-install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage2_d>
-  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 data
+# Runs in the unpack pipeline after the first stage 2 bytes arrive, before wipefs.
+prepare_os_format() {
+  assert_install_request_unchanged "$1" "$2" yes
+  format "$3" "$4"
+}
+
+install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage2_d> <want1> <want2>
+  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 want1=$7 want2=$8 data
   say "installing $image on $disk (disk $disk_n)"
-  unpack "$image" "disk $disk_n ($disk)" "format $disk $label" $root
+  unpack "$image" "disk $disk_n ($disk)" "prepare_os_format $want1 $want2 $disk $label" $root
   check_init "$image"
   if [ "$transition" = kexec ] && ! find_kernel > /dev/null; then
     die "$image cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
