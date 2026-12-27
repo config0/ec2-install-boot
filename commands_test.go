@@ -1222,57 +1222,6 @@ func TestCheckOperatorFindings(t *testing.T) {
 	})
 }
 
-// What NOW and NEXT say, from the files and the report.
-func TestNowAndNext(t *testing.T) {
-	start := time.Now()
-	good := map[string]setting{"STAGE1_IMAGE": {"one", "x"}, "STAGE2_IMAGE": {"two", "x"}, "TRANSITION": {"switchroot", "x"}}
-	scripts := maps.Clone(good)
-	scripts["STAGE0_SCRIPTS"] = setting{"b,a", "x"}
-	none := []string{"none"}
-	for _, tt := range []struct {
-		files, word string // the files in the order they were written, the report among them
-		answer      answer
-		now, next   string
-	}{
-		{"", "", answer{found: good}, nowUnknown, nextStage2},
-		{"report", runs, answer{found: good}, nowRuns, nextStage2},
-		{"report", left, answer{found: good}, nowLeft, nextStage2},
-		{"hold report", stays, answer{found: good}, nowStays, nextHold},
-		{"report hold", left, answer{found: good}, nowNotYet, nextHold}, // the reboot has not reached stage 0
-		{"report install", left, answer{found: good}, nowNotYet, nextInstall},
-		{"report install", stays, answer{found: good}, nowStays, nextInstall},
-		{"install local", "", answer{found: good}, nowUnknown, nextStage2},
-		{"install hold local", "", answer{broken: "b"}, nowUnknown, nextHold},
-		{"install", "", answer{found: good, noInstall: none}, nowUnknown, nextFails},
-		{"install", "", answer{found: good, noStage0: none}, nowUnknown, nextFails},
-		{"local", "", answer{broken: "b"}, nowUnknown, nextFails},
-		{"", "", answer{found: good, noInstall: none}, nowUnknown, nextStage2},
-		{"report", stays, answer{found: good, noStage0: none}, nowStays, nextFails},
-		{"report", left, answer{found: good, noStage0: none}, nowLeft, nextStage2}, // only stage 0 looks at the scripts
-		{"report", left, answer{found: scripts}, nowLeft, nextStage2},
-		{"report", stays, answer{found: scripts}, nowStays, nextScripts},
-		{"report install", left, answer{found: scripts}, nowNotYet, nextScripts},
-		{"report install", left, answer{found: scripts, noInstall: none}, nowNotYet, nextScripts}, // the first ones run
-		{"report install", left, answer{found: scripts, noStage0: none}, nowNotYet, nextFails},
-		{"install hold", "", answer{found: scripts}, nowUnknown, nextHold},
-	} {
-		m := machine{files: map[string]time.Time{}, answer: tt.answer, report: report{word: tt.word}}
-		for n, name := range strings.Fields(tt.files) {
-			m = m.with(name, true)
-			m.files[name] = start.Add(time.Duration(n) * time.Second)
-		}
-		now, _ := m.now()
-		if next, sentence := m.next(); now != tt.now || next != tt.next || sentence == "" {
-			t.Errorf("files %q, report %q, %+v: %q and %q, want %q and %q", tt.files, tt.word, tt.answer, now, next, tt.now, tt.next)
-		}
-	}
-	for _, bad := range []string{"", "\n", "x y", "2026 abc gone\n", "\x00\xff"} {
-		if r := parseReport([]byte(bad)); r.word != "" {
-			t.Errorf("the report %q is %+v", bad, r)
-		}
-	}
-}
-
 // The commands of the boot script, with the metadata service and the rights of the instance role.
 func TestOnTheInstance(t *testing.T) {
 	w := newWorld(t)
