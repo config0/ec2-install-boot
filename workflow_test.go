@@ -670,6 +670,7 @@ func TestOperatorRunningOSStaleBootMismatch(t *testing.T) {
 	}{
 		{"disk1", bootDisk2},
 		{"disk2", bootDisk1},
+		{"disk1", bootDisk0},
 	} {
 		m := machineStatusBootMismatch(t, tc.statusBoot, tc.reqBoot)
 		run := operatorRunningOS(m)
@@ -707,6 +708,62 @@ func TestPlanWorkflowDeployExplicitStaleStatusNeedsYes(t *testing.T) {
 	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2, Yes: true}, workflowTestAccount().evaluateOperator)
 	if plan.Refusal != "" {
 		t.Fatalf("with yes: %s", plan.Refusal)
+	}
+}
+
+func TestOperatorRunningOSEvidence(t *testing.T) {
+	t.Parallel()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	for _, tc := range []struct {
+		name     string
+		m        func() machine
+		wantCert bool
+		wantDisk int
+	}{
+		{
+			name: "empty initial provisioning",
+			m: func() machine {
+				return testMachineRunning(t)
+			},
+			wantCert: true,
+			wantDisk: 0,
+		},
+		{
+			name: "missing status with boot disk0",
+			m: func() machine {
+				m := testMachineRunning(t)
+				m.files = map[string]time.Time{bootDisk0: time.Now()}
+				return m
+			},
+			wantCert: false,
+		},
+		{
+			name: "newer hold sole control marker",
+			m: func() machine {
+				m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", ""))
+				m.files = map[string]time.Time{"status": statusAt, "hold": statusAt.Add(time.Hour)}
+				return m
+			},
+			wantCert: false,
+		},
+		{
+			name: "malformed listed status alone",
+			m: func() machine {
+				m := testMachineRunning(t)
+				m.status = parseStatus([]byte("not-a-valid-status\n"))
+				m.files = map[string]time.Time{"status": time.Now()}
+				return m
+			},
+			wantCert: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := operatorRunningOS(tc.m())
+			if run.Certain != tc.wantCert || run.Disk != tc.wantDisk {
+				t.Fatalf("want Certain=%v Disk=%d, got %+v", tc.wantCert, tc.wantDisk, run)
+			}
+		})
 	}
 }
 
