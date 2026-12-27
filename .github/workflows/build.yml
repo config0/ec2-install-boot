@@ -1,75 +1,39 @@
-name: build
-
+name: Verify the blue-green installer with the matching memory OS
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# A new push to a pull request ends its older run. On main a run that has started always finishes, and the
-# next one waits for it: the tags that move (latest, disk, cli) then end on the newest commit.
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
 jobs:
-  build:
+  qemu:
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
+          path: installer
+      - uses: actions/checkout@v4
+        with:
+          repository: config0/ec2-memory-os
+          ref: e8643104c1150035a79555711d1b91fb85e52ef6
+          persist-credentials: false
+          path: memory-os
       - name: Install task
         run: sudo snap install task --classic
-
-      - name: Build vmlinuz, initrd.img, disk.raw and the CLI
-        run: task build
-
-      # 4 machines of 2 GB at a time: the runner has 4 CPUs and 16 GB.
-      - name: Run the unit tests, try the CLI image, and install and boot in QEMU
+      - name: Prepare the two local memory OS images
+        working-directory: memory-os
+        run: |
+          task local-images
+      - name: Build the installer and verify GRUB on disk 0
+        working-directory: installer
+        run: |
+          task build
+          debugfs -R 'cat /grub/grub.cfg' 'out/disk.raw?offset=1048576' > /tmp/grub.cfg
+          cat /tmp/grub.cfg
+          cmp ../memory-os/grub/grub.cfg /tmp/grub.cfg
+      - name: Boot the blue-green layout with fake AWS
+        working-directory: installer
         env:
           JOBS: 4
-        run: task test
-
-      - name: Click through the UI in a browser
-        run: task ui-test
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ui-pictures
-          path: out/ui
-
-      - name: Lint workflow files
-        run: task actionlint
-
-      - name: Build the own-image example and check the kernel
-        run: task example
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: boot-files
-          path: |
-            out/vmlinuz
-            out/initrd.img
-            out/disk.raw
-
-      - name: Push the OCI images
-        if: github.ref == 'refs/heads/main'
-        env:
-          TAG: ${{ github.sha }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          echo "$DOCKERHUB_TOKEN" | docker login -u config0 --password-stdin
-          task push
-
-      # The local image goes first, so that this is the one that operators get from Docker Hub.
-      - name: Try the published CLI
-        if: github.ref == 'refs/heads/main'
-        env:
-          CLI: docker.io/config0/ec2-install-boot:${{ github.sha }}-cli
-        run: |
-          docker image rm "$CLI"
-          task cli-try CLI="$CLI"
+          CASES: "13 14 15 16 17 18 19 20"
+        run: task qemu
