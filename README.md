@@ -608,7 +608,8 @@ A company that wants rules per machine writes its own API on S3, as "Use your ow
 
 ## The CLI
 
-`ec2-install-boot` writes the files above, and checks them first. It is one static program. Take it out of its image:
+Use the CLI from the same revision as the boot volume. For an unpublished build, run
+`task build` and use `out/ec2-install-boot`. After release, you can extract the static program from its image.
 
 ```
 id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli) && docker cp "$id":/ec2-install-boot . && docker rm "$id"
@@ -774,8 +775,25 @@ retrying. Avoid overlapping writers.
 
 ## Build and test
 
+The installer and [memory OS](https://github.com/config0/ec2-memory-os) must agree on the GRUB layout.
+Until the matching memory OS is published, run `task local-images` in its two-disk checkout immediately
+before `task build` here. This builds the local `config0/ec2-memory-os:latest` and `:pack` tags used by
+Docker. Use a disposable runner or preserve any existing local tags first. Inspect the actual GRUB file
+in the built disk before testing.
+
+```sh
+task build
+debugfs -R 'cat /grub/grub.cfg' 'out/disk.raw?offset=1048576'
+task qemu CASES="6 22 23 24 25"
 ```
-task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (stage 0 and the flag) and out/ec2-install-boot
+
+The GRUB file should include both `eib.disk=1` and `eib.disk=2`. QEMU needs KVM.
+Case 6 tests deploy and rollback with shared data. Cases 22 through 25 cover setup and repair,
+partial failure, a missing second image and a missing OS. Cases 2a, 2b and 2c boot each OS pair
+and verify recovery on hold.
+
+```
+task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (memory OS, no GRUB selection) and out/ec2-install-boot
 task test    # runs the unit tests, tries the image of the CLI, then boots disk.raw in QEMU through the
              # three stages, with a fake of the metadata service, S3, EC2 and SSM, and a registry
 task unit    # the unit tests: every command of the CLI against that same fake
@@ -783,13 +801,13 @@ task ui-demo # the UI on 127.0.0.1:8484 with sample machines. The fake AWS and D
 task ui-test # clicks through the UI in Chromium, in Docker, against the demo, and writes pictures to out/ui
 task fmt     # formats the Go files with gofmt
 task qemu CASES="2 11"     # only some of the QEMU cases, by number (see test/boot.sh)
-task stage1 BASE=docker.io/config0/ec2-boot-image-rocky:<commit>-10 TAG=my-stage1   # a stage 1 image
+task stage1 BASE="docker.io/config0/ec2-boot-image-rocky:${COMMIT}-10" TAG=my-stage1   # a stage 1 image
 ```
 
 The QEMU test builds stage 1 of Ubuntu, Rocky 9 and Rocky 10 from boot images pinned by commit tag in the
 Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the instance itself. It drives the
 machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
-The fake gives the instance and the operator only the rights listed above.
+Fake AWS checks the object paths allowed for each role. Real IAM policies require separate validation.
 
 The GitHub Action runs `build`, `test` (which includes `unit`) and `ui-test`, and on `main` it pushes to Docker Hub:
 
@@ -809,15 +827,15 @@ task cli -- instance show i-0abc123   # runs out/ec2-install-boot
 
 ## Make the AMI
 
-Everyone builds the AMI once in their own AWS account. You can run `task ami` on a computer with Docker, `task` and
+Use only a boot image built for the two-disk layout. The following steps create AWS resources. You can run `task ami` on a computer with Docker, `task` and
 AWS credentials, or use the sample in [examples/ami](examples/ami/).
 
 On a computer:
 
 ```
-git clone https://github.com/config0/ec2-install-boot && cd ec2-install-boot
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_DEFAULT_REGION=ap-northeast-1
-task ami
+# From the matching checkout after task build, with AWS credentials configured
+export AWS_DEFAULT_REGION=ap-northeast-1
+task ami DISK=out/disk.raw
 ```
 
 `task ami` takes `disk.raw` from `docker.io/config0/ec2-install-boot:disk`, with Packer in Docker. `DISK` picks
@@ -829,11 +847,11 @@ with SSH open to the public IP of this machine only. It writes `disk.raw` onto a
 snapshot of that volume, and deletes the instance, its key pair and its security group. The AMI is x86_64,
 HVM, with ENA and boot mode `legacy-bios`. Its disks are deleted when the instance terminates:
 
-- `/dev/xvda`: disk 0, 2 GB gp3, from `disk.raw`: GRUB, stage 0 and `/stage0.true`. No stage 1.
+- `/dev/xvda`: disk 0, 2 GB gp3, from `disk.raw`: GRUB and the memory OS, with no stage 1 selection.
 - `/dev/sdb`: disk 1, 8 GB gp3, empty.
 
 Stage 0 comes only with the AMI: an install never changes it. For a new stage 0, make a new AMI and launch new machines
-from it. `STAGE0_COMMIT` in `instance show` says which one a machine has.
+from it. When the memory OS writes status, `STATUS_COMMIT` identifies its build if a version was supplied.
 
 ### Sample GitHub Action
 
@@ -849,39 +867,15 @@ The rights in `policy.json` were tried with a temporary session limited to exact
 
 ## Proven and not proven
 
-Proven on one `t3.small` in ap-northeast-1 on 2026-12-25, with an AMI from `task ami`, three disks (disk 0, disk 1 and a volume
-for `/data`, the last two blank at first) and the published Rocky 9, Rocky 10 and Ubuntu pairs. The published CLI ran with only
-the rights listed above:
+The two-disk tests use QEMU with fake metadata, S3, EC2 and SSM. They cover Ubuntu 26.04, Rocky 9 and
+Rocky 10, including OS installation, switch root, networking and return to the memory OS on hold.
+The installer suite also exercises kexec, rollback with shared data, interrupted installs, registry and
+S3 outages, and a refused switch root. If PID 1 accepts a switch and then fails, automatic recovery is
+not guaranteed.
 
-- A new instance stays in stage 0 with SSM. Run Command is root. `instance list`, `instance show` and the report say where the
-  machine is and why, here and in the cases below, except the two that say so. Nobody needed the serial console to operate the
-  machine or to recover it.
-- `install` writes both stages, deletes `install` and removes the flag. Stage 1 switches root on ENA, and stage 2 runs on the
-  kernel of stage 1 with `/` read-write, `/data` mounted, its own network, DNS, time from `169.254.169.123` and its SSM
-  agent online. On a running machine an install converts Rocky 10 to Ubuntu to Rocky 9.
-- A reboot goes through stage 1 only. `hold` stops in stage 0 without touching a disk, `clear-hold` boots stage 2 again, and
-  `local` beside `install` boots disk 1 and leaves `install`. `NOW` then says `has not reached stage 0 yet`, not that stage 2
-  is up.
-- `STAGE0_SCRIPTS`: the three example scripts, in order. `10-prepare-data-disk.sh` formatted the blank volume for `/data` and
-  left the blank disk 1 alone. Stage 0 tells two blank disks apart by their EBS device names.
-- `STAGE2_SCRIPTS`: from S3 onto disk 1, then run as root, sorted, at every boot, after the mount of `/data`. One that fails
-  stops the scripts after it, but not the boot and not the SSM agent.
-- A script or an image tag that does not exist: stage 0 stays, no disk is written, and the report names it. After the repair
-  the install goes through.
-- A stage 2 with no network and no SSM: `instance hold --reboot` reaches stage 0, and `instance install --reboot` repairs it.
-  Until then the CLI says `left stage 0` and `Online`, and only the old `SSM_LAST_PING` shows that stage 2 is dead.
-
-Proven that day with an earlier version of this kit: a 3.6 GB image from a private ECR repository installs on 2 GB of RAM,
-MemAvailable never lower than 1.1 GB and nothing in `/tmp`.
-
-Not proven:
-- Instance types other than `t3.small`, and regions other than ap-northeast-1.
-- More than one instance at a time. That the CLI refuses several IDs without `--yes` is tested against the fake only.
-- `TRANSITION=kexec` on EC2, and an S3 or a registry that cannot be reached. Both ran in QEMU only.
-- A switch root that PID 1 accepts and then fails is not handed over. A switch root that `switch-root.sh` or
-  PID 1 refuses is.
-- An interactive Session Manager shell. Run Command only.
-- The CLI on macOS and on arm64. It is built, and nobody has run it.
-- The UI on real machines. It ran in a browser against a fake AWS only. The team setup with the SSM tunnel, and a login proxy in front of the UI, were not run at all.
+EBS name selection for blank disks is tested with fixtures. QEMU uses a labelled second OS disk.
+The earlier single-OS layout ran on a `t3.small` in ap-northeast-1 on 2026-12-25, including ENA, private
+ECR and SSM Run Command. Those results do not establish that the two-disk layout works on EC2.
+Real IAM policies, a new AMI, live SSM sessions and long-running workloads still need validation.
 
 License: Apache License 2.0, see [LICENSE](LICENSE).
