@@ -91,18 +91,24 @@ install_builtin() {
   log_call "install_builtin $1"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
 }
+
+mock_self_status() {
+  shift 2
+  echo "self status $*" >> "$work/status-log"
+  if [ "$1" = runs ]; then
+    printf '%s\n' "${EIB_RUNS_SINCE:-}" >>"$work/runs-since-log"
+  fi
+  if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
+    boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
+    return 1
+  fi
+  return 0
+}
+
 ec2-install-boot() {
   case "$1 $2" in
     "self show") cat "$work/show.state" ;;
-    "self status")
-      shift 2
-      echo "self status $*" >> "$work/status-log"
-      if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
-        boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
-        return 1
-      fi
-      return 0
-      ;;
+    "self status") mock_self_status "$@" ;;
     *) die "unexpected ec2-install-boot: $*" ;;
   esac
 }
@@ -134,7 +140,8 @@ reset_fixture() {
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
   printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
-  rm -f "$work/s3-log" "$work/calls-log" "$work/status-log" "$work/sentinel-ran" "$work/runs-published"
+  rm -f "$work/s3-log" "$work/calls-log" "$work/status-log" "$work/sentinel-ran" \
+    "$work/runs-published" "$work/runs-since-log"
   commit_show
 }
 
@@ -163,15 +170,7 @@ enable_s3_stub() {
           die "self boot without install-complete guard"
         echo "self boot $3" >> "$work/s3-log"
         ;;
-      "self status")
-        shift 2
-        echo "self status $*" >> "$work/status-log"
-        if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
-          boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
-          return 1
-        fi
-        return 0
-        ;;
+      "self status") mock_self_status "$@" ;;
       *) die "unexpected ec2-install-boot: $*" ;;
     esac
   }
@@ -453,10 +452,20 @@ reset_fixture
 set_requested disk1
 set_requested disk2
 enable_s3_stub
+: >"$work/runs-published"
 boundary_status_fail_remaining=1
 run_installs
+boundary_a=$(grep '^self status runs disk0' "$work/status-log" | sed -n '1p')
+boundary_b=$(grep '^self status runs disk0' "$work/status-log" | sed -n '2p')
+header_a=$(sed -n '1p' "$work/runs-since-log")
+header_b=$(sed -n '2p' "$work/runs-since-log")
 if [ "$(grep -c '^self status runs disk0' "$work/status-log")" = 2 ] &&
+  [ -n "$boundary_a" ] && [ "$boundary_a" = "$boundary_b" ] &&
+  [ -n "$header_a" ] && [ "$header_a" = "$header_b" ] &&
+  [ "$header_a" = "$(<"$work/disk2-since")" ] &&
   [ -f "$work/runs-published" ] && [ -f "$work/disk2-since" ] &&
+  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ] &&
+  [ "$(grep -c '^install_builtin disk1$' "$work/calls-log")" = 1 ] &&
   grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
   grep -Fq 'begin_install disk2' "$work/calls-log"; then
   echo "PASS: disk2 boundary retries status once"
@@ -464,6 +473,7 @@ if [ "$(grep -c '^self status runs disk0' "$work/status-log")" = 2 ] &&
 else
   echo "FAIL: disk2 boundary retries status once"
   echo "status: $(cat "$work/status-log" 2>/dev/null || true)"
+  echo "since: $(cat "$work/runs-since-log" 2>/dev/null || true)"
   echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
   failures=$((failures + 1))
 fi

@@ -144,23 +144,14 @@ memory_begin_disk2_phase() {
   date -u +%Y-%m-%dT%H:%M:%SZ >"$work/disk2-since"
 }
 
-# Like boot_status runs with flag, but returns 1 when S3 rejects the write. Caller mounts disk 0.
+# Required runs publish before disk 2 install cleanup. Returns 1 when S3 rejects the write.
 memory_publish_runs_flag() {
-  local flag=$1 d1= d2=
+  local flag=$1
   [ "$memory_disk0_mounted" = yes ] || die "disk 0 is not mounted for a runs publish"
-  if [ -s "$disk0/disk1/image" ]; then
-    d1=$(<"$disk0/disk1/image") || say "cannot read the image name for disk 1"
-  fi
-  if [ -s "$disk0/disk2/image" ]; then
-    d2=$(<"$disk0/disk2/image") || say "cannot read the image name for disk 2"
-  fi
   memory_ensure_runs_since
   memory_export_runs_since
-  if ec2-install-boot self status runs disk0 "$d1" "$d2"; then
+  if boot_status_write runs disk0 "$flag"; then
     unset EIB_RUNS_SINCE
-    if [ -n "$flag" ]; then
-      : >"$flag" || say "cannot write $flag, going on"
-    fi
     return 0
   fi
   unset EIB_RUNS_SINCE

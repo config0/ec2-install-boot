@@ -212,5 +212,12 @@ status_rc=1
 boot_status runs disk0 "$flag"
 expect_rc status_flag_on_failure 1 test -e "$flag"
 
+reset_disk0
+flag=$disk0/runs-published
+: >"$flag"
+status_rc=1
+expect_rc status_write_fails 1 boot_status_write runs disk0 "$flag"
+expect_rc status_clears_stale_flag 1 test -e "$flag"
+
 echo "boot-disk.sh: $pass passed, $failures failed"
 [ "$failures" -eq 0 ]
