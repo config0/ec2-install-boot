@@ -102,6 +102,30 @@ func TestWorkflowWatchDispatchOnceExits(t *testing.T) {
 	})
 }
 
+func TestWorkflowWatchOnceMemoryStaysBootDisk0(t *testing.T) {
+	reqAgo := 30 * time.Minute
+	statusAgo := 10 * time.Minute
+	t.Run("intentional stays done", func(t *testing.T) {
+		w := newWorld(t)
+		w.aged("instances/i-1/boot/disk0", "", reqAgo)
+		w.aged("instances/i-1/status", statusBody(stays, "disk0", "img1", "")+"hold wins\n", statusAgo)
+		w.Instances["i-1"].Ping = time.Now()
+		if got := w.cliExit("workflow watch i-1 --once"); got != 0 {
+			t.Fatalf("exit %d want 0", got)
+		}
+	})
+	t.Run("handover failed stays", func(t *testing.T) {
+		w := newWorld(t)
+		w.aged("instances/i-1/boot/disk0", "", reqAgo)
+		body := statusBody(stays, "disk0", "img1", "") + statusLineHandoverFailed + "\njournal tail\n"
+		w.aged("instances/i-1/status", body, statusAgo)
+		w.Instances["i-1"].Ping = time.Now()
+		if got := w.cliExit("workflow watch i-1 --once"); got != 1 {
+			t.Fatalf("exit %d want 1", got)
+		}
+	})
+}
+
 func TestWorkflowWatchDispatchArgs(t *testing.T) {
 	w := newWorld(t)
 	w.refused("workflow watch i-1 i-1", "wrong number of arguments")

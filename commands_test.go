@@ -1338,6 +1338,28 @@ func withInstanceRole(t *testing.T) {
 	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
 }
 
+func TestSelfStatusHandoverFailedMarker(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/status", statusBody(stays, "disk0", "img1", "img2"))
+	old := journal
+	journal = func(context.Context) ([]byte, error) {
+		return nil, errors.New("journal unavailable")
+	}
+	t.Cleanup(func() { journal = old })
+	t.Setenv(envHandoverFailed, "yes")
+	if err := run([]string{"self", "status", "stays"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	st := parseStatus([]byte(w.bucket()["instances/i-1/status"]))
+	if !statusReportsHandoverFailed(st) {
+		t.Fatalf("status: %+v", st)
+	}
+	if len(st.lines) < 2 || st.lines[0] != statusLineHandoverFailed || !strings.Contains(st.lines[1], "journal") {
+		t.Fatalf("marker must come before journal text: %+v", st.lines)
+	}
+}
+
 // If the new boot marker cannot be written, empty boot/ still requests the memory OS.
 func TestSelfBootFailedPutAfterInstall(t *testing.T) {
 	w := newWorld(t)
