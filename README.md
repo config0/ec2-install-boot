@@ -605,13 +605,9 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
   instance install ID... --disk 1|2|1,2 [--boot 1|2] [--reboot] [--yes]
       Wipe the selected OS disk or disks and install stage 1 and stage 2 from their definitions.
       Without --boot the machine stays in the memory OS after the install.
-  instance clear-install ID... [--reboot] [--yes]
   instance hold ID... [--reboot] [--yes]
       The next boot stays in stage 0, with SSM, and touches no disk.
   instance clear-hold ID... [--reboot] [--yes]
-  instance local ID... [--reboot] [--yes]
-      The next boots boot stage 2, also with install there.
-  instance clear-local ID... [--reboot] [--yes]
   instance reboot ID... [--yes]
   instance forget ID...
       Delete the folder of an instance that is gone. It does not terminate anything.

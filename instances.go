@@ -200,6 +200,99 @@ func (m machine) label() string {
 	return m.id + " (" + m.name + ")"
 }
 
+// instanceHold writes or refreshes hold for every ID before EC2 is read, then optionally reboots.
+// hold wins over a broken request, a pending install and every warning. hold --reboot never asks for --yes.
+func instanceHold(ctx context.Context, c *call) error {
+	var failed error
+	for _, id := range c.args {
+		if err := c.put(ctx, instanceFile(id, "hold"), nil, nil); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("%s: %w", id, err))
+		}
+	}
+	if failed != nil {
+		return fmt.Errorf("not every file was written, and nothing was rebooted:\n%w", failed)
+	}
+	const done = "hold is set"
+
+	known, err := c.instances(ctx, "instance-id", c.args...)
+	if err != nil {
+		for _, id := range c.args {
+			c.say("%s: %s. Next boot: not read", id, done)
+		}
+		if !c.reboot {
+			log.Print(err)
+			return nil
+		}
+		return fmt.Errorf("the files are written, but nothing was rebooted: %w", err)
+	}
+	var noEffect bool
+	var toReboot []machine
+	var notRunning []string
+	for _, id := range c.args {
+		inst, found := known[id]
+		m := machine{id: id, instance: inst, known: found}
+		if !m.known {
+			c.say("%s: %s, but %s: this has no effect on that machine", m.label(), done, "EC2 does not know it")
+			noEffect = true
+			continue
+		}
+		if b := c.blind(m); b != "" {
+			c.say("%s: %s, but %s: this has no effect on that machine", m.label(), done, b)
+			noEffect = true
+			continue
+		}
+		// The request below hold is only diagnostic. Unreadable settings must not block recovery.
+		fresh := c.fresh()
+		entries, err := fresh.list(ctx, instanceFile(id, ""))
+		if err != nil {
+			return fmt.Errorf("%s: could not check hold after write: %w", id, err)
+		}
+		files := folders(entries)[id]
+		if !filePresent(files, "hold") {
+			return fmt.Errorf("%s: hold is missing after write, so do not reboot", id)
+		}
+		held, err := fresh.machineOf(ctx, id, inst, true, files)
+		if err == nil {
+			var errs, warns []string
+			_, errs, warns, err = fresh.evaluateOperator(ctx, held)
+			for _, w := range append(warns, errs...) {
+				c.say("%s: warning: %s", m.label(), w)
+			}
+		}
+		if err != nil {
+			c.say("%s: warning: could not check the request under hold: %v", m.label(), err)
+		}
+		c.say("%s: %s. Next boot: stage 0 stays in memory and touches no disk (hold)", m.label(), done)
+		if !c.reboot {
+			continue
+		}
+		if m.state != "running" {
+			notRunning = append(notRunning, m.label()+" is "+m.state+", so it cannot be rebooted")
+			continue
+		}
+		toReboot = append(toReboot, m)
+	}
+	if noEffect {
+		return refusal{msg: "the files are written, but not every instance reads them. Nothing was rebooted"}
+	}
+	if !c.reboot {
+		return nil
+	}
+	if notRunning != nil {
+		return refusal{msg: fmt.Sprintf("the files are written, but nothing was rebooted: %s.", strings.Join(notRunning, "; "))}
+	}
+	return c.reboot1by1(ctx, toReboot, func(m machine) error {
+		_, found, err := c.bucket.get(ctx, instanceFile(m.id, "hold"))
+		if err != nil {
+			return fmt.Errorf("%s: could not verify hold before reboot: %w", m.id, err)
+		}
+		if !found {
+			return fmt.Errorf("%s: hold is missing after write, so do not reboot. Run ec2-install-boot instance show %s", m.id, m.id)
+		}
+		return nil
+	}, done)
+}
+
 // safer runs hold, local and clear-install. They make an instance safer, so they write first and look
 // afterwards: nothing stops the write, only the reboot can be left out.
 func safer(name string, set bool) func(context.Context, *call) error {

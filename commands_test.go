@@ -40,11 +40,6 @@ const ownDisk1 = "instances/i-1/disk1/definition.env"
 const ownDisk2 = "instances/i-1/disk2/definition.env"
 const ownRoot = "instances/i-1/definition.env"
 
-// legacyRootInstall is the old S3 layout tests still use for clear-local until that command moves to the new contract.
-func (w *world) legacyRootInstall(id string) {
-	w.write("instances/"+id+"/install", "")
-}
-
 // newWorld has the definition default, and the running instance i-1 with the group web.
 func newWorld(t *testing.T) *world {
 	w := &world{Server: &fakeaws.Server{Dir: t.TempDir(), Instances: map[string]*fakeaws.Instance{"i-1": fakeaws.New("web")}}, t: t}
@@ -227,6 +222,9 @@ func TestWrongCommandLines(t *testing.T) {
 		"instance install i-1 --disk 1 --disk 2":          "give --disk only once",
 		"instance install i-1 --boot 0":                   "--boot must be 1 or 2",
 		"instance install i-1 --disk 1 --boot 1 --boot 2": "give --boot only once",
+		"instance local i-1":                              `unknown command "instance local"`,
+		"instance clear-local i-1":                        `unknown command "instance clear-local"`,
+		"instance clear-install i-1":                      `unknown command "instance clear-install"`,
 		"self report done":                                "the report is runs, stays or left",
 	} {
 		w.refused(line, want)
@@ -423,8 +421,8 @@ func TestScript(t *testing.T) {
 	w.has("scripts/fix.sh", false)
 }
 
-// hold, local and clear-install write first. Only the reboot can be left out.
-func TestSaferCommands(t *testing.T) {
+// instance hold writes hold before EC2. hold --reboot never asks for --yes.
+func TestInstanceHold(t *testing.T) {
 	w := newWorld(t)
 	w.Instances["i-2"] = fakeaws.New("")
 	w.Instances["i-2"].Tags["Name"] = "db-1"
@@ -432,37 +430,34 @@ func TestSaferCommands(t *testing.T) {
 	w.rebooted("instance hold")
 	w.ok("instance clear-hold i-1 i-2", "hold is removed")
 
-	w.aged("instances/i-1/install", "", time.Hour)
+	w.write("instances/i-1/disk1/install", "")
 	w.ok("instance hold i-1 --reboot", "Next boot: stage 0 stays in memory", "i-1: rebooted")
-	w.rebooted("instance hold --reboot", "i-1")
-	w.ok("instance hold i-1") // the file stays, with its age
-	w.fails("instance hold i-1 --reboot", "was on hold already", "nothing was rebooted", "instance hold i-1 --reboot --yes")
-	w.fails("instance hold i-2 i-1 --reboot", "it would reboot 2 instances")
-	w.has("instances/i-2/hold", true)
-	w.rebooted("the refused reboots")
-	w.ok("instance hold i-1 i-2 --reboot --yes")
-	w.rebooted("instance hold --reboot --yes", "i-1", "i-2")
-
-	w.ok("instance local i-1", "local is set")
-	w.ok("instance clear-install i-1", "install is removed", "An install that runs now goes on")
-	w.has("instances/i-1/install", false)
+	w.rebooted("instance hold --reboot pending install", "i-1")
+	w.has("instances/i-1/disk1/install", true)
+	w.ok("instance hold i-1 --reboot", "i-1: rebooted") // already on hold: still reboots, no --yes
+	w.rebooted("hold again", "i-1")
+	w.ok("instance hold i-1 i-2 --reboot")
+	w.rebooted("hold fleet reboot", "i-1", "i-2")
+	w.ok("instance clear-hold i-1 i-2 --yes")
+	w.ok("instance boot i-1 --disk 0")
 
 	// A bucket that does not exist: no file is there, so the command must not say that the instance is held.
 	w.refused("instance hold i-1 --bucket other", "NoSuchBucket", "Check --bucket")
-	w.refused("instance local i-1 --bucket other --reboot", "NoSuchBucket", "nothing was rebooted")
 
 	// A typing mistake, and an instance that reads another bucket: the file is there, and does nothing.
 	w.fails("instance hold i-99", "EC2 does not know it", "no effect")
 	w.Instances["i-2"].Tags["ec2-install-boot-bucket"] = "other"
 	w.fails("instance hold i-2 --reboot", "names another bucket, other", "no effect")
 	w.Instances["i-1"].State = "terminated"
-	w.fails("instance local i-1", "it is terminated: this has no effect")
 	w.refused("instance install i-1 --disk 1 --yes", "i-1: it is terminated")
 	w.Instances["i-1"].State = "stopped"
-	w.fails("instance local i-1 --reboot", "i-1 is stopped")
+	w.Instances["i-3"] = fakeaws.New("web")
+	w.Instances["i-3"].State = "stopped"
+	w.fails("instance hold i-3 --reboot", "i-3 is stopped", "nothing was rebooted")
 	w.rebooted("reboots without effect")
 
 	// EC2 does not answer the operator: the machine must still be safe.
+	w.Instances["i-1"].State = "running"
 	w.ok("instance clear-hold i-1")
 	w.Fail = func(call string) (int, string) {
 		if call == "ec2:DescribeInstances" {
@@ -474,9 +469,47 @@ func TestSaferCommands(t *testing.T) {
 	w.has("instances/i-1/hold", true)
 	w.fails("instance hold i-1 --reboot", "the files are written, but nothing was rebooted", "ec2:DescribeInstances")
 	w.refused("instance clear-hold i-1", "nothing was written", "ec2:DescribeInstances")
+
+	w.Fail = nil
+	w.ok("instance clear-hold i-1")
+	w.write("instances/i-1/hold", "")
+	w.Fail = func(call string) (int, string) {
+		if call == "ec2:RebootInstances(dry run) i-1" {
+			os.Remove(filepath.Join(w.Dir, "instances/i-1/hold"))
+		}
+		return 0, ""
+	}
+	w.fails("instance hold i-1 --reboot", "hold is missing after write", "do not reboot")
+	w.rebooted("hold readback refusal")
+
+	w2 := newWorld(t)
+	w2.write("instances/i-1/boot/disk1", "")
+	w2.write("instances/i-1/boot/disk2", "")
+	w2.ok("instance hold i-1", "hold is set", "boot/ has more than one file")
+	w2.ok("instance hold i-1 --reboot", "i-1: rebooted", "boot/ has more than one file")
+	w2.rebooted("hold broken request", "i-1")
+	w2.write(ownDisk1, "what\n")
+	w2.ok("instance hold i-1 --yes", "hold is set")
+	w2.has("instances/i-1/hold", true)
+	w2.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject "+ownDisk1 {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	w2.ok("instance hold i-1 --reboot", "AccessDenied", "i-1: rebooted")
+	w2.rebooted("held despite unreadable settings", "i-1")
+	w2.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject instances/i-1/hold" {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	w2.fails("instance hold i-1 --reboot", "could not verify hold", "AccessDenied")
+	w2.rebooted("unverified hold")
 }
 
-// install, clear-hold, clear-local and reboot check every instance before the first write.
+// install, clear-hold and reboot check every instance before the first write.
 func TestRiskierCommands(t *testing.T) {
 	w := newWorld(t)
 	w.ok("instance install i-1 --disk 1", "disk 1 install is set", "disk 1 installs stage 1 "+w.one)
@@ -494,32 +527,21 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance clear-hold i-1 --reboot --yes")
 	w.rebooted("clear-hold reboot pending wipe", "i-1")
 	w.ok("instance boot i-1 --disk 0")
-	w.legacyRootInstall("i-1")
-	for _, c := range []string{"instance clear-local i-1 --reboot"} {
-		w.refused(c, "pending install", "instance clear-install i-1", "instance install i-1 --reboot")
-		w.refused(c+" --yes", "pending install")
-	}
+	w.write("instances/i-1/disk1/install", "")
 	w.ok("instance install i-1 --disk 1 --yes")
 	w.ok("instance hold i-1")
+	w.ok("instance hold i-1 --reboot", "i-1: rebooted")
+	w.rebooted("hold with pending install", "i-1")
+	w.has("instances/i-1/disk1/install", true)
 	w.refused("instance clear-hold i-1", "a pending install")
 	w.ok("instance boot i-1 --disk 0")
 	w.ok("instance install i-1 --disk 1 --yes", "disk 1 install is set")
-	w.ok("instance boot i-1 --disk 0")
-	w.legacyRootInstall("i-1")
-	w.ok("instance local i-1", "install is left in S3")
-	w.refused("instance clear-local i-1", "a pending install")
-	w.ok("instance local i-1 --reboot", "i-1: rebooted") // local beside install: the reboot does not wipe
-	w.rebooted("instance local --reboot", "i-1")
-	w.ok("instance clear-local i-1 --yes")
 	w.ok("instance boot i-1 --disk 0")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
 	w.ok("instance install i-1 --disk 1")
 	w.refused("instance reboot i-1", "a pending install", "--yes")
 	w.ok("instance reboot i-1 --yes")
 	w.rebooted("reboot with install waiting", "i-1")
-	w.legacyRootInstall("i-1")
-	w.refused("instance clear-local i-1 --reboot", "pending install")
-	w.refused("instance clear-local i-1 --reboot --yes", "pending install")
 	w.ok("instance install i-1 --disk 1 --reboot --yes", "i-1: rebooted")
 	w.rebooted("instance install --reboot", "i-1")
 	w.ok("instance boot i-1 --disk 0")
@@ -553,7 +575,7 @@ func TestRiskierCommands(t *testing.T) {
 	// An instance that reads another bucket: an install may be pending there, and nobody can see it from here.
 	w.Instances["i-a6"] = fakeaws.New("")
 	w.Instances["i-a6"].Tags["ec2-install-boot-bucket"] = "other"
-	for _, c := range []string{"reboot i-a6", "clear-hold i-a6", "clear-hold i-a6 --reboot", "clear-local i-a6 --reboot"} {
+	for _, c := range []string{"reboot i-a6", "clear-hold i-a6", "clear-hold i-a6 --reboot"} {
 		w.refused("instance "+c+" --yes", "i-a6: its tag ec2-install-boot-bucket names another bucket, other")
 	}
 	// A hold that was written here by mistake does not hold it, so forget may delete it.
@@ -652,7 +674,7 @@ func TestFailureInTheMiddle(t *testing.T) {
 	w.has("instances/i-99/hold", true)
 	failing = ""
 	w.ok("instance forget i-99", "deleted 3 files: definition.env report hold")
-	w.legacyRootInstall("i-1")
+	w.write("instances/i-1/install", "")
 	w.refused("instance forget i-1", "i-1 is running and has hold or install")
 }
 
