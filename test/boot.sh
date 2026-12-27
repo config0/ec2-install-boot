@@ -14,7 +14,7 @@ set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-blue-green 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
-  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install 24-bad-second-image'
+  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install 24-bad-second-image 25-missing-os'
 
 if [ $# = 0 ]; then
   mkdir -p $s3/definitions $switches/i-{1..30}
@@ -1244,5 +1244,36 @@ $built_in"
     reports stays STATE=12 CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 \
       DISK1= DISK2=
     echo "PASS: a missing disk 2 registry image after workflow setup is refused by the CLI, then the memory OS looks up both disks and stays without installing either"
+    ;;
+  25-missing-os)
+    # The CLI knows disk 2 is empty only while the status file is available.
+    attach_disk2
+    pair local
+    install_in_stage0
+
+    rm -f "$switches/$id/rebooted"
+    refuses "no installed OS" instance boot "$id" --disk 2 --reboot --yes
+    [ ! -e "$switches/$id/rebooted" ] || fail "refused boot disk 2 rebooted the instance"
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
+    [ ! -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 was written"
+
+    rm "$s3/instances/$id/status"
+    keep_install_disks
+    sum_os2=$(sha256sum < "$dir/os2")
+    before=$(wc -l < "$dir/cli.log")
+    orders boot --disk 2
+    tail -n "+$((before + 1))" "$dir/cli.log" | grep -q "cannot tell which disks have an OS" ||
+      fail "cli.log has no missing-status warning"
+    [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3"
+    [ ! -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is still in S3"
+
+    hands_over "disk2 has no complete OS on disk 0"
+    boot
+    stays "disk2 has no complete OS"
+    unchanged_install_disks "boot disk 2 with no OS on disk 2" installed
+    [ "$(sha256sum < "$dir/os2")" = "$sum_os2" ] || fail "disk 2 changed"
+    reports stays STATE=0 CURRENT_BOOT=disk0 REQUESTED_BOOT=disk2 "DISK1=$stage2_image" DISK2=
+    [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3"
+    echo "PASS: without status the CLI warns about disk 2, stage 1 hands over, and the memory OS stays without changing either OS volume"
     ;;
 esac
