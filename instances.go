@@ -484,6 +484,119 @@ func instanceSet(ctx context.Context, c *call) error {
 	return nil
 }
 
+func instanceReboot(ctx context.Context, c *call) error {
+	c.reboot = true
+	return c.executeOperatorRebootClearHold(ctx, false)
+}
+
+func instanceClearHold(ctx context.Context, c *call) error {
+	return c.executeOperatorRebootClearHold(ctx, true)
+}
+
+func afterClearHold(m machine, clearHold bool) machine {
+	if clearHold {
+		m.files = maps.Clone(m.files)
+		delete(m.files, "hold")
+		m.hold = false
+	}
+	return m
+}
+
+// executeOperatorRebootClearHold validates every instance, removes hold only when asked, and reboots through EC2 when --reboot or reboot.
+// Reboot changes no S3 object. clear-hold deletes hold only.
+func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold bool) error {
+	machines, err := c.look(ctx, c.args)
+	if err != nil {
+		return fmt.Errorf("nothing was written: %w", err)
+	}
+	var refused, cautions []string
+	for _, m := range machines {
+		refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
+		caution := func(why string) { cautions = append(cautions, m.label()+": "+why) }
+		switch {
+		case !m.known:
+			refuse(unknownInstance(m.id))
+			continue
+		case c.blind(m) != "":
+			refuse(c.blind(m))
+			continue
+		case c.reboot && m.state != "running":
+			refuse("it is " + m.state + ", so it cannot be rebooted")
+		}
+		after := afterClearHold(m, clearHold)
+		state, errs, warns, err := c.evaluateOperator(ctx, after)
+		if err != nil {
+			return fmt.Errorf("nothing was written: %w", err)
+		}
+		if state == 0 {
+			refuse(strings.Join(errs, "; "))
+			continue
+		}
+		// A hold keeps the memory OS in control even when the request underneath is broken.
+		for _, w := range append(warns, errs...) {
+			c.say("%s: warning: %s", m.label(), w)
+		}
+		if msg := operatorPendingInstallCaution(after); msg != "" {
+			caution(msg)
+		}
+		if c.reboot && m.hold && !clearHold {
+			caution("it is on hold since " + m.files["hold"].UTC().Format(time.RFC3339) + ": somebody may be at work on it")
+		}
+	}
+	if refused != nil {
+		return refusal{msg: "nothing was written:\n" + strings.Join(refused, "\n")}
+	}
+	if len(machines) > 1 && c.reboot {
+		cautions = append(cautions, fmt.Sprintf("this is for %d instances", len(machines)))
+	}
+	if cautions != nil && !c.yes {
+		var rows []record
+		for _, m := range machines {
+			rows = append(rows, record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state},
+				{"NEXT_BOOT", operatorCurrentNextSentence(afterClearHold(m, clearHold))}})
+		}
+		if err := c.printTable(rows); err != nil {
+			return err
+		}
+		return refusal{yes: true, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
+	}
+	done := "nothing is written"
+	if clearHold {
+		done = "hold is removed"
+	}
+	return c.reboot1by1(ctx, machines, func(m machine) error {
+		if clearHold && filePresent(m.files, "hold") {
+			// Do not release a new install that arrived after the operator's confirmation.
+			current, _, problems, err := c.readbackOperatorMachine(ctx, m)
+			if err != nil {
+				return fmt.Errorf("%s: could not verify S3 before clearing hold: %w", m.id, err)
+			}
+			if key := operatorMarkerMismatch(m.files, current.files); key != "" {
+				return fmt.Errorf("%s: %s changed, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
+			}
+			if len(problems) != 0 {
+				return operatorRequestRefused(m.id, problems)
+			}
+			if err := c.deleteInstanceMark(ctx, m.id, "hold"); err != nil {
+				return fmt.Errorf("%s: could not clear hold, so do not reboot: %w", m.id, err)
+			}
+		}
+		out, state, errs, err := c.readbackOperatorMachine(ctx, m)
+		if err != nil {
+			return fmt.Errorf("%s: could not verify S3, so do not reboot: %w", m.id, err)
+		}
+		if state == 0 {
+			return fmt.Errorf("%s: invalid S3 request, so do not reboot: %s. Run ec2-install-boot instance show %s",
+				m.id, strings.Join(errs, "; "), m.id)
+		}
+		if key := operatorMarkerMismatch(afterClearHold(m, clearHold).files, out.files); key != "" {
+			return fmt.Errorf("%s: %s changed, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
+		}
+		c.say("%s: %s. Next boot: %s", out.label(), done, operatorCurrentNextSentence(out))
+		return nil
+	}, done)
+}
+
 // instanceBoot writes one boot target (section 2) and removes hold, install and nextboot it does not want.
 func instanceBoot(ctx context.Context, c *call) error {
 	return c.executeOperatorRequest(ctx, operatorRequest{boot: c.disk})
@@ -802,17 +915,7 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		}
 	}
 
-	fresh := a.fresh()
-	entries, err := fresh.list(ctx, instanceFile(m.id, ""))
-	if err != nil {
-		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
-	}
-	files := folders(entries)[m.id]
-	out, err := fresh.machineOf(ctx, m.id, m.instance, m.known, files)
-	if err != nil {
-		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
-	}
-	state, errs, _, err = fresh.evaluateOperator(ctx, out)
+	out, state, errs, err := a.readbackOperatorMachine(ctx, m)
 	if err != nil {
 		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
 	}
@@ -820,11 +923,39 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		return machine{}, fmt.Errorf("%s: wrote the request but it does not match a valid state after readback, so do not reboot: %s. Run ec2-install-boot instance show %s",
 			m.id, strings.Join(errs, "; "), m.id)
 	}
-	// An empty boot/ also means disk 0, but has no request timestamp.
-	for _, key := range []string{wantBoot, "disk1/nextboot", "disk2/nextboot", "disk1/install", "disk2/install", "hold"} {
-		if filePresent(out.files, key) != filePresent(preview.files, key) {
-			return machine{}, fmt.Errorf("%s: %s changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
-		}
+	if key := operatorMarkerMismatch(preview.files, out.files); key != "" {
+		return machine{}, fmt.Errorf("%s: %s changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
 	}
 	return out, nil
+}
+
+func operatorMarkerKeys() []string {
+	return []string{bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot", "hold"}
+}
+
+func operatorMarkerMismatch(want, got map[string]time.Time) string {
+	for _, key := range operatorMarkerKeys() {
+		if filePresent(got, key) != filePresent(want, key) {
+			return key
+		}
+	}
+	return ""
+}
+
+func (a *account) readbackOperatorMachine(ctx context.Context, m machine) (machine, int, []string, error) {
+	fresh := a.fresh()
+	entries, err := fresh.list(ctx, instanceFile(m.id, ""))
+	if err != nil {
+		return machine{}, 0, nil, err
+	}
+	files := folders(entries)[m.id]
+	out, err := fresh.machineOf(ctx, m.id, m.instance, m.known, files)
+	if err != nil {
+		return machine{}, 0, nil, err
+	}
+	state, errs, _, err := fresh.evaluateOperator(ctx, out)
+	if err != nil {
+		return machine{}, 0, nil, err
+	}
+	return out, state, errs, nil
 }

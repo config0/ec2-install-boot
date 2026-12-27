@@ -40,7 +40,7 @@ const ownDisk1 = "instances/i-1/disk1/definition.env"
 const ownDisk2 = "instances/i-1/disk2/definition.env"
 const ownRoot = "instances/i-1/definition.env"
 
-// legacyRootInstall is the old S3 layout tests still use for clear-hold, clear-local and reboot.
+// legacyRootInstall is the old S3 layout tests still use for clear-local until that command moves to the new contract.
 func (w *world) legacyRootInstall(id string) {
 	w.write("instances/"+id+"/install", "")
 }
@@ -403,10 +403,11 @@ func TestScript(t *testing.T) {
 	}
 	w.ok("definition show default", "STAGE2_SCRIPTS_ORDER=10-disk.sh,fix.sh\n")
 
-	w.legacyRootInstall("i-1")
-	w.refused("instance reboot i-1", "a pending install", "would wipe disk 1", "instance clear-install i-1")
-	w.refused("instance reboot i-1 --yes", "a pending install")
-	w.ok("instance clear-install i-1")
+	w.ok("instance install i-1 --disk 1")
+	w.refused("instance reboot i-1", "a pending install", "would wipe disk 1", "instance boot i-1 --disk 0")
+	w.ok("instance reboot i-1 --yes")
+	w.rebooted("reboot with pending wipe", "i-1")
+	w.ok("instance boot i-1 --disk 0")
 
 	w.ok("definition set default --stage0-scripts=")
 	w.refused("script delete fix.sh", "is named by "+defaultFile+" (STAGE2_SCRIPTS)")
@@ -482,31 +483,46 @@ func TestRiskierCommands(t *testing.T) {
 	w.has("instances/i-1/disk1/install", true)
 	w.rebooted("instance install")
 	w.ok("instance boot i-1 --disk 0")
+	w.write("instances/i-1/status", statusBody(starts, "disk1", w.two, ""))
+	w.ok("instance install i-1 --disk 1 --yes")
+	for _, c := range []string{"instance reboot i-1", "instance clear-hold i-1 --reboot"} {
+		w.refused(c, "pending install", "instance boot i-1 --disk 0", "--yes")
+	}
+	w.ok("instance reboot i-1 --yes")
+	w.rebooted("pending wipe with yes", "i-1")
+	w.ok("instance hold i-1")
+	w.ok("instance clear-hold i-1 --reboot --yes")
+	w.rebooted("clear-hold reboot pending wipe", "i-1")
+	w.ok("instance boot i-1 --disk 0")
 	w.legacyRootInstall("i-1")
-	for _, c := range []string{"instance reboot i-1", "instance clear-hold i-1 --reboot", "instance clear-local i-1 --reboot"} {
+	for _, c := range []string{"instance clear-local i-1 --reboot"} {
 		w.refused(c, "pending install", "instance clear-install i-1", "instance install i-1 --reboot")
 		w.refused(c+" --yes", "pending install")
 	}
+	w.ok("instance install i-1 --disk 1 --yes")
 	w.ok("instance hold i-1")
 	w.refused("instance clear-hold i-1", "a pending install")
+	w.ok("instance boot i-1 --disk 0")
 	w.ok("instance install i-1 --disk 1 --yes", "disk 1 install is set")
 	w.ok("instance boot i-1 --disk 0")
-	w.ok("instance local i-1", "install is left in S3")
 	w.legacyRootInstall("i-1")
+	w.ok("instance local i-1", "install is left in S3")
 	w.refused("instance clear-local i-1", "a pending install")
 	w.ok("instance local i-1 --reboot", "i-1: rebooted") // local beside install: the reboot does not wipe
 	w.rebooted("instance local --reboot", "i-1")
-	w.refused("instance reboot i-1", "install is set in S3")
-	w.refused("instance reboot i-1 --yes", "install is set in S3")
 	w.ok("instance clear-local i-1 --yes")
+	w.ok("instance boot i-1 --disk 0")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
+	w.ok("instance install i-1 --disk 1")
+	w.refused("instance reboot i-1", "a pending install", "--yes")
+	w.ok("instance reboot i-1 --yes")
+	w.rebooted("reboot with install waiting", "i-1")
+	w.legacyRootInstall("i-1")
 	w.refused("instance clear-local i-1 --reboot", "pending install")
 	w.refused("instance clear-local i-1 --reboot --yes", "pending install")
-	w.legacyRootInstall("i-1")
-	w.ok("instance install i-1 --disk 1 --reboot", "i-1: rebooted")
+	w.ok("instance install i-1 --disk 1 --reboot --yes", "i-1: rebooted")
 	w.rebooted("instance install --reboot", "i-1")
 	w.ok("instance boot i-1 --disk 0")
-	w.ok("instance clear-install i-1")
-
 	w.aged("instances/i-1/hold", "", 3*time.Hour)
 	w.refused("instance reboot i-1", "it is on hold since", "somebody may be at work on it")
 	w.ok("instance clear-hold i-1 --reboot")
@@ -529,6 +545,8 @@ func TestRiskierCommands(t *testing.T) {
 	w.refused("instance install i-1 i-99 --disk 1 --yes", "EC2 does not know i-99", "instance forget i-99")
 	w.refused("instance install i-a5 --disk 2", "/dev/sdc", "nothing was written")
 	w.refused("instance install i-1 i-a1 --disk 1", "this is for 2 instances", "INSTANCE_ID", "--yes")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
+	w.ok("instance boot i-1 --disk 0")
 	w.ok("instance install i-1 i-1 --disk 1") // the same instance
 	w.ok("instance boot i-1 --disk 0")
 
@@ -562,12 +580,28 @@ func TestRiskierCommands(t *testing.T) {
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n")
 	w.ok("instance install i-1 --disk 1", "disk 1 warning: STAGE1_IMAGE comes from "+ownDisk1+" and STAGE2_IMAGE from "+defaultFile)
 
-	w.ok("instance install i-1 --disk 1 --reboot", "rebooted")
-	w.legacyRootInstall("i-1")
-	w.refused("instance reboot i-1 --yes", "pending install")
+	w.Calls()
+	w.ok("instance install i-1 --disk 1 --reboot --yes", "rebooted")
+	w.ok("instance boot i-1 --disk 0")
+	w.ok("instance install i-1 --disk 1")
+	w.ok("instance reboot i-1 --yes", "i-1: rebooted")
+
+	w.Instances["i-2"] = fakeaws.New("web")
+	w.ok("instance boot i-1 --disk 0")
+	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n")
+	before := w.bucket()
+	w.Calls()
+	w.refused("instance reboot i-1 i-2", "this is for 2 instances", "--yes")
+	if after := w.bucket(); !maps.Equal(before, after) {
+		t.Fatalf("batch reboot wrote to the bucket:\nbefore %v\nafter %v", before, after)
+	}
+	w.rebooted("batch reboot refusal")
+
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=gone.sh\n")
-	w.refused("instance reboot i-1", "stage 0 cannot install yet", "scripts/gone.sh does not exist", "instance clear-install i-1")
-	w.refused("instance clear-hold i-1 --reboot", "install is set")
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.refused("instance reboot i-1", "scripts/gone.sh does not exist")
+	w.refused("instance clear-hold i-1 --reboot", "scripts/gone.sh does not exist")
 }
 
 // A failure in the middle of a fleet: what is done is done, and the rest is named and as it was.
@@ -1447,5 +1481,54 @@ func TestNoTimeLimit(t *testing.T) {
 	defer func() { commands = commands[:len(commands)-1] }()
 	if err := run([]string{"test"}, nil); err != nil || limited {
 		t.Errorf("a command of the operator has a time limit: %v (%v)", limited, err)
+	}
+}
+
+func TestPendingInstallReboot(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.ok("instance install i-1 --disk 2 --boot 2")
+	w.refused("instance reboot i-1", "wipe disk 2", "--yes")
+	w.ok("instance install i-1 --disk 1,2 --boot 2")
+	w.ok("instance hold i-1")
+	w.refused("instance clear-hold i-1 --reboot", "wipe disk 1 and disk 2", "--yes")
+	before := w.bucket()
+	delete(before, "instances/i-1/hold")
+	w.Calls()
+	w.ok("instance clear-hold i-1 --yes")
+	if calls := w.Calls(); !slices.Equal(calls, []string{"s3:DeleteObject instances/i-1/hold"}) || !maps.Equal(w.bucket(), before) {
+		t.Fatalf("only hold may change, calls %v, bucket %v", calls, w.bucket())
+	}
+	w.ok("instance reboot i-1 --yes")
+	if calls := w.Calls(); !slices.Equal(calls, []string{"ec2:RebootInstances(dry run) i-1", "ec2:RebootInstances i-1"}) {
+		t.Fatalf("expected only EC2 calls, got %v", calls)
+	}
+	w.Instances["i-2"] = fakeaws.New("web")
+	w.write("instances/i-1/hold", "")
+	w.write("instances/i-2/hold", "")
+	w.write("instances/i-2/disk2/install", "")
+	w.refused("instance clear-hold i-1 i-2 --reboot --yes", "/dev/sdc")
+	w.ok("instance reboot i-2 --yes", "/dev/sdc", "the memory OS stays")
+	w.rebooted("hold wins over a missing disk", "i-2")
+}
+
+func TestRebootRequestChanged(t *testing.T) {
+	for _, command := range []string{"reboot i-1", "clear-hold i-1 --reboot"} {
+		t.Run(command, func(t *testing.T) {
+			w := newWorld(t)
+			if strings.HasPrefix(command, "clear-hold") {
+				w.write("instances/i-1/hold", "")
+			}
+			w.Fail = func(call string) (int, string) {
+				if call == "ec2:RebootInstances(dry run) i-1" {
+					w.write("instances/i-1/disk1/install", "")
+				}
+				return 0, ""
+			}
+			w.fails("instance "+command, "disk1/install changed", "do not reboot")
+			w.has("instances/i-1/disk1/install", true)
+			w.has("instances/i-1/hold", strings.HasPrefix(command, "clear-hold"))
+			w.rebooted("a new install request")
+		})
 	}
 }

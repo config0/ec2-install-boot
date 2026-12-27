@@ -355,6 +355,47 @@ func (m machine) next() (word, sentence string) {
 	return word, "stage 0 " + sentence
 }
 
+func operatorInstallPending(m machine) bool {
+	_, a := m.files["disk1/install"]
+	_, b := m.files["disk2/install"]
+	return a || b
+}
+
+// operatorPendingInstallCaution is why reboot or clear-hold needs --yes when an install waits. Empty: no install is waiting.
+func operatorPendingInstallCaution(m machine) string {
+	if !operatorInstallPending(m) || filePresent(m.files, "hold") {
+		return ""
+	}
+	var disks []string
+	for _, disk := range []int{1, 2} {
+		if filePresent(m.files, fmt.Sprintf("disk%d/install", disk)) {
+			disks = append(disks, fmt.Sprintf("disk %d", disk))
+		}
+	}
+	return fmt.Sprintf("a pending install would wipe %s at the next boot. To cancel it and stay in the memory OS, run ec2-install-boot instance boot %s --disk 0",
+		strings.Join(disks, " and "), m.id)
+}
+
+func operatorCurrentNextSentence(m machine) string {
+	if _, ok := m.files["hold"]; ok {
+		return "the memory OS stays (hold)"
+	}
+	if operatorInstallPending(m) {
+		if nb := pendingNextboot(m); nb != "" {
+			return fmt.Sprintf("the memory OS installs, then boots %s", nb)
+		}
+		return "the memory OS installs, then stays"
+	}
+	switch requestedBoot(m) {
+	case "disk1":
+		return "boots disk 1"
+	case "disk2":
+		return "boots disk 2"
+	default:
+		return "stays in the memory OS"
+	}
+}
+
 // pendingInstallReboot says why reboot, clear-hold --reboot and clear-local --reboot must stop.
 // hold --reboot and local --reboot may still reboot: they do not install.
 func pendingInstallReboot(m machine) string {
