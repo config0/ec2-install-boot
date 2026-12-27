@@ -61,8 +61,10 @@ async function waitForServer() {
     await page.locator('main h1', { hasText: heading }).first().waitFor();
   };
   const dialog = page.locator('#dlg');
+  const machinePill = text => page.locator('#machine .title .pill').filter({ hasText: text });
+  const statusLog = () => page.locator('#machine pre.lines.raw');
   const settled = async (state, what) => {
-    await page.locator('.title .pill').filter({ hasText: state }).waitFor({ timeout: SLOW });
+    await machinePill(state).waitFor({ timeout: SLOW });
     await page.locator('.note', { hasText: 'Reading again' }).waitFor({ state: 'detached', timeout: SLOW });
     console.log('ok:', what);
   };
@@ -132,7 +134,9 @@ async function waitForServer() {
     await open('#/machines/' + WEB1, 'web-01');
     await page.locator('#s-own').waitFor();
     same(await page.locator('#own-TRANSITION').isVisible(), false, 'machine form starts closed');
-    await page.locator('.said p', { hasText: 'rocky:9-stage2' }).waitFor();
+    await page.locator('#s-values', { hasText: 'rocky:9-stage2' }).waitFor();
+    await statusLog().waitFor();
+    await page.locator('#machine pre.lines.raw', { hasText: 'install is done' }).waitFor();
     await shot('machine');
     await page.locator('#theme').click();
     await shot('machine-light');
@@ -140,44 +144,58 @@ async function waitForServer() {
 
     // Hold, and clear hold, with the reads every 3 seconds
     await page.getByRole('button', { name: 'Hold', exact: true }).click();
-    await dialog.getByText('touches no disk').waitFor();
+    await dialog.getByText('touches no OS disk').waitFor();
     await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     await settled('Holding', 'hold');
     await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
     await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
-    await settled('Stage 2', 'clear hold');
+    await settled('OS 1', 'clear hold');
 
     // A plain reboot asks first, names the machine, and reads again. The machine is Moving until it answers later
+    const logBeforeReboot = await statusLog().innerText();
     await page.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.locator('li', { hasText: 'web-01' }).filter({ hasText: WEB1 }).waitFor();
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await page.locator('.title .pill', { hasText: 'Moving' }).waitFor();
-    await settled('Stage 2', 'reboot');
+    await machinePill('Moving').waitFor();
+    await settled('OS 1', 'reboot');
+    const logAfterReboot = await statusLog().innerText();
+    same(logAfterReboot !== logBeforeReboot && /rebooting into disk1|nothing is pending/i.test(logAfterReboot), true, 'status log after reboot');
 
-    // Install of one machine: it confirms before anything is sent
+    // Install of one machine: disk and boot are chosen first, and cancel sends nothing
     let sent = 0;
     const count = r => { if (r.url().includes('/api/instances/install')) sent++; };
     page.on('request', count);
     await open('#/machines/' + DB1, 'db-01');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
-    await dialog.getByRole('button', { name: 'Wipe disk 1, install and reboot' }).waitFor();
-    await dialog.getByText('The next boot wipes disk 1').waitFor();
+    await dialog.locator('#action-disk').waitFor();
+    await page.selectOption('#action-disk', '2');
+    await dialog.getByText('wipes disk 2 and installs').waitFor();
+    await page.selectOption('#action-disk', '1,2');
+    await dialog.getByText('wipes disks 1 and 2').waitFor();
+    await page.selectOption('#action-disk', '1');
+    await dialog.locator('#action-boot').waitFor();
+    await page.selectOption('#action-boot', '1');
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).waitFor();
+    await page.selectOption('#action-boot', '');
+    await dialog.getByText('The memory OS wipes disk 1').waitFor();
     same(await onlyOff('button[data-act]'), true, 'the action buttons are off while the dialog is open');
     same(sent, 0, 'requests before the confirm');
     same(await dialog.locator('input[type=checkbox]').count(), 1, 'only the reboot box');
     await shot('install-confirm', false);
     await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Set install', exact: true }).waitFor();
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).waitFor();
     await dialog.locator('input[type=checkbox]').check();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     same(sent, 0, 'requests after cancel');
     await page.waitForFunction(() => [...document.querySelectorAll('button[data-act]')].some(b => b.textContent === 'Install' && !b.disabled));
     await page.getByRole('button', { name: 'Install', exact: true }).click();
-    await dialog.getByRole('button', { name: 'Wipe disk 1, install and reboot' }).click();
+    await dialog.locator('#action-disk').waitFor();
+    same(await dialog.locator('#action-disk').inputValue(), '1', 'install defaults to disk 1');
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install and reboot' }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await settled('Stage 2', 'install');
+    await settled('OS 1', 'install');
     page.off('request', count);
 
     // Install of two machines: the API wants yes, and the dialog shows its sentences
@@ -186,35 +204,49 @@ async function waitForServer() {
     page.on('request', record);
     const batch = async () => {
       await page.getByRole('button', { name: 'Install', exact: true }).click();
+      await dialog.locator('#action-disk').waitFor();
       await dialog.getByText('web-02').waitFor();
       await dialog.getByText(WEB2).waitFor();
     };
     await open('#/machines', 'Machines');
     await page.locator(`input[aria-label="Select web-01"]`).check();
     await page.locator(`input[aria-label="Select web-02"]`).check();
-    // The run with a reboot: the API wants yes, its command has --reboot, and cancel sends nothing more
+    // The run with a reboot: the API wants yes, its command has --disk 1 --reboot --yes, and cancel sends nothing more
     await batch();
-    await dialog.getByRole('button', { name: 'Wipe disk 1, install and reboot' }).click();
+    await page.selectOption('#action-disk', '2');
+    await page.selectOption('#action-disk', '1');
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install and reboot' }).click();
     await dialog.getByText('this is for 2 instances').waitFor();
-    await dialog.getByText('--reboot --yes').waitFor();
+    await dialog.getByText('--disk 1 --reboot --yes').waitFor();
     same(await dialog.locator('input[type=checkbox]').count(), 0, 'no box to tick in the second dialog');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await page.waitForTimeout(1000);
-    same(JSON.stringify(posts), JSON.stringify([{ ids: [WEB1, WEB2], reboot: true, yes: false }]), 'the requests of the cancelled batch');
+    same(JSON.stringify(posts), JSON.stringify([{ ids: [WEB1, WEB2], reboot: true, yes: false, disk: '1' }]), 'the requests of the cancelled batch');
     // A separate run without a reboot: the same request, and then the same with yes
     posts.length = 0;
     await batch();
     await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Set install' }).click();
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install' }).click();
     await dialog.getByText('this is for 2 instances').waitFor();
-    await dialog.getByRole('button', { name: 'Set install' }).click();
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install' }).click();
     await page.locator('.toast', { hasText: WEB2 }).waitFor();
-    same(JSON.stringify(posts), JSON.stringify([{ ids: [WEB1, WEB2], reboot: false, yes: false }, { ids: [WEB1, WEB2], reboot: false, yes: true }]), 'the requests of the accepted batch');
+    same(JSON.stringify(posts), JSON.stringify([
+      { ids: [WEB1, WEB2], reboot: false, yes: false, disk: '1' },
+      { ids: [WEB1, WEB2], reboot: false, yes: true, disk: '1' },
+    ]), 'the requests of the accepted batch');
     page.off('request', record);
+    // Pending install is cleared with Boot to the memory OS, which cancels the queued wipe
     for (const id of [WEB1, WEB2]) {
       await open('#/machines/' + id, id === WEB1 ? 'web-01' : 'web-02');
-      await page.getByRole('button', { name: 'Clear install' }).first().click();
-      await page.getByRole('button', { name: 'Clear install' }).first().waitFor({ state: 'detached' });
+      await page.locator('#machine').waitFor();
+      await page.getByRole('button', { name: 'Boot', exact: true }).click();
+      await dialog.locator('#action-disk').waitFor();
+      await page.selectOption('#action-disk', '0');
+      await dialog.getByText('cancels any hold and any queued install').waitFor();
+      await dialog.locator('input[type=checkbox]').uncheck();
+      await dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click();
+      await page.locator('.toast').first().waitFor();
+      await machinePill('OS 1').waitFor({ timeout: SLOW });
     }
     console.log('ok: install');
 
@@ -222,9 +254,14 @@ async function waitForServer() {
     await open('#/machines/' + API2, 'api-02');
     same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install on a stopped machine');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
+    await dialog.locator('#action-disk').waitFor();
+    await page.selectOption('#action-disk', '1,2');
+    await dialog.getByText('wipes disks 1 and 2').waitFor();
+    await page.selectOption('#action-boot', '2');
+    await dialog.getByRole('button', { name: 'Wipe disks 1 and 2 and install, then boot disk 2', exact: true }).waitFor();
     same(await dialog.locator('input[type=checkbox]').count(), 0, 'no reboot box for a stopped machine');
-    await dialog.getByRole('button', { name: 'Set install', exact: true }).waitFor();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
+    // Later steps start on web-02 with a clean bucket on the two web machines and api-02 still stopped.
 
     // An answer that comes after the operator has gone to another page draws nothing there
     await open('#/machines/' + WEB2, 'web-02');
