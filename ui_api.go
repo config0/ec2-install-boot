@@ -157,14 +157,28 @@ func validDefinition(name string) error {
 	return nil
 }
 
-// jsonSelector is an optional string field in an API body. Omitted means CLI defaults apply.
-// Explicit null or "" is invalid.
-type jsonSelector struct {
-	value string
-	set   bool
+// jsonDisk, jsonBoot and jsonDefinition are optional string fields in an API body.
+// Omitted means CLI defaults apply. Explicit null or "" is invalid.
+
+type jsonDisk string
+
+func (d *jsonDisk) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "disk", (*string)(d))
 }
 
-func (s *jsonSelector) decode(data []byte, field string) error {
+type jsonBoot string
+
+func (b *jsonBoot) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "boot", (*string)(b))
+}
+
+type jsonDefinition string
+
+func (d *jsonDefinition) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "definition", (*string)(d))
+}
+
+func decodeNamedJSONField(data []byte, field string, dst *string) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return fmt.Errorf("%s cannot be null", field)
 	}
@@ -175,29 +189,8 @@ func (s *jsonSelector) decode(data []byte, field string) error {
 	if v == "" {
 		return fmt.Errorf("%s cannot be empty", field)
 	}
-	s.value, s.set = v, true
+	*dst = v
 	return nil
-}
-
-func (s jsonSelector) omitted() bool        { return !s.set }
-func (s jsonSelector) valueOrEmpty() string { return s.value }
-
-type jsonDisk struct{ jsonSelector }
-
-func (d *jsonDisk) UnmarshalJSON(data []byte) error {
-	return d.jsonSelector.decode(data, "disk")
-}
-
-type jsonBoot struct{ jsonSelector }
-
-func (b *jsonBoot) UnmarshalJSON(data []byte) error {
-	return b.jsonSelector.decode(data, "boot")
-}
-
-type jsonDefinition struct{ jsonSelector }
-
-func (d *jsonDefinition) UnmarshalJSON(data []byte) error {
-	return d.jsonSelector.decode(data, "definition")
 }
 
 type instanceBody struct {
@@ -255,11 +248,11 @@ func normalizeInstanceIDs(ids []string) ([]string, error) {
 
 func instanceActionTyped(verb string, ids []string, body instanceBody) string {
 	s := fmt.Sprintf("ec2-install-boot instance %s %s", verb, strings.Join(ids, " "))
-	if !body.Disk.omitted() {
-		s += " --disk " + body.Disk.valueOrEmpty()
+	if body.Disk != "" {
+		s += " --disk " + string(body.Disk)
 	}
-	if !body.Boot.omitted() {
-		s += " --boot " + body.Boot.valueOrEmpty()
+	if body.Boot != "" {
+		s += " --boot " + string(body.Boot)
 	}
 	if body.Reboot && takesReboot[verb] {
 		s += " --reboot"
@@ -268,10 +261,10 @@ func instanceActionTyped(verb string, ids []string, body instanceBody) string {
 }
 
 func validateInstanceAction(verb string, body instanceBody) error {
-	if !body.Boot.omitted() && verb != "install" {
+	if body.Boot != "" && verb != "install" {
 		return errors.New("boot is only for install")
 	}
-	if !body.Disk.omitted() && !instanceNeedsDisk[verb] {
+	if body.Disk != "" && !instanceNeedsDisk[verb] {
 		return errors.New("disk is only for install and boot")
 	}
 	if body.Reboot && !takesReboot[verb] && verb != "reboot" {
@@ -280,7 +273,7 @@ func validateInstanceAction(verb string, body instanceBody) error {
 	if body.Yes && !instanceTakesYes[verb] {
 		return errors.New("yes is not allowed for this action")
 	}
-	if instanceNeedsDisk[verb] && body.Disk.omitted() {
+	if instanceNeedsDisk[verb] && body.Disk == "" {
 		switch verb {
 		case "install":
 			return fmt.Errorf("instance install needs --disk 1, 2 or 1,2")
@@ -294,16 +287,16 @@ func validateInstanceAction(verb string, body instanceBody) error {
 func applyInstanceActionSetters(c *call, verb string, body instanceBody) error {
 	switch verb {
 	case "install":
-		if err := c.setInstallDisk(body.Disk.valueOrEmpty()); err != nil {
+		if err := c.setInstallDisk(string(body.Disk)); err != nil {
 			return err
 		}
-		if !body.Boot.omitted() {
-			if err := c.setInstallBootTarget(body.Boot.valueOrEmpty()); err != nil {
+		if body.Boot != "" {
+			if err := c.setInstallBootTarget(string(body.Boot)); err != nil {
 				return err
 			}
 		}
 	case "boot":
-		if err := c.setOperatorBootDisk(body.Disk.valueOrEmpty()); err != nil {
+		if err := c.setOperatorBootDisk(string(body.Disk)); err != nil {
 			return err
 		}
 	}
@@ -350,8 +343,8 @@ func runInstanceSet(ctx context.Context, a *account, body instanceSetBody) (stri
 		return "", err
 	}
 	disk := "1"
-	if !body.Disk.omitted() {
-		disk = body.Disk.valueOrEmpty()
+	if body.Disk != "" {
+		disk = string(body.Disk)
 	}
 	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
 		if err := c.setSettingsDisk(disk); err != nil {
@@ -362,7 +355,7 @@ func runInstanceSet(ctx context.Context, a *account, body instanceSetBody) (stri
 		c.args = ids
 		c.given = body.Keys
 		c.typed = "ec2-install-boot instance set " + strings.Join(ids, " ")
-		if !body.Disk.omitted() {
+		if body.Disk != "" {
 			c.typed += " --disk " + disk
 		}
 	})
