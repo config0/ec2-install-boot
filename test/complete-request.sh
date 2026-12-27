@@ -88,16 +88,16 @@ for next in '' disk1 disk2; do
     reset_bucket "$next" $targets
     want=()
     if [ "$targets" = 'disk1 disk2' ]; then
-      complete_install_request disk1 yes yes
+      complete_install_request disk1
       want+=("self show" "self delete instances/i-test/disk1/install")
       has_marker instances/i-test/disk2/install || die "cleared the second request early"
       [ -z "$next" ] || has_marker "instances/i-test/$next/nextboot" || die "cleared nextboot early"
     fi
     last=${targets##* }
     if [ "$last" = disk1 ]; then
-      complete_install_request "$last" yes no
+      complete_install_request "$last"
     else
-      complete_install_request "$last" no yes
+      complete_install_request "$last"
     fi
     want+=("self show")
     [ -z "$next" ] || want+=("self delete instances/i-test/$next/nextboot")
@@ -124,13 +124,13 @@ for fail in "$first" "$clear" "$last" "$boot"; do
     "$boot") want=("self show" "$clear" "$last" "$boot"); fail_code=1 ;;
   esac
   if [ "$disk" = disk2 ]; then
-    complete_install_request disk1 yes yes
+    complete_install_request disk1
     : > "$bucket/calls"
   fi
   if [ "$disk" = disk1 ]; then
-    expect_rc "failure at $fail" "$fail_code" complete_install_request disk1 yes yes
+    expect_rc "failure at $fail" "$fail_code" complete_install_request disk1
   else
-    expect_rc "failure at $fail" "$fail_code" complete_install_request disk2 no yes
+    expect_rc "failure at $fail" "$fail_code" complete_install_request disk2
   fi
   expect_out "stop at $fail" "$(printf '%s\n' "${want[@]}")" cat "$bucket/calls"
   valid_state || die "invalid request left after $fail"
@@ -145,6 +145,6 @@ ec2-install-boot self delete instances/i-test/disk1/install
 echo "PASS: self delete on absent install marker"
 pass=$((pass + 1))
 
-expect_die bad_disk "unknown OS disk" complete_install_request disk0 yes no
+expect_die bad_disk "unknown OS disk" complete_install_request disk0
 echo "complete-request.sh: $pass passed, $failures failed"
 [ "$failures" -eq 0 ]

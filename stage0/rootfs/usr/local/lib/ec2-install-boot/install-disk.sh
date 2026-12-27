@@ -55,30 +55,9 @@ disk_install_requested() {
   [ "$(disk_setting "$1" INSTALL)" = yes ]
 }
 
-# want1 and want2 name variables that receive yes or no for the install markers
-# still expected once target has finished.
-install_remaining_markers() {
-  local target=$1 _want1=$2 _want2=$3
-  check_install_disk "$target"
-  case $target in
-    disk1)
-      printf -v "$_want1" yes
-      if disk_install_requested disk2; then
-        printf -v "$_want2" yes
-      else
-        printf -v "$_want2" no
-      fi
-      ;;
-    disk2)
-      printf -v "$_want1" no
-      printf -v "$_want2" yes
-      ;;
-  esac
-}
-
 # Fetch a fresh self show and compare it to the settings checked at install start.
-# want1 and want2 are yes or no for DISK1_INSTALL and DISK2_INSTALL.
-# before_wipe=yes stops with a failure instead of exit 0, so unpack never treats supersession as success.
+# diskN names the disk being installed. Expected install markers come from preflight
+# state before the read. before_wipe=yes stops with a failure instead of exit 0.
 stop_install_on_supersession() {
   say "a newer request is in S3: stopping the install"
   exit 0
@@ -89,32 +68,36 @@ stop_install_before_wipe() {
 }
 
 assert_install_request_unchanged() {
-  local want1=$1 want2=$2 before_wipe=${3:-no} expected_at expected_nextboot got1 got2
+  local diskN=$1 before_wipe=${2:-no} expected_at expected_nextboot want1 want2 got1 got2 fresh
+  check_install_disk "$diskN"
   expected_at=$(value REQUEST_AT)
   [ -n "$expected_at" ] || die "REQUEST_AT is missing"
   expected_nextboot=$(value NEXTBOOT)
-  local state
-  state=$(ec2-install-boot self show) || exit $?
-  [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
-  if [ "$(value REQUEST_AT)" != "$expected_at" ]; then
+  case $diskN in
+    disk1)
+      want1=yes
+      disk_install_requested disk2 && want2=yes || want2=no
+      ;;
+    disk2)
+      want1=no
+      want2=yes
+      ;;
+  esac
+  fresh=$(ec2-install-boot self show) || exit $?
+  [ -n "$(sed -n 's/^REQUEST_AT=//p' <<< "$fresh")" ] || die "REQUEST_AT is empty in a fresh read"
+  if [ "$(sed -n 's/^REQUEST_AT=//p' <<< "$fresh")" != "$expected_at" ] ||
+    [ "$(sed -n 's/^HOLD=//p' <<< "$fresh")" != no ] ||
+    [ -n "$(sed -n 's/^PROBLEM=//p' <<< "$fresh")" ] ||
+    [ "$(sed -n 's/^BOOT=//p' <<< "$fresh")" != disk0 ] ||
+    [ "$(sed -n 's/^NEXTBOOT=//p' <<< "$fresh")" != "$expected_nextboot" ]; then
     if [ "$before_wipe" = yes ]; then
       stop_install_before_wipe
     else
       stop_install_on_supersession
     fi
   fi
-  if [ "$(value HOLD)" != no ] ||
-    [ -n "$(value PROBLEM)" ] ||
-    [ "$(value BOOT)" != disk0 ] ||
-    [ "$(value NEXTBOOT)" != "$expected_nextboot" ]; then
-    if [ "$before_wipe" = yes ]; then
-      stop_install_before_wipe
-    else
-      stop_install_on_supersession
-    fi
-  fi
-  if [ "$(value DISK1_INSTALL)" = yes ]; then got1=yes; else got1=no; fi
-  if [ "$(value DISK2_INSTALL)" = yes ]; then got2=yes; else got2=no; fi
+  if [ "$(sed -n 's/^DISK1_INSTALL=//p' <<< "$fresh")" = yes ]; then got1=yes; else got1=no; fi
+  if [ "$(sed -n 's/^DISK2_INSTALL=//p' <<< "$fresh")" = yes ]; then got2=yes; else got2=no; fi
   if [ "$got1" != "$want1" ] || [ "$got2" != "$want2" ]; then
     die "install markers in S3 are $got1 and $got2, expected $want1 and $want2"
   fi
@@ -199,11 +182,11 @@ finish_install() {
   say "finished install on $diskN: $stage2_image"
 }
 
-# complete_install_request <diskN> <want1> <want2>: after one disk's install succeeded (section 7).
+# complete_install_request <diskN>: after one disk's install succeeded (section 7).
 complete_install_request() {
-  local diskN=$1 want1=$2 want2=$3 id next at
+  local diskN=$1 id next at
   check_install_disk "$diskN"
-  assert_install_request_unchanged "$want1" "$want2"
+  assert_install_request_unchanged "$diskN"
   id=$(value INSTANCE_ID)
   [ -n "$id" ] || die "INSTANCE_ID is missing"
   # The first install of a pair leaves nextboot for the second one.
@@ -247,11 +230,10 @@ run_script_builtin() {
 }
 
 run_one_disk_install() {
-  local target=$1 name rc list want1 want2
+  local target=$1 name rc list
   check_install_disk "$target"
   [ -n "${install_device[$target]:-}" ] || die "install on $target has no device from preflight"
-  install_remaining_markers "$target" want1 want2
-  assert_install_request_unchanged "$want1" "$want2"
+  assert_install_request_unchanged "$target"
   memory_status runs
   begin_install "$target"
   list=$(disk_setting "$target" STAGE0_SCRIPTS)
@@ -280,7 +262,7 @@ run_one_disk_install() {
     memory_begin_disk2_phase
   fi
   memory_status runs yes
-  complete_install_request "$target" "$want1" "$want2"
+  complete_install_request "$target"
 }
 
 # run_installs: disk 1, then disk 2. Stops on the first failure without touching later disks.
@@ -302,7 +284,7 @@ run_installs() {
 # install_builtin <diskN>: one disk through write_disk_stage1, install_os and finish_install.
 # The caller runs begin_install first. No S3 writes and no reboot.
 install_builtin() {
-  local target=$1 disk_dev n label stage2 transition kernel_opts stage1 want1 want2
+  local target=$1 disk_dev n label stage2 transition kernel_opts stage1
   check_install_disk "$target"
   disk_install_requested "$target" || die "built-in install is not requested for $target"
   disk_dev=${install_device[$target]:-}
@@ -313,10 +295,9 @@ install_builtin() {
   stage2=$(disk_setting "$target" STAGE2_IMAGE)
   transition=$(disk_setting "$target" TRANSITION)
   kernel_opts=$(disk_setting "$target" KERNEL_OPTIONS)
-  install_remaining_markers "$target" want1 want2
-  assert_install_request_unchanged "$want1" "$want2"
+  assert_install_request_unchanged "$target"
   write_disk_stage1 "$target" "$stage1"
-  assert_install_request_unchanged "$want1" "$want2"
-  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d" "$want1" "$want2"
+  assert_install_request_unchanged "$target"
+  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d"
   finish_install "$target" "$stage2" "$transition" "$kernel_opts"
 }

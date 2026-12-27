@@ -74,7 +74,9 @@ ec2-install-boot() {
         *) die "unexpected image $2" ;;
       esac
       ;;
-    "self show") cat "$work/show.state" ;;
+    "self show")
+      [ "$failure" != s3_after_data ] || return 75
+      cat "$work/show.state" ;;
     *) die "unexpected ec2-install-boot $*" ;;
   esac
 }
@@ -219,6 +221,15 @@ else
   echo "FAIL: cancel after stage1"
   failures=$((failures + 1))
 fi
+
+# S3 read fails with 75 only after the first stage 2 bytes: no wipe, no finish.
+reset_fixture
+set_install_disk disk1
+begin_install disk1
+failure=s3_after_data
+expect_rc s3_retry_after_stage2_data 75 install_builtin disk1
+expect_rc no_wipe_on_s3_retry 1 test -e "$work/wipe"
+expect_rc no_marker_on_s3_retry 1 has_image disk1
 
 # Operator cancels after the first stage 2 bytes: fail before wipefs, OS volume intact.
 reset_fixture
