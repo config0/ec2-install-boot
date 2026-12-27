@@ -14,7 +14,7 @@ set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-blue-green 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
-  19-scripts-install 20-no-data 21-switch-refused'
+  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup'
 
 if [ $# = 0 ]; then
   mkdir -p $s3/definitions $switches/i-{1..30}
@@ -1087,5 +1087,81 @@ $built_in"
     reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 "stage 1 could not start its OS: systemd refused the switch root"
     refuse "$stage1"
     echo "PASS: systemd refuses a masked switch-root target: stage 1 hands over with the reason, and the memory OS stays"
+    ;;
+  22-dual-setup)
+    # Workflow setup on a fresh machine with disk 2 attached: both OS disks, boot disk 1, switch, repair hold.
+    attach_disk2
+    pair local
+    cli instance set "$id" --disk 2 --stage1-image "$stage1_image" --stage2-image "$stage2_image" --transition="$transition"
+    rm -f "$switches/$id/rebooted"
+    cli workflow setup "$id" --no-wait
+    shown=$(show)
+    check_fields "$shown" STATE=12 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 SYNC=
+    [ -e "$switches/$id/rebooted" ] || fail "workflow setup did not ask EC2 for a reboot"
+    [ -e "$s3/instances/$id/disk1/install" ] && [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] ||
+      fail "workflow setup did not write both install markers and disk1/nextboot"
+    [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3 after workflow setup"
+    [ ! -e "$s3/instances/$id/disk2/nextboot" ] || fail "disk2/nextboot must not be set for setup"
+
+    boot
+    rebooted "$stage0" "looking up $stage1_image and $stage2_image for disk1" \
+      "looking up $stage1_image and $stage2_image for disk2" \
+      "writing the stage 1 files of $stage1_image to disk1 on disk 0" \
+      "wrote the stage 1 files of $stage1_image to disk1 on disk 0" \
+      "installing $stage2_image on /dev/nvme" "installed $stage2_image on /dev/nvme" \
+      "finished install on disk1: $stage2_image" \
+      "writing the stage 1 files of $stage1_image to disk2 on disk 0" \
+      "wrote the stage 1 files of $stage1_image to disk2 on disk 0" \
+      "installing $stage2_image on /dev/nvme" "installed $stage2_image on /dev/nvme" \
+      "finished install on disk2: $stage2_image" "rebooting into stage 1 of disk1"
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install is still in S3"
+    [ ! -e "$s3/instances/$id/disk2/install" ] || fail "disk2/install is still in S3"
+    [ ! -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot is still in S3"
+    [ ! -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is still in S3"
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
+    on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB did not select disk 1 alone after setup"
+    expect_os_on_disk0 1
+    expect_os_on_disk0 2
+    reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no DISK2_INSTALL=no NEXTBOOT= \
+      "DISK1=$stage2_image" "DISK2=$stage2_image" STATE=3
+
+    to_stage2
+    sum_disk1=$(sha256sum < "$dir/disk1")
+    orders boot --disk 2
+    shown=$(show)
+    check_fields "$shown" STATE=4 REQUESTED_BOOT=disk2 DISK1_INSTALL=no DISK2_INSTALL=no "SYNC=needs a reboot"
+    [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3"
+    boot
+    rebooted 'Command line: BOOT_IMAGE=/disk1/stage1-vmlinuz' \
+      "S3 asks for disk2: rebooting so GRUB starts stage 1 of disk2"
+    refuse "$stage0"
+    refuse "installing"
+    on_disk0 grub-disk2 && ! on_disk0 grub-disk1 || fail "GRUB did not select disk 2 alone"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during the switch to disk 2"
+    expect_os_on_disk0 2
+    inject_probe 2
+    boot
+    expect 'Command line: BOOT_IMAGE=/disk2/stage1-vmlinuz' "booting stage 2, $stage2_image, by switchroot" \
+      "$switched" "Welcome to .*Ubuntu" "$multi_user" "PROBE done"
+    refuse "$stage0"
+    check_probe "$os" net 2
+    reports starts CURRENT_BOOT=disk2 REQUESTED_BOOT=disk2 "DISK1=$stage2_image" "DISK2=$stage2_image"
+
+    # Disk 2 has now booted read-write. Compare its contents across repair only.
+    sum_os2=$(sha256sum < "$dir/os2")
+    rm -f "$switches/$id/rebooted"
+    cli workflow repair "$id" --no-wait
+    shown=$(show)
+    check_fields "$shown" HOLD=yes REQUESTED_BOOT=disk0 "SYNC=needs a reboot"
+    [ -e "$switches/$id/rebooted" ] || fail "workflow repair did not ask EC2 for a reboot"
+    [ -e "$s3/instances/$id/hold" ] || fail "hold is not in S3 after workflow repair"
+    [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3 before handover"
+    hands_over "hold is in S3"
+    holds
+    [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during repair hold"
+    [ "$(sha256sum < "$dir/os2")" = "$sum_os2" ] || fail "disk 2 changed during repair hold"
+    [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3 during hold"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" "DISK2=$stage2_image" HOLD=yes "SYNC=in sync"
+    echo "PASS: workflow setup installs both OS disks in one memory OS boot, boots disk 1, switches to disk 2 without the memory OS, and repair hold leaves both OS disks and boot/disk2 unchanged"
     ;;
 esac
