@@ -1118,10 +1118,11 @@ function valuesForm(m, definitions, disk, page) {
     return h('div', { class: 'field' }, h('label', { for: idOf(k) }, k), input);
   };
   const def = h('select', { id: idOf('DEFINITION') });
+  const noChangeDefLabel = cur => (cur ? `no change (now ${cur})` : 'no change');
   const paintDefOpts = fresh => {
     const cur = fresh[prefix + 'DEFINITION'];
     def.replaceChildren(
-      h('option', { value: '' }, cur ? `no change (now ${cur})` : 'no change'),
+      h('option', { value: '' }, noChangeDefLabel(cur)),
       h('option', { value: '-' }, 'remove DEFINITION override'),
       ...definitions.map(n => h('option', { value: n }, n)));
     def.value = '';
@@ -1140,6 +1141,10 @@ function valuesForm(m, definitions, disk, page) {
       inputs[k].placeholder = resolved || 'not set';
     }
     if (saved) paintDefOpts(fresh);
+    else {
+      const opt = def.options[0];
+      if (opt && opt.value === '') opt.textContent = noChangeDefLabel(fresh[prefix + 'DEFINITION']);
+    }
   };
   page.formSync.push(syncFromMachine);
   const save = async () => {
