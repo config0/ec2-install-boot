@@ -276,6 +276,24 @@ func TestInferWorkflowWatchBootAbsentMemoryOS(t *testing.T) {
 	}
 }
 
+func TestWatchOnceDisk1OverdueAfterRestart(t *testing.T) {
+	t.Parallel()
+	req := mustUTC(2026, 1, 2, 10, 0)
+	now := req.Add(20 * time.Minute)
+	fresh := now.Add(-time.Minute)
+	files := map[string]time.Time{
+		"boot/disk0":    req,
+		"disk1/install": req,
+		"status":        fresh,
+	}
+	m := watchMachine(t, statusBody(runs, "disk0", "", ""), files)
+	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
+	got := evaluateWorkflowWatch("i-1", m, now, ctx, nil, now)
+	if got.Verdict != workflowWatchFailed || !strings.Contains(got.Reason, "disk 1") {
+		t.Fatalf("fresh runs must not reset the disk 1 install deadline after restart: %+v", got)
+	}
+}
+
 func TestWatchOnceAfterRestart(t *testing.T) {
 	req := mustUTC(2026, 1, 2, 12, 0)
 	now := req.Add(30 * time.Minute)

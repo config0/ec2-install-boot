@@ -113,7 +113,9 @@ func (p *workflowWatchProgress) observe(m machine, ssm time.Time, ctx workflowWa
 	} else {
 		p.installSince = ctx.RequestAt
 		if working {
-			p.installSince = m.files["status"]
+			if disk == 2 || now.Sub(ctx.RequestAt) <= lateInstall {
+				p.installSince = m.files["status"]
+			}
 		}
 	}
 	p.activeDisk = disk
