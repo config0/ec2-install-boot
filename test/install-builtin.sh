@@ -264,7 +264,7 @@ printf disk1 > "$work/active-disk"
 state=$(< "$work/disk1/request.state")
 supersede_show_file
 run_builtin_child() { EIB_DISK=1 run_script_builtin; }
-expect_rc builtin_child_cancel 0 run_builtin_child
+expect_die builtin_child_cancel "stopping the built-in install" run_builtin_child
 if [ "$(cat "$tmp/device-1")" = script-intact ] && [ ! -e "$work/wipe" ]; then
   echo "PASS: built-in child cancel before wipe"
   pass=$((pass + 1))

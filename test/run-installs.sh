@@ -26,6 +26,15 @@ request_at=2026-12-26T12:00:00.123456789Z
 request_at_new=2026-12-26T13:00:00.000000000Z
 show_state=
 
+commit_show() {
+  printf '%s' "$show_state" > "$work/show.state"
+}
+
+supersede_show_file() {
+  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" "$work/show.state")
+  commit_show
+}
+
 write_invoke_lib() {
   cat > "$work/invoke-lib.sh" <<EOF
 set -euo pipefail
@@ -36,7 +45,12 @@ die() { echo "die: \$*" >&2; exit 1; }
 value() { sed -n "s/^\$1=//p" <<< "\$state"; }
 memory_status() { :; }
 stopping() { [ -f "\$work/stopping" ]; }
-ec2-install-boot() { die "unexpected ec2-install-boot: \$*"; }
+ec2-install-boot() {
+  case "\$1 \$2" in
+    "self show") cat '$work/show.state' ;;
+    *) die "unexpected ec2-install-boot: \$*"; ;;
+  esac
+}
 # shellcheck source=/dev/null
 . '$boot_disk_sh'
 # shellcheck source=/dev/null
@@ -75,6 +89,7 @@ complete_install_request_mock() {
     disk1) show_state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$show_state") ;;
     disk2) show_state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$show_state") ;;
   esac
+  commit_show
 }
 complete_install_request() { complete_install_request_mock "$@"; }
 install_builtin() {
@@ -83,7 +98,7 @@ install_builtin() {
 }
 ec2-install-boot() {
   case "$1 $2" in
-    "self show") printf '%s' "$show_state" ;;
+    "self show") cat "$work/show.state" ;;
     *) die "unexpected ec2-install-boot: $*" ;;
   esac
 }
@@ -100,6 +115,7 @@ base_state() {
 patch_state() {
   state=$(sed "s/^${1}=.*/${1}=${2}/" <<< "$state")
   show_state=$state
+  commit_show
 }
 
 reset_fixture() {
@@ -111,7 +127,8 @@ reset_fixture() {
   install_device=()
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
-  rm -f "$work/s3-log" "$work/calls-log"
+  rm -f "$work/s3-log" "$work/calls-log" "$work/sentinel-ran"
+  commit_show
 }
 
 enable_s3_stub() {
@@ -119,18 +136,19 @@ enable_s3_stub() {
   eval "$real_complete_install_request"
   ec2-install-boot() {
     case "$1 $2" in
-      "self show") printf '%s' "$show_state" ;;
+      "self show") cat "$work/show.state" ;;
       "self delete")
         case $3 in
           */disk1/install)
-            show_state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$show_state")
+            show_state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' < "$work/show.state")
             if [ -n "${cancel_after_disk1_s3:-}" ]; then
               show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" <<< "$show_state")
             fi
             ;;
-          */disk2/install) show_state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$show_state") ;;
-          */nextboot) show_state=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' <<< "$show_state") ;;
+          */disk2/install) show_state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' < "$work/show.state") ;;
+          */nextboot) show_state=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' < "$work/show.state") ;;
         esac
+        commit_show
         echo "self delete $3" >> "$work/s3-log"
         ;;
       "self boot")
@@ -308,7 +326,8 @@ expect_die builtin_bad_disk "EIB_DISK must be" bad_builtin
 reset_fixture
 set_requested disk1
 preflight_stage2=s2-disk1
-show_state=$(sed 's/^DISK1_STAGE2_IMAGE=.*/DISK1_STAGE2_IMAGE=s2-from-fresh-show/' <<< "$show_state")
+show_state=$(sed 's/^DISK1_STAGE2_IMAGE=.*/DISK1_STAGE2_IMAGE=s2-from-fresh-show/' < "$work/show.state")
+commit_show
 install_builtin() {
   [ "$(disk_setting disk1 STAGE2_IMAGE)" = "$preflight_stage2" ] ||
     die "built-in install used fresh show image, not preflight settings"
@@ -331,7 +350,8 @@ enable_s3_stub
 install_builtin() {
   log_call "install_builtin $1"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
-  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" <<< "$show_state")
+  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" < "$work/show.state")
+  commit_show
 }
 expect_rc cancel_before_cleanup 0 run_installs
 if [ ! -s "$work/s3-log" ] && [ -s "$disk0/disk1/image" ]; then
@@ -365,14 +385,16 @@ else
   failures=$((failures + 1))
 fi
 
-# Cancellation during a stage 0 script before built-in runs: no S3 cleanup, no second disk.
+# Operator supersedes during a stage 0 script: parent recheck stops before sentinel or disk 2.
 reset_fixture
 set_requested disk1
 set_requested disk2
-patch_state DISK1_STAGE0_SCRIPTS cancel.sh
-write_script disk1 cancel.sh "show_state=\$(sed 's/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/' <<< \"\$show_state\")"
-expect_die cancel_in_stage0_script "completion marker" run_installs
-if [ ! -s "$work/s3-log" ] && ! grep -Fq 'begin_install disk2' "$work/calls-log" && [ ! -e "$work/active-disk" ]; then
+patch_state DISK1_STAGE0_SCRIPTS 'cancel.sh,99-sentinel.sh'
+write_script disk1 cancel.sh "sed -i 's/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/' '$work/show.state'"
+write_script disk1 99-sentinel.sh "touch '$work/sentinel-ran'"
+expect_rc cancel_in_stage0_script 0 run_installs
+if [ ! -s "$work/s3-log" ] && ! grep -Fq 'begin_install disk2' "$work/calls-log" &&
+  [ ! -e "$work/active-disk" ] && [ ! -e "$work/sentinel-ran" ]; then
   echo "PASS: cancel in stage0 script stops before disk2"
   pass=$((pass + 1))
 else
@@ -380,21 +402,33 @@ else
   failures=$((failures + 1))
 fi
 
-# Cancellation while install_builtin runs: newer request, no completion on disk 1.
+# Built-in child sees a superseded request: nonzero exit, sentinel and S3 cleanup do not run.
 reset_fixture
 set_requested disk1
+patch_state DISK1_STAGE0_SCRIPTS '50-builtin.sh,99-sentinel.sh'
+write_invoke_lib
+write_script disk1 50-builtin.sh "# shellcheck source=/dev/null
+. '$work/invoke-lib.sh'
+sed -i 's/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/' '$work/show.state'
+run_script_builtin"
+write_script disk1 99-sentinel.sh "touch '$work/sentinel-ran'"
+write_invoke_lib
+cat >> "$work/invoke-lib.sh" <<'CHILD_STUB'
+
 install_builtin() {
-  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" <<< "$show_state")
-  log_call "install_builtin $1"
-  exit 0
+  local target=$1
+  assert_install_request_unchanged "$target"
+  echo "install_builtin $target" >> "$work/child-calls"
+  printf 'from-script\n' > "$disk0/$target/image"
 }
-expect_rc cancel_during_builtin 0 run_installs
-if [ ! -s "$work/s3-log" ] && ! [ -e "$disk0/disk1/image" ] &&
+CHILD_STUB
+expect_die cancel_during_builtin_child "ended with status 1" run_installs
+if [ ! -s "$work/s3-log" ] && ! [ -e "$work/sentinel-ran" ] &&
   ! grep -Fq complete_install_request "$work/calls-log"; then
-  echo "PASS: cancel during builtin stops before completion"
+  echo "PASS: cancel during builtin child stops before completion"
   pass=$((pass + 1))
 else
-  echo "FAIL: cancel during builtin"
+  echo "FAIL: cancel during builtin child"
   echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
   failures=$((failures + 1))
 fi

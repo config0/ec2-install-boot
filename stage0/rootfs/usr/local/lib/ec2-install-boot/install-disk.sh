@@ -59,6 +59,9 @@ disk_install_requested() {
 # diskN names the disk being installed. Expected install markers come from preflight
 # state before the read. before_wipe=yes stops with a failure instead of exit 0.
 stop_install_on_supersession() {
+  if [ -n "${EIB_SCRIPT_BUILTIN:-}" ]; then
+    die "a newer request is in S3: stopping the built-in install"
+  fi
   say "a newer request is in S3: stopping the install"
   exit 0
 }
@@ -219,6 +222,8 @@ write_install_context() {
 # boot.sh --built-in runs as a separate process. Only the parent changes S3.
 run_script_builtin() {
   local target
+  export EIB_SCRIPT_BUILTIN=yes
+  trap 'unset EIB_SCRIPT_BUILTIN' RETURN
   [[ ${EIB_DISK:-} = [12] ]] || die "EIB_DISK must be 1 or 2"
   target=disk$EIB_DISK
   [ -f "$work/active-disk" ] && [ "$(< "$work/active-disk")" = "$target" ] ||
@@ -254,6 +259,7 @@ run_one_disk_install() {
         [ "$rc" = 75 ] && exit 75
         die "scripts/$name for $target ended with status $rc"
       fi
+      assert_install_request_unchanged "$target"
     done
   fi
   complete_os "$target" || die "install on $target did not finish: the completion marker is missing"
