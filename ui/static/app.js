@@ -121,15 +121,7 @@ function ask({ title, parts = [], ok, danger, reboot }) {
 
 /* ---------- the states of a machine, from what the API says ---------- */
 const GROUPS = { up: 'In stage 2', moving: 'Moving', parked: 'In stage 0', needs: 'Need you', off: 'Stopped' };
-const FILES = ['hold', 'local', 'install'];
 
-// filesOf: the files of an instance with the time of each. The list has them, and the page of one machine has flags.
-function filesOf(m) {
-  if (m.FILES) return m.FILES;
-  const files = {};
-  for (const f of FILES) if (m[f.toUpperCase()]) files[f] = m[f.toUpperCase() + '_SINCE'];
-  return files;
-}
 const errorsOf = m => [].concat(m.ERRORS || m.PROBLEM || []).filter(Boolean);
 const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
 const problemsOf = errorsOf;
@@ -172,25 +164,13 @@ function issueLines(m) {
   return kids.length ? kids : faint('none');
 }
 
-// silent: stage 0 left more than 10 minutes ago, and the SSM agent has not answered since.
-const silent = m => m.SSM !== null && Date.now() - Date.parse(m.NOW_SINCE) > 10 * 60 * 1000 && !(Date.parse(m.SSM_LAST_PING) >= Date.parse(m.NOW_SINCE));
-
 // rebooted is when this page last rebooted a machine, by id.
 const rebooted = {};
-
-// answered: stage 2 is up when the last SSM ping is more than 10 seconds later than the report and than the last reboot.
-// Without SSM there is the report alone.
-function answered(m) {
-  if (m.SSM === null) return true;
-  const ping = Date.parse(m.SSM_LAST_PING);
-  return ping > Date.parse(m.NOW_SINCE) + 10000 && ping > (rebooted[m.INSTANCE_ID] || 0) + 10000;
-}
 
 // EC2 shows a terminated instance for about an hour and then forgets it. Both are gone, and both have a folder to forget.
 const isGone = m => m.EC2_STATE === 'gone' || m.EC2_STATE === 'terminated';
 
 function stateOf(m) {
-  const files = filesOf(m);
   const errs = errorsOf(m);
   let s;
   if (m.EC2_STATE !== 'running') s = [isGone(m) ? 'Gone' : 'Stopped', 'off', null];
@@ -201,11 +181,6 @@ function stateOf(m) {
   else if (m.STATUS === 'runs') s = [(m.DISK1_INSTALL || m.DISK2_INSTALL) ? 'Installing' : 'Memory OS runs', 'moving', [20, 4]];
   else if (m.STATUS === 'stays') s = m.SYNC === 'needs a reboot' ? ['Moving', 'moving', [20, 4]] : ['Stays in memory OS', 'needs', [20, 4]];
   else if (m.SYNC === 'needs a reboot') s = ['Moving', 'moving', [9, 12]];
-  else if (m.NOW === 'stage 0 runs') s = [files.install ? 'Installing' : 'Stage 0 runs', 'moving', [20, 4]];
-  else if (m.NOW === 'left stage 0' || (m.NOW === 'has not reached stage 0 yet' && files.local)) {
-    s = answered(m) ? ['Stage 2', 'up', [31, 12]] : silent(m) ? ['No answer', 'needs', [31, 12]] : ['Moving', 'moving', [20, 4]];
-  } else if (m.NOW === 'has not reached stage 0 yet') s = ['Waiting for stage 0', 'moving', [9, 12]];
-  else if (m.NOW === 'stage 0 stays') s = files.hold ? ['Holding', 'parked', [20, 4]] : ['Stays in stage 0', 'needs', [20, 4]];
   else s = ['No status', 'parked', null];
   if (s[1] !== 'off' && errs.length) s[1] = 'needs';
   return { label: s[0], group: s[1], lamp: s[2] };
@@ -234,10 +209,7 @@ function pill(m) {
 }
 
 const label = m => m.NAME || m.INSTANCE_ID;
-const filePills = m => {
-  const names = Object.keys(filesOf(m));
-  return names.length ? names.map(f => h('span', { class: 'tag file' }, f)) : faint('none');
-};
+const filePills = m => requestPills(m);
 
 function bar(rows) {
   const count = {};
@@ -608,7 +580,7 @@ async function machinesPage(_, params) {
       h('h2', { id: 'h-need' }, needs.length === 1 ? '1 machine needs you' : needs.length + ' machines need you'),
       h('ul', { class: 'need' }, needs.map(m => h('li', {}, h('div', {}, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), ' ', h('span', { class: 'soft' }, stateOf(m).label),
         h('p', { class: 'lines' }, [...errorsOf(m), ...warningsOf(m)].join('\n') || (m.STATUS === 'stays' && !m.HOLD ? 'The memory OS stays, and hold is not set. Open the machine to read the status log.'
-          : m.NOW === 'stage 0 stays' ? 'Stage 0 stays, and no hold is set. Open the machine to read its report.' : (m.STATUS || m.NOW || 'Open the machine.')))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
+          : (m.STATUS || 'Open the machine.')))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
     tools,
     h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines of the bucket ' + $('#bucket-name').textContent),
       h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, h('label', { class: 'box' }, all, h('span', {}, 'Select all'))),
@@ -618,7 +590,31 @@ async function machinesPage(_, params) {
 
 /* ---------- Machine ---------- */
 let watching = null;
-const moving = m => m.NOW === 'stage 0 runs' || stateOf(m).label === 'Moving';
+const moving = m => stateOf(m).group === 'moving';
+const MACHINE_SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
+const disk2Active = m => m.DISK2_DEFINITION != null;
+
+function statusLogLines(m) {
+  const log = m.STATUS_LOG;
+  if (!log) return [];
+  return Array.isArray(log) ? log.map(String) : [];
+}
+
+function statusWatchKey(m) {
+  return [m.STATUS, m.STATUS_SINCE, m.STATUS_COMMIT, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT, m.HOLD, m.DISK1_INSTALL, m.DISK2_INSTALL].join('\n');
+}
+
+function nextBootSentence(m) {
+  if (m.HOLD) return 'The memory OS stays (hold).';
+  if (m.DISK1_INSTALL || m.DISK2_INSTALL) {
+    if (m.NEXTBOOT === 'disk1') return 'The memory OS installs, then boots disk 1.';
+    if (m.NEXTBOOT === 'disk2') return 'The memory OS installs, then boots disk 2.';
+    return 'The memory OS installs, then stays in the memory OS.';
+  }
+  if (m.REQUESTED_BOOT === 'disk1') return 'Boots disk 1.';
+  if (m.REQUESTED_BOOT === 'disk2') return 'Boots disk 2.';
+  return 'Stays in the memory OS.';
+}
 
 // actThenRoute does an action on machines of a list, and reads the page again. An answer that comes after the
 // operator has gone to another page does nothing there.
@@ -640,28 +636,28 @@ function stopWatch() {
 }
 
 // startWatch reads the machine again every 3 seconds, until it has settled or 5 minutes are over. It has
-// settled when it is not Moving, and its report has stayed the same for 2 reads.
+// settled when it is not moving and the status fields stayed the same for 2 reads.
 function startWatch(page, m) {
   stopWatch();
-  const w = { id: m.INSTANCE_ID, key: m.NOW + m.NOW_SINCE, same: 0, until: Date.now() + 5 * 60 * 1000, state: 'reading' };
+  const w = { id: m.INSTANCE_ID, key: statusWatchKey(m), same: 0, until: Date.now() + 5 * 60 * 1000, state: 'reading' };
   const id = w.id;
   w.timer = setInterval(async () => {
     try {
-      const m = await api('GET', 'instances/' + id);
+      const fresh = await api('GET', 'instances/' + id);
       if (watching !== w) return;
       read();
       let state = 'reading';
-      const key = m.NOW + m.NOW_SINCE;
+      const key = statusWatchKey(fresh);
       w.same = key === w.key ? w.same + 1 : 0;
       w.key = key;
-      if (stateOf(m).group !== 'moving' && w.same >= 2) {
+      if (stateOf(fresh).group !== 'moving' && w.same >= 2) {
         stopWatch();
         state = null;
       } else if (Date.now() > w.until) {
         stopWatch();
         state = 'gave up';
       }
-      paintMachine(page, m, state);
+      paintMachine(page, fresh, state);
     } catch (e) {
       if (watching !== w) return;
       stopWatch();
@@ -671,13 +667,6 @@ function startWatch(page, m) {
   watching = w;
   return w;
 }
-
-const WHAT = {
-  hold: 'Stage 0 stays in memory with SSM and touches no disk. It wins over the others.',
-  local: 'Boots the OS on disk 1, even when install is set.',
-  install: 'Stage 0 wipes disk 1 and installs both stages, then deletes this file.',
-};
-const UNDO = { hold: 'clear-hold', local: 'clear-local', install: 'clear-install' };
 
 async function machinePage(id) {
   stopWatch();
@@ -689,17 +678,27 @@ async function machinePage(id) {
     return { title: id, crumbs: [['Machines', '#/machines'], [id]], node: h('div', {}, h('h1', {}, id), errorNote(e),
       h('p', {}, actionButton({ class: 'btn', onclick: () => actThenRoute('forget', [{ INSTANCE_ID: id }], '#/machines') }, 'Forget it'))) };
   }
-  // The node and the form belong to this page alone.
-  const page = { node: h('div', { id: 'machine' }), form: valuesForm(m, await api('GET', 'definitions')) };
+  const page = { node: h('div', { id: 'machine' }) };
+  page.forms = valuesForms(m, await api('GET', 'definitions'), page);
   return { title: label(m), crumbs: [['Machines', '#/machines'], [label(m)]], node: page.node, after: () => {
     paintMachine(page, m, moving(m) ? startWatch(page, m).state : null);
   } };
+}
+
+async function refreshMachinePage(page, id) {
+  const mine = generation;
+  const fresh = await api('GET', 'instances/' + id);
+  if (mine !== generation) return;
+  read();
+  paintMachine(page, fresh, watching ? watching.state : null);
 }
 
 // actThenWatch does an action on the machine and reads it again. An answer that comes after the operator has gone to
 // another page draws nothing there and starts no watch.
 function actThenWatch(page, verb, m) {
   return exclusive(async () => {
+    if (verb === 'hold' && m.HOLD) return;
+    if (verb === 'clear-hold' && !m.HOLD) return;
     const mine = generation;
     const r = await act(verb, [m.INSTANCE_ID], [label(m)], m.EC2_STATE === 'running');
     if (!r || mine !== generation) return;
@@ -715,12 +714,12 @@ function actThenWatch(page, verb, m) {
     }
     if (mine !== generation) return;
     read();
-    paintMachine(page, fresh, r.done && (r.reboot || fresh.NOW === 'stage 0 runs') ? startWatch(page, fresh).state : null);
+    const watch = r.done && (r.reboot || moving(fresh));
+    paintMachine(page, fresh, watch ? startWatch(page, fresh).state : null);
   });
 }
 
 function paintMachine(page, m, watchState) {
-  const files = filesOf(m);
   const id = m.INSTANCE_ID;
   const problems = problemsOf(m);
   const button = (verb, text, cls = '', disabled = false) => actionButton({ class: 'btn ' + cls, disabled, onclick: () => actThenWatch(page, verb, m) }, text);
@@ -730,36 +729,47 @@ function paintMachine(page, m, watchState) {
       h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')) : null;
   const factRow = (fact, value, from) => h('tr', {}, h('td', { 'data-l': 'Fact' }, h('b', {}, fact)), h('td', { class: 'wide full', 'data-l': 'Value' }, value), h('td', { 'data-l': 'Told by' }, from));
   const state = stateOf(m);
-  const primary = files.hold ? 'clear-hold' : state.group === 'needs' || !running ? 'hold' : 'reboot';
+  const primary = m.HOLD ? 'clear-hold' : state.group === 'needs' || !running ? 'hold' : 'reboot';
   const action = (verb, text, disabled) => button(verb, text || (typeof VERBS[verb].ok === 'string' ? VERBS[verb].ok : VERBS[verb].title), verb === primary ? 'pri' : '', disabled);
 
-  const values = h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, 'The keys of the machine and the file that gives each'),
-    h('thead', {}, h('tr', {}, ['Key', 'Value', 'Comes from'].map(t => h('th', { scope: 'col' }, t)))),
-    h('tbody', {}, ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'].map(k => {
-      const order = m[k + '_ORDER'];
-      return h('tr', {}, h('th', { scope: 'row' }, k),
-        h('td', { 'data-l': 'Value' }, m[k] ? h('span', { class: 'mono' }, m[k]) : faint('not set'),
-          order ? h('ol', { class: 'soft', style: 'margin:4px 0 0 18px' }, order.split(',').map(s => h('li', {}, s))) : null),
-        h('td', { 'data-l': 'Comes from' }, m[k + '_FROM'] ? code(m[k + '_FROM']) : faint('no file')));
-    })));
+  const settingRow = (disk, key) => {
+    const p = `DISK${disk}_`;
+    const order = m[p + key + '_ORDER'];
+    const val = m[p + key];
+    return h('tr', {}, h('th', { scope: 'row' }, key),
+      h('td', { 'data-l': 'Value' }, val ? h('span', { class: 'mono' }, val) : faint('not set'),
+        order ? h('ol', { class: 'soft', style: 'margin:4px 0 0 18px' }, order.split(',').map(s => h('li', {}, s))) : null),
+      h('td', { 'data-l': 'Comes from' }, m[p + key + '_FROM'] ? code(m[p + key + '_FROM']) : faint('no file')));
+  };
 
-  const fileRow = f => h('tr', {}, h('td', { 'data-l': 'File' }, code(f)),
-    h('td', { 'data-l': 'Now' }, files[f] ? [h('span', { class: 'tag' }, 'set'), ' ', h('span', { class: 'soft' }, agoText(files[f]))] : faint('not set')),
-    h('td', { class: 'wide full', 'data-l': 'What it does' }, WHAT[f]),
-    h('td', { class: 'c-act' }, files[f] ? button(UNDO[f], 'Clear ' + f, 'sm') : null));
+  const diskSettingsTable = disk => h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, `Resolved settings on disk ${disk}`),
+    h('thead', {}, h('tr', {}, ['Key', 'Value', 'Comes from'].map(t => h('th', { scope: 'col' }, t)))),
+    h('tbody', {},
+      h('tr', {}, h('th', { scope: 'row' }, 'DEFINITION'),
+        h('td', { 'data-l': 'Value' }, m['DISK' + disk + '_DEFINITION'] ? link('#/definitions/' + m['DISK' + disk + '_DEFINITION'], m['DISK' + disk + '_DEFINITION']) : faint('not set')),
+        h('td', { 'data-l': 'Comes from' }, faint('lookup'))),
+      ...MACHINE_SETTING_KEYS.map(k => settingRow(disk, k))));
+
+  const requestRow = (file, set, since, about) => h('tr', {}, h('td', { 'data-l': 'File' }, code(file)),
+    h('td', { 'data-l': 'Now' }, set ? [h('span', { class: 'tag' }, 'set'), ' ', h('span', { class: 'soft' }, agoText(since))] : faint('not set')),
+    h('td', { class: 'wide full', 'data-l': 'What it does' }, about));
+
+  const defMeta = n => {
+    const def = m['DISK' + n + '_DEFINITION'];
+    return h('span', {}, `disk ${n} `, def ? link('#/definitions/' + def, def) : faint('no definition'));
+  };
 
   const top = [
     h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), pill(m)),
-      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id),
-        h('span', {}, 'Definition ', m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : 'not known'), h('span', {}, 'EC2: ' + m.EC2_STATE))),
+      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id), defMeta(1), disk2Active(m) ? defMeta(2) : null, h('span', {}, 'EC2: ' + m.EC2_STATE))),
       h('div', { class: 'btns' },
-        action(files.hold ? 'clear-hold' : 'hold'),
+        action(m.HOLD ? 'clear-hold' : 'hold'),
         action('boot', 'Boot'),
         action('reboot', 'Reboot', !running),
         button('install', 'Install', 'bad'))),
     banner,
-    problems.map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
-    m.WARNING ? note('warn', 'warn', h('span', { class: 'lines' }, m.WARNING)) : null,
+    errorsOf(m).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
+    warningsOf(m).map(w => note('warn', 'warn', h('span', { class: 'lines' }, w))),
   ];
 
   const sections = [
@@ -768,77 +778,100 @@ function paintMachine(page, m, watchState) {
       h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'What is known about ' + label(m)),
         h('thead', {}, h('tr', {}, ['Fact', 'Value', 'Told by'].map(t => h('th', { scope: 'col' }, t)))),
         h('tbody', {},
-          factRow('Report', m.STAGE0_COMMIT ? ['stage 0 commit ', code(m.STAGE0_COMMIT)] : 'none', 'Report'),
-          factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, answered ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
+          factRow('Status', m.STATUS ? [h('span', { class: 'mono' }, m.STATUS), m.STATUS_SINCE ? h('span', { class: 'soft' }, ' · ', agoText(m.STATUS_SINCE)) : null] : faint('none'), 'status'),
+          factRow('Status commit', m.STATUS_COMMIT ? code(m.STATUS_COMMIT) : 'unknown', 'status'),
+          factRow('Running boot', m.CURRENT_BOOT ? h('span', { class: 'mono' }, diskBootName(m.CURRENT_BOOT)) : faint('unknown'), 'status'),
+          factRow('Requested boot', h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0')), 'S3'),
+          factRow('Sync', m.SYNC || faint('unknown'), 'utility'),
+          factRow('Installed disk 1', m.DISK1 ? h('span', { class: 'mono', title: m.DISK1 }, shortImage(m.DISK1)) : faint(m.DISK1 === 'unknown' ? 'unknown' : 'none'), 'status'),
+          factRow('Installed disk 2', disk2Active(m) ? (m.DISK2 ? h('span', { class: 'mono', title: m.DISK2 }, shortImage(m.DISK2)) : faint(m.DISK2 === 'unknown' ? 'unknown' : 'none')) : faint('no disk 2'), 'status'),
+          factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, last ping ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
           factRow('Instance', m.EC2_STATE, 'EC2'),
-          factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so it uses default', 'EC2')))),
-    h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), h('p', {}, m.NEXT_BOOT)),
-    h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Values'),
-      h('p', {}, 'The machine looks up each key on its own. The first file that has the key gives it.'), values, page.form),
-    h('section', { class: 'sec', id: 's-files' }, h('h2', {}, 'Files in S3'),
-      h('p', {}, code(`instances/${id}/`), ' The order is always hold, local, install.'),
-      h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Control files of ' + label(m)),
-        h('thead', {}, h('tr', {}, ['File', 'Now', 'What it does'].map(t => h('th', { scope: 'col' }, t)), h('td'))), h('tbody', {}, FILES.map(fileRow)))),
+          factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so default applies', 'EC2')))),
+    h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), h('p', {}, nextBootSentence(m))),
+    h('section', { class: 'sec', id: 's-request' }, h('h2', {}, 'Request in S3'),
+      h('p', {}, code(`instances/${id}/`), ' Hold wins. Boot and install files must match one of the valid states.'),
+      h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Request files of ' + label(m)),
+        h('thead', {}, h('tr', {}, ['File', 'Now', 'What it does'].map(t => h('th', { scope: 'col' }, t)))),
+        h('tbody', {},
+          requestRow('hold', m.HOLD, m.HOLD_SINCE, 'Stay in the memory OS on the next boot. Wins over everything.'),
+          requestRow('disk1/install', m.DISK1_INSTALL, m.DISK1_INSTALL_SINCE, 'Wipe disk 1 and install stage 1 and stage 2 there.'),
+          disk2Active(m) ? requestRow('disk2/install', m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, 'Wipe disk 2 and install stage 1 and stage 2 there.') : null,
+          m.NEXTBOOT ? requestRow(m.NEXTBOOT === 'disk2' ? 'disk2/nextboot' : 'disk1/nextboot', true, null, 'Boot this disk after every selected install finishes.') : null))),
+    h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Disk settings'),
+      h('p', {}, 'Each disk looks up keys in its own file, then the definition it names, then the group tag, then ', code('default'), '.'),
+      h('h3', {}, 'Disk 1'), diskSettingsTable(1), page.forms[0],
+      disk2Active(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), page.forms[1]) : null),
   ];
-  const menu = sectionMenu([['s-now', 'Now'], ['s-next', 'Next boot'], ['s-values', 'Values'], ['s-files', 'Files in S3']]);
+  const menu = sectionMenu([['s-now', 'Now'], ['s-next', 'Next boot'], ['s-request', 'Request'], ['s-values', 'Disk settings']]);
   page.node.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
 }
 
-// Stage 0 puts the reason just before its closing line on a failed boot.
 function report(m, state) {
-  const last = m.REPORT.at(-1);
-  let reason = last;
+  const lines = statusLogLines(m);
+  const last = lines.at(-1);
+  let reason = null;
   if (state.group === 'off') reason = 'EC2: ' + m.EC2_STATE;
-  else if (state.label === 'No answer') reason = 'SSM: ' + (m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : m.SSM);
-  else if (m.NOW === 'has not reached stage 0 yet') reason = null;
-  else if (m.NOW === 'stage 0 stays' && /^(FAILED, staying|staying in stage 0\. A reboot)/.test(last)) reason = m.REPORT.at(-2) || last;
-  else if (m.NOW === 'left stage 0') reason = m.REPORT.find(line => line.startsWith('installed ')) || last;
-  const detail = ['left stage 0', 'has not reached stage 0 yet'].includes(m.NOW) ? m.NOW : '';
-  const when = m.NOW_SINCE ? agoText(m.NOW_SINCE) : '';
+  else if (m.STATUS === 'stays' && !m.HOLD && last && /staying in the memory OS|could not/i.test(last)) reason = lines.at(-2) || last;
+  else if (lines.length) {
+    const hit = lines.find(l => /stage2|stage 2|panic|installed|wipes|pull/i.test(l));
+    if (hit && (state.group === 'needs' || osUp(m) || state.group === 'up')) reason = hit;
+  }
+  const detail = [m.STATUS, m.STATUS_SINCE && agoText(m.STATUS_SINCE)].filter(Boolean).join(' · ');
   return h('div', { class: 'said' + (state.group === 'needs' ? ' is-needs' : '') },
     h('div', { class: 'title' }, h('strong', {}, state.label),
-      h('span', { class: 'soft' }, [detail, when].filter(Boolean).join(' · '))),
-    reason && (m.REPORT.length !== 1 || reason !== last) && h('p', {}, reason),
-    m.REPORT.length ? h('pre', { class: 'lines raw', 'aria-label': 'The report of stage 0' }, m.REPORT.join('\n')) : h('p', {}, 'The machine has written no report.'));
+      detail ? h('span', { class: 'soft mono' }, detail) : null),
+    reason && h('p', {}, reason),
+    lines.length ? h('pre', { class: 'lines raw', 'aria-label': 'Status log from the machine' }, lines.join('\n')) : h('p', {}, 'The machine has written no status yet.'));
 }
 
-// valuesForm is the form of the values of one machine. It sends the keys that changed, and an empty value removes a key.
-function valuesForm(m, definitions) {
-  const own = `instances/${m.INSTANCE_ID}/definition.env`;
-  const keys = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'];
+// valuesForms builds one editable form per OS disk. PUT sends only keys that changed for that disk.
+function valuesForms(m, definitions, page) {
+  return [1, 2].filter(d => d === 1 || disk2Active(m)).map(d => valuesForm(m, definitions, disk, page));
+}
+
+function valuesForm(m, definitions, disk, page) {
+  const own = `instances/${m.INSTANCE_ID}/disk${disk}/definition.env`;
+  const prefix = `DISK${disk}_`;
+  const keys = MACHINE_SETTING_KEYS;
   const first = {};
   const inputs = {};
+  const idOf = k => `own-${disk}-${k}`;
+  const resolved = k => m[prefix + k];
   const field = k => {
-    first[k] = m[k + '_FROM'] === own ? m[k] : '';
+    first[k] = m[prefix + k + '_FROM'] === own ? (m[prefix + k] || '') : '';
     const input = k === 'TRANSITION'
-      ? h('select', { id: 'own-' + k }, ['', 'switchroot', 'kexec'].map(v => h('option', { value: v, selected: v === first[k] }, v || 'as the definition says')))
-      : h('input', { id: 'own-' + k, class: 'mono', value: first[k], placeholder: m[k] || 'not set', autocomplete: 'off' });
+      ? h('select', { id: idOf(k) }, ['', 'switchroot', 'kexec'].map(v => h('option', { value: v, selected: v === first[k] }, v || 'as the definition says')))
+      : h('input', { id: idOf(k), class: 'mono', value: first[k], placeholder: resolved(k) || 'not set', autocomplete: 'off' });
     inputs[k] = input;
-    return h('div', { class: 'field' }, h('label', { for: 'own-' + k }, k), input);
+    return h('div', { class: 'field' }, h('label', { for: idOf(k) }, k), input);
   };
-  const def = h('select', { id: 'own-DEFINITION' }, h('option', { value: '' }, 'no change'), h('option', { value: '-' }, 'remove its own definition'),
-    definitions.map(d => h('option', {}, d)));
+  const def = h('select', { id: idOf('DEFINITION') },
+    h('option', { value: '' }, m[prefix + 'DEFINITION'] ? `no change (now ${m[prefix + 'DEFINITION']})` : 'no change'),
+    h('option', { value: '-' }, 'remove its own definition file'),
+    definitions.map(n => h('option', { value: n }, n)));
   const result = h('div');
   const save = async () => {
     const changed = {};
     for (const k of keys) if (inputs[k].value.trim() !== first[k]) changed[k] = inputs[k].value.trim();
-    if (def.value) changed.DEFINITION = def.value === '-' ? '' : def.value;
+    const defVal = def.value;
+    if (defVal) changed.DEFINITION = defVal === '-' ? '' : defVal;
     if (!Object.keys(changed).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
     const mine = generation;
     try {
-      const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], keys: changed });
+      const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], disk: String(disk), keys: changed });
       toast(r.output);
-      if (mine === generation) route();
+      if (mine === generation) await refreshMachinePage(page, m.INSTANCE_ID);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       result.replaceChildren(errorNote(e));
     }
   };
-  return h('details', { id: 's-own' }, h('summary', { class: 'btn' }, 'Change for this machine'),
+  return h('details', { id: 's-own-' + disk }, h('summary', { class: 'btn' }, 'Change disk ' + disk + ' settings'),
     h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); save(); } },
-      h('p', { class: 'soft' }, 'These win over the definition. Leave a field empty to use the value of the definition. Images count at the next install. The file is ', code(own), '.'),
-      h('div', { class: 'field' }, h('label', { for: 'own-DEFINITION' }, 'DEFINITION'), def), keys.map(field),
-      h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save the values of this machine')), result));
+      h('p', { class: 'soft' }, 'Values here override the looked-up definition. Leave a field empty to drop your override. Images apply at the next install. File: ', code(own), '.'),
+      h('div', { class: 'field' }, h('label', { for: idOf('DEFINITION') }, 'DEFINITION'), def), keys.map(field),
+      h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save disk ' + disk + ' settings')), result));
 }
 
 /* ---------- Definitions ---------- */
