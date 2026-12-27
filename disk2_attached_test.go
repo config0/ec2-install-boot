@@ -13,41 +13,42 @@ func TestInstanceDisk2AttachedVsDefinition(t *testing.T) {
 	w := newWorld(t)
 	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
 
-	w.Instances["i-att"] = fakeaws.New("web")
-	w.Instances["i-att"].Volumes = append(w.Instances["i-att"].Volumes, "/dev/sdc")
-	w.write("instances/i-att/disk2/definition.env", "DEFINITION=web\nTRANSITION=fly\nSTAGE2_IMAGE="+w.two+"\n")
-	w.write("instances/i-att/status", "2026-06-01T12:00:00Z abc starts\nBOOT=disk2\nDISK1=\nDISK2="+w.two+"\n")
+	const attached = "i-aa"
+	w.Instances[attached] = fakeaws.New("web")
+	w.Instances[attached].Volumes = append(w.Instances[attached].Volumes, "/dev/sdc")
+	w.write("instances/"+attached+"/disk2/definition.env", "DEFINITION=web\nSTAGE2_IMAGE="+w.two+"\n")
+	w.write("instances/"+attached+"/status", statusBody(starts, "disk2", "", w.two))
 
-	attached := w.show("i-att")
-	if attached["DISK2_ATTACHED"] != true {
-		t.Errorf("attached: DISK2_ATTACHED = %v", attached["DISK2_ATTACHED"])
-	}
-	if attached["DISK2_DEFINITION"] != "web" {
-		t.Errorf("attached: DISK2_DEFINITION = %v", attached["DISK2_DEFINITION"])
-	}
-	if attached["DISK2"] != w.two {
-		t.Errorf("attached: installed DISK2 = %v", attached["DISK2"])
-	}
-	if attached["DISK2_TRANSITION"] != "fly" {
-		t.Errorf("attached: TRANSITION from own file = %v", attached["DISK2_TRANSITION"])
-	}
-	if attached["DISK2_TRANSITION_FROM"] != "instances/i-att/disk2/definition.env" {
-		t.Errorf("attached: TRANSITION provenance = %v", attached["DISK2_TRANSITION_FROM"])
+	const attachedBroken = "i-ab"
+	w.Instances[attachedBroken] = fakeaws.New("web")
+	w.Instances[attachedBroken].Volumes = append(w.Instances[attachedBroken].Volumes, "/dev/sdc")
+	w.write("instances/"+attachedBroken+"/disk2/definition.env", "broken\n")
+	w.write("instances/"+attachedBroken+"/status", statusBody(starts, "disk2", "", w.two))
+
+	const detached = "i-dd"
+	w.Instances[detached] = fakeaws.New("web")
+	w.write("instances/"+detached+"/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-detached\n")
+
+	assertDisk2 := func(t *testing.T, row map[string]any, label string, wantAttached bool, wantDef any, wantImage any, wantKern string) {
+		t.Helper()
+		if row["DISK2_ATTACHED"] != wantAttached {
+			t.Errorf("%s: DISK2_ATTACHED = %v", label, row["DISK2_ATTACHED"])
+		}
+		if row["DISK2_DEFINITION"] != wantDef {
+			t.Errorf("%s: DISK2_DEFINITION = %v", label, row["DISK2_DEFINITION"])
+		}
+		if wantImage != nil && row["DISK2"] != wantImage {
+			t.Errorf("%s: DISK2 = %v", label, row["DISK2"])
+		}
+		if wantKern != "" && row["DISK2_KERNEL_OPTIONS"] != wantKern {
+			t.Errorf("%s: DISK2_KERNEL_OPTIONS = %v", label, row["DISK2_KERNEL_OPTIONS"])
+		}
 	}
 
-	w.Instances["i-det"] = fakeaws.New("web")
-	w.write("instances/i-det/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-detached\n")
-
-	detached := w.show("i-det")
-	if detached["DISK2_ATTACHED"] != false {
-		t.Errorf("detached: DISK2_ATTACHED = %v", detached["DISK2_ATTACHED"])
-	}
-	if detached["DISK2_DEFINITION"] != "web" {
-		t.Errorf("detached: DISK2_DEFINITION = %v", detached["DISK2_DEFINITION"])
-	}
-	if detached["DISK2_KERNEL_OPTIONS"] != "on-detached" {
-		t.Errorf("detached: settings still from disk2 file = %v", detached["DISK2_KERNEL_OPTIONS"])
-	}
+	assertDisk2(t, w.show(attached), "show attached", true, "web", w.two, "")
+	assertDisk2(t, w.show(attachedBroken), "show attached broken file", true, nil, w.two, "")
+	detachedRow := w.show(detached)
+	assertDisk2(t, detachedRow, "show detached", false, "web", nil, "on-detached")
 
 	var list []map[string]any
 	w.json("instance list", &list)
@@ -55,14 +56,8 @@ func TestInstanceDisk2AttachedVsDefinition(t *testing.T) {
 	for _, row := range list {
 		byID[row["INSTANCE_ID"].(string)] = row
 	}
-	if byID["i-att"]["DISK2_ATTACHED"] != true || byID["i-att"]["DISK2_DEFINITION"] != "web" {
-		t.Errorf("list attached row: %v", byID["i-att"])
-	}
-	if byID["i-det"]["DISK2_ATTACHED"] != false || byID["i-det"]["DISK2_DEFINITION"] != "web" {
-		t.Errorf("list detached row: %v", byID["i-det"])
-	}
-	if byID["i-1"]["DISK2_ATTACHED"] != false || byID["i-1"]["DISK2_DEFINITION"] != nil {
-		t.Errorf("list default machine without disk 2: DISK2_ATTACHED=%v DISK2_DEFINITION=%v",
-			byID["i-1"]["DISK2_ATTACHED"], byID["i-1"]["DISK2_DEFINITION"])
-	}
+	assertDisk2(t, byID[attached], "list attached", true, "web", w.two, "")
+	assertDisk2(t, byID[attachedBroken], "list attached broken file", true, nil, w.two, "")
+	assertDisk2(t, byID[detached], "list detached", false, "web", nil, "on-detached")
+	assertDisk2(t, byID["i-1"], "list default machine", false, nil, nil, "")
 }
