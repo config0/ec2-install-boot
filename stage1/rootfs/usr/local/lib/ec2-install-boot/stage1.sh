@@ -1,4 +1,6 @@
 # Stage 1, sourced by boot.sh: a small memory OS of the target system, with the kernel of stage 2.
+# shellcheck source=/dev/null
+. "$lib/boot-disk.sh"
 # GRUB boots it while /stage0.true is missing on disk 0. It reads S3 and does one of two things:
 #   hold                  hand over to stage 0
 #   else local            boot stage 2. install is left in S3
@@ -10,6 +12,90 @@
 
 give_up() {
   hand_over ""
+}
+
+stage1_disk0_mounted=no
+
+stage1_mount_disk0() {
+  [ "$stage1_disk0_mounted" = yes ] && return 0
+  mkdir -p "$disk0" && mount LABEL=BOOT_CTRL "$disk0" || die "cannot mount disk 0"
+  stage1_disk0_mounted=yes
+}
+
+stage1_umount_disk0() {
+  [ "$stage1_disk0_mounted" = yes ] || return 0
+  umount "$disk0" || die "cannot unmount disk 0"
+  stage1_disk0_mounted=no
+}
+
+# stage1_my_disk <cmdline>: disk1 or disk2 from a whole-word eib.disk=1|2 token, no eval.
+stage1_my_disk() {
+  local word n=
+  local -a words
+  read -r -a words <<< "$1"
+  for word in "${words[@]}"; do
+    case $word in
+      eib.disk=[12])
+        [ -z "$n" ] || die "the kernel command line has more than one eib.disk="
+        n=${word#eib.disk=} ;;
+    esac
+  done
+  [ -n "$n" ] || die "the kernel command line has no eib.disk=1 or eib.disk=2"
+  printf 'disk%s' "$n"
+}
+
+stage1_reboot() {
+  trap - EXIT
+  stage1_umount_disk0
+  systemctl reboot
+  exit 0
+}
+
+# Recovery must work even if there is no room to save the reason for it.
+stage1_handover() {
+  local why=$1
+  trap - EXIT
+  umount -q "$root" 2> /dev/null || true
+  stage1_mount_disk0
+  point_grub disk0
+  if [ -n "$why" ]; then
+    printf '%s\n' "$why" > "$disk0/note" || say "cannot write the note on disk 0"
+  fi
+  say "handing over to stage 0${why:+ because $why}: rebooting"
+  stage1_reboot
+}
+
+# Stage 1 uses only the boot markers from self show. A hold always wins.
+stage1_action() {
+  local boot problem my
+  if [ "$(value HOLD)" = yes ]; then
+    say "hold is in S3"
+    stage1_handover ""
+  fi
+  problem=$(value PROBLEM)
+  if [ -n "$problem" ]; then
+    say "refusing the request: $problem"
+    stage1_handover ""
+  fi
+  boot=$(value BOOT)
+  case $boot in
+    disk0|"") stage1_handover "" ;;
+    disk1|disk2) ;;
+    *) die "unknown boot target $boot" ;;
+  esac
+  my=$(stage1_my_disk "$1") || die "cannot identify the OS disk from the kernel command line"
+  stage1_mount_disk0
+  if [ "$boot" != "$my" ]; then
+    if ! complete_os "$boot"; then
+      say "$boot has no complete OS on disk 0"
+      stage1_handover ""
+    fi
+    point_grub "$boot" || die "cannot point GRUB at $boot"
+    say "S3 asks for $boot: rebooting so GRUB starts stage 1 of $boot"
+    stage1_reboot
+  fi
+  complete_os "$my" || stage1_handover "$my has no complete OS on disk 0"
+  start_os "$my"
 }
 
 # Any other failure hands over with the last thing said as the reason.
