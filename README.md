@@ -592,6 +592,9 @@ Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACT
 | `GET /api/workflows/ID` | Advice text from `workflow ID` |
 | `GET /api/workflows/ID/watch` | One `workflow watch --once`. Body `{"code":N,"output":"..."}` where `0` done, `1` failed, `2` could not read, `3` not yet |
 
+Use `DISK2_ATTACHED` to tell whether EC2 sees disk 2. Settings can remain in S3 after the operator detaches
+the volume. A broken definition can also leave `DISK2_DEFINITION` empty while the volume is attached.
+
 **Instance settings and actions**
 
 `PUT /api/instances` body: `{"ids":["i-0abc123"],"disk":"1","keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. Omit
@@ -625,6 +628,9 @@ different content. Optional `If-Match` on put. `DELETE` removes an unused script
 `yes`, `disk` (`boot` and `deploy`), `boot` (`deploy` only, boot disk after install), `definition` (`setup` and `deploy`).
 Each POST is `workflow … --no-wait`. The output tells you to run `workflow watch`. The UI then calls watch once every
 three seconds until code is not `3`. `repair` does not take `yes`. `boot` requires `disk`.
+
+Omit optional `disk`, `boot` and `definition` fields to use the command defaults. The API rejects an empty string
+or JSON `null` for these fields. An empty string inside `keys` still removes a setting.
 
 ## The UI for a team
 

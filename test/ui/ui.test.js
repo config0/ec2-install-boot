@@ -552,7 +552,7 @@ async function waitForServer() {
       body.DISK2_ATTACHED = false;
       body.DISK2_DEFINITION = 'web';
     });
-    await open('#/machines/' + WEB1, 'web-01');
+    await page.reload();
     await page.locator('#s-workflows').waitFor();
     same(await wfDisk2Opts(), 0, 'disk 2 detached, definition kept: workflow hides disk 2');
     same(await disk2Settings(), 1, 'disk 2 detached, definition kept: disk 2 settings');
