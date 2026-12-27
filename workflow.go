@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // workflowSetupInput is what the operator passes to workflow setup.
@@ -26,10 +27,11 @@ type workflowDeployInput struct {
 	Yes  bool
 }
 
-// workflowPlan is the outcome of planning setup or boot before any S3 write or reboot.
+// workflowPlan is the outcome of planning a workflow before any S3 write or reboot.
 type workflowPlan struct {
 	Request          operatorRequest
-	ExpectedGoalDisk int // 0 memory OS, 1 or 2 installed OS when the workflow succeeds
+	ExpectedGoalDisk int  // 0 memory OS, 1 or 2 installed OS when the workflow succeeds
+	Repair           bool // workflow repair writes hold only; distinct from boot disk 0
 	ConfirmReasons   []string
 	Messages         []string
 	Refusal          string
@@ -229,5 +231,87 @@ func planWorkflowDeploy(ctx context.Context, m machine, in workflowDeployInput, 
 	}
 	plan.ConfirmReasons = deployWipeConfirmReasons(m, installDisk)
 	plan.confirm(m, in.Yes)
+	return plan
+}
+
+// operatorRequestFromFiles translates a request only after the validator has accepted it without hold.
+func operatorRequestFromFiles(files map[string]time.Time) operatorRequest {
+	var req operatorRequest
+	switch {
+	case filePresent(files, bootDisk2):
+		req.boot = 2
+	case filePresent(files, bootDisk1):
+		req.boot = 1
+	default:
+		req.boot = 0
+	}
+	if filePresent(files, "disk1/install") {
+		req.install |= 1
+	}
+	if filePresent(files, "disk2/install") {
+		req.install |= 2
+	}
+	if filePresent(files, "disk1/nextboot") {
+		req.nextboot = 1
+	}
+	if filePresent(files, "disk2/nextboot") {
+		req.nextboot = 2
+	}
+	return req
+}
+
+func (req operatorRequest) goalDisk() int {
+	if req.install != 0 {
+		return req.nextboot
+	}
+	return req.boot
+}
+
+func resumePendingInstallReason(req operatorRequest) string {
+	if req.install == 0 {
+		return ""
+	}
+	var disks []string
+	for _, disk := range []int{1, 2} {
+		if req.install&(1<<(disk-1)) != 0 {
+			disks = append(disks, fmt.Sprintf("disk %d", disk))
+		}
+	}
+	return fmt.Sprintf("a pending install would wipe %s at the next boot", strings.Join(disks, " and "))
+}
+
+// planWorkflowRepair plans hold on a running machine (section 11). It is never refused except when
+// the instance is not running, never asks for confirmation, and leaves other S3 markers as they are.
+func planWorkflowRepair(m machine) workflowPlan {
+	if why := workflowMustBeRunning(m); why != "" {
+		return workflowPlan{Refusal: why}
+	}
+	return workflowPlan{Repair: true, ExpectedGoalDisk: 0}
+}
+
+// planWorkflowResume removes hold if present and plans what the other files already ask (section 11).
+func planWorkflowResume(ctx context.Context, m machine, yes bool, validate workflowRequestValidator) workflowPlan {
+	if why := workflowMustBeRunning(m); why != "" {
+		return workflowPlan{Refusal: why}
+	}
+	preview := afterClearHold(m, true)
+	state, errs, warns, err := validate(ctx, preview)
+	if err != nil {
+		return workflowPlan{Refusal: err.Error()}
+	}
+	plan := workflowPlan{Messages: warns}
+	if state == 0 || len(errs) > 0 {
+		plan.Refusal = operatorRequestRefused(m.id, errs).Error()
+		return plan
+	}
+	req := operatorRequestFromFiles(preview.files)
+	plan.Request = req
+	plan.ExpectedGoalDisk = req.goalDisk()
+	if reason := resumePendingInstallReason(req); reason != "" {
+		plan.ConfirmReasons = append(plan.ConfirmReasons, reason)
+	}
+	if len(plan.ConfirmReasons) > 0 && !yes {
+		plan.Refusal = fmt.Sprintf("confirmation needed: %s", strings.Join(plan.ConfirmReasons, "; "))
+	}
 	return plan
 }

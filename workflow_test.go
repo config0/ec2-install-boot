@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -417,5 +418,238 @@ func TestPlanWorkflowDeployKnownEmptyBoot(t *testing.T) {
 	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 1, Boot: 2, Yes: true}, workflowTestAccount().evaluateOperator)
 	if !strings.Contains(plan.Refusal, "disk 2, which has no installed OS") || len(plan.ConfirmReasons) > 0 {
 		t.Fatalf("installing disk 1 cannot make an empty disk 2 bootable: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowRepairHeldInstall(t *testing.T) {
+	t.Parallel()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{
+		"hold":           time.Now(),
+		"boot/disk0":     time.Now(),
+		"disk1/install":  time.Now(),
+		"disk1/nextboot": time.Now(),
+	}
+	before := maps.Clone(m.files)
+	plan := planWorkflowRepair(m)
+	if plan.Refusal != "" || !plan.Repair || plan.ExpectedGoalDisk != 0 {
+		t.Fatalf("repair during held install: %+v", plan)
+	}
+	if plan.Request != (operatorRequest{}) || !maps.Equal(m.files, before) {
+		t.Fatalf("repair must only write hold, got %+v", plan)
+	}
+	if len(plan.ConfirmReasons) != 0 {
+		t.Fatalf("repair must not confirm: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowRepairBrokenRequest(t *testing.T) {
+	t.Parallel()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{"hold": time.Now(), "boot/disk1": time.Now(), bootDisk2: time.Now()}
+
+	plan := planWorkflowRepair(m)
+	if plan.Refusal != "" || !plan.Repair {
+		t.Fatalf("repair must not refuse broken bucket: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowRepairStopped(t *testing.T) {
+	t.Parallel()
+	m := testMachineRunning(t)
+	m.state = "stopped"
+	plan := planWorkflowRepair(m)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "start-instances") {
+		t.Fatalf("want start advice, got %q", plan.Refusal)
+	}
+}
+
+func TestPlanWorkflowResumeBootDisk1(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+	m.files = map[string]time.Time{"boot/disk1": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, false, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" || plan.ExpectedGoalDisk != 1 {
+		t.Fatalf("resume boot disk1: %+v", plan)
+	}
+	if plan.Request.boot != 1 || plan.Request.install != 0 {
+		t.Fatalf("request=%+v", plan.Request)
+	}
+}
+
+func TestPlanWorkflowResumeClearsHold(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk2", "a", "b")))
+	m.files = map[string]time.Time{"hold": time.Now(), "boot/disk2": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, false, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" || plan.ExpectedGoalDisk != 2 {
+		t.Fatalf("held resume: %+v", plan)
+	}
+	if _, ok := m.files["hold"]; !ok {
+		t.Fatal("resume planning must not mutate input files")
+	}
+}
+
+func TestPlanWorkflowResumeEmptyBoot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(runs, "disk0", "", ""))
+	m.files = map[string]time.Time{"disk1/install": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" || plan.Request.boot != 0 || plan.ExpectedGoalDisk != 0 {
+		t.Fatalf("empty boot is disk0: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumePendingInstallNeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{"hold": time.Now(), "boot/disk0": time.Now(), "disk1/install": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, false, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") {
+		t.Fatalf("held install resume needs yes: %+v", plan)
+	}
+	plan = planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" || plan.ExpectedGoalDisk != 0 {
+		t.Fatalf("with yes: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeBothInstallPartialRetry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(runs, "disk0", "a", "")))
+	m.files = map[string]time.Time{
+		"boot/disk0":     time.Now(),
+		"disk1/install":  time.Now(),
+		"disk2/install":  time.Now(),
+		"disk2/nextboot": time.Now(),
+	}
+
+	plan := planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("dual install resume: %s", plan.Refusal)
+	}
+	if plan.Request.install != 3 || plan.Request.nextboot != 2 || plan.ExpectedGoalDisk != 2 {
+		t.Fatalf("request=%+v goal=%d", plan.Request, plan.ExpectedGoalDisk)
+	}
+	// Disk 1 finished. Retrying disk 2 must not wipe disk 1 a second time.
+	delete(m.files, "disk1/install")
+	plan = planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" || plan.Request != (operatorRequest{install: 2, nextboot: 2}) {
+		t.Fatalf("partial retry: %+v", plan)
+	}
+	delete(m.files, "disk2/install")
+	m.files["disk1/install"] = time.Now()
+	plan = planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if !strings.Contains(plan.Refusal, "disk 2, which has no installed OS") {
+		t.Fatalf("cannot boot an empty disk 2 after installing only disk 1: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeKnownEmptyBootRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(runs, "disk0", "", ""))
+	m.files = map[string]time.Time{"boot/disk1": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "no installed OS") {
+		t.Fatalf("known empty boot must refuse even with yes: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeDisk2Absent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+	m.files = map[string]time.Time{"boot/disk2": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "/dev/sdc") {
+		t.Fatalf("absent disk2: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeInvalidE2(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := withStatus(testMachineRunning(t), statusBody(starts, "disk1", "img1", ""))
+	m.files = map[string]time.Time{"boot/disk1": time.Now(), "disk1/install": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "not allowed while") {
+		t.Fatalf("E2 must refuse: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeInvalidBothNextboot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{
+		"boot/disk0":     time.Now(),
+		"disk1/install":  time.Now(),
+		"disk1/nextboot": time.Now(),
+		"disk2/nextboot": time.Now(),
+	}
+
+	plan := planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "not allowed together") {
+		t.Fatalf("E3 must refuse: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeUnknownStatusWarning(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{"boot/disk1": time.Now()}
+
+	plan := planWorkflowResume(ctx, m, false, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("unknown status may resume with warning: %s", plan.Refusal)
+	}
+	found := false
+	for _, w := range plan.Messages {
+		if w == e4NoStatusWarn {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("want E4 warning, messages=%v", plan.Messages)
+	}
+}
+
+func TestPlanWorkflowResumeBrokenDiskYesNoOverride(t *testing.T) {
+	a := workflowTestAccount()
+	a.objects[ownDisk1] = object{data: []byte("bad line\n"), found: true}
+	m := testMachineRunning(t)
+	m.files = map[string]time.Time{"boot/disk0": time.Now(), "disk1/install": time.Now()}
+
+	plan := planWorkflowResume(context.Background(), m, true, a.evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, ownDisk1) {
+		t.Fatalf("broken settings must block resume even with --yes: %+v", plan)
+	}
+}
+
+func TestPlanWorkflowResumeInputImmutable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := testMachineRunning(t)
+	m.files["hold"] = time.Now()
+	m.files["boot/disk0"] = time.Now()
+	m.files["disk1/install"] = time.Now()
+	before := maps.Clone(m.files)
+	_ = planWorkflowResume(ctx, m, false, workflowTestAccount().evaluateOperator)
+	if !maps.Equal(before, m.files) {
+		t.Fatalf("files changed: before %v after %v", before, m.files)
 	}
 }
