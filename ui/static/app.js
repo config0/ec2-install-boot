@@ -127,6 +127,20 @@ const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
 const definitionProblems = doc => (doc.PROBLEM || '').split('; ').filter(Boolean);
 
 const definitionsOf = m => [m.DISK1_DEFINITION, m.DISK2_DEFINITION].filter(Boolean);
+const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
+const disk2OwnPath = m => `instances/${m.INSTANCE_ID}/disk2/definition.env`;
+const disk2SettingsFromOwnFile = m => SETTING_KEYS.some(k => m['DISK2_' + k + '_FROM'] === disk2OwnPath(m));
+// Physical OS 2 volume on EC2 (section 4). The API sets DISK2_ATTACHED from DescribeInstances.
+const disk2PhysicallyAttached = m => !!m.DISK2_ATTACHED;
+// Disk 2 counts when the volume is attached or instances/<id>/disk2/definition.env is in S3 (section 1). Retained settings without a volume are not a boot target.
+const disk2Participates = m => {
+  if (disk2PhysicallyAttached(m)) return true;
+  if (m.DISK2_INSTALL) return true;
+  if (m.DISK2 && m.DISK2 !== 'unknown') return true;
+  if (m.DISK2_DEFINITION != null) return true;
+  if (disk2SettingsFromOwnFile(m)) return true;
+  return SETTING_KEYS.some(k => m['DISK2_' + k] != null || m['DISK2_' + k + '_FROM']);
+};
 const diskBootName = b => ({ disk0: 'memory OS', disk1: 'disk 1', disk2: 'disk 2', unknown: 'unknown' }[b] || b || 'unknown');
 
 // osUp is true only when status says an OS runs and S3 matches it (section 8). starts alone is not enough.
@@ -145,7 +159,7 @@ function diskCell(m) {
     def ? link('#/definitions/' + def, def) : faint('no def'), ' · ',
     img && img !== 'unknown' ? h('span', { class: 'mono', title: img }, shortImage(img)) : faint(img === 'unknown' ? 'unknown' : 'none'));
   const rows = [line(1, m.DISK1_DEFINITION, m.DISK1)];
-  if (m.DISK2_DEFINITION != null || m.DISK2_INSTALL || (m.DISK2 && m.DISK2 !== 'unknown')) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2));
+  if (disk2Participates(m)) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2));
   return h('div', {}, ...rows);
 }
 
@@ -652,13 +666,13 @@ function workflowOkLabel(verb, opts) {
   return verb;
 }
 
-function readWorkflowFields(verb, disk2) {
+function readWorkflowFields(verb, disk2Available) {
   const opts = {};
   if (verb === 'deploy' || verb === 'boot') {
     const disk = $('#workflow-disk')?.value ?? '';
     if (verb === 'deploy' && disk !== '1' && disk !== '2') return { err: 'Choose disk 1 or disk 2 first.' };
     if (verb === 'boot' && !disk) return { err: 'Choose a boot target first.' };
-    if (disk === '2' && !disk2) return { err: 'Disk 2 is not attached on this machine.' };
+    if (disk === '2' && !disk2Available) return { err: 'Disk 2 is not attached on this machine.' };
     opts.disk = disk;
   }
   if (verb === 'setup' || verb === 'deploy') {
@@ -745,8 +759,7 @@ function startWorkflowWatch(page, id) {
 
 async function runWorkflow(page, m, verb) {
   return exclusive(async () => {
-    const disk2 = disk2Active(m);
-    const fields = readWorkflowFields(verb, disk2);
+    const fields = readWorkflowFields(verb, disk2PhysicallyAttached(m));
     if (fields.err) {
       toast(fields.err);
       return;
@@ -819,7 +832,8 @@ function workflowSection(m, definitions, page, diskOpts) {
   const diskSel = h('select', { id: 'workflow-disk', 'aria-label': 'Workflow disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
   const defSel = h('select', { id: 'workflow-definition', 'aria-label': 'Workflow definition' },
     h('option', { value: '' }, 'Use each disk lookup'), definitions.map(n => h('option', { value: n }, n)));
-  const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, WORKFLOW_BOOT_OPTS.map(o => h('option', { value: o.value }, o.text)));
+  const bootOpts = WORKFLOW_BOOT_OPTS.filter(o => o.value !== '2' || disk2PhysicallyAttached(m));
+  const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, bootOpts.map(o => h('option', { value: o.value }, o.text)));
   return h('section', { class: 'sec', id: 's-workflows' }, h('h2', {}, 'Workflows'),
     h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Setup wipes every attached OS disk. Deploy and boot use the disk selector. Definition applies to setup and deploy only.'),
     h('div', { class: 'stack' },
@@ -841,9 +855,6 @@ function workflowSection(m, definitions, page, diskOpts) {
 /* ---------- Machine ---------- */
 let watching = null;
 const moving = m => stateOf(m).group === 'moving';
-const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
-const disk2Active = m => m.DISK2_DEFINITION != null;
-
 function statusLogLines(m) {
   const log = m.STATUS_LOG;
   if (!log) return [];
@@ -866,7 +877,7 @@ function nextBootFacts(m) {
       line('Requested boot', h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0'))),
       line('Hold', m.HOLD ? h('span', {}, 'yes ', faint(agoText(m.HOLD_SINCE))) : faint('no')),
       install(1, m.DISK1_INSTALL),
-      disk2Active(m) ? install(2, m.DISK2_INSTALL) : null,
+      disk2Participates(m) ? install(2, m.DISK2_INSTALL) : null,
       line('Next boot after install', m.NEXTBOOT ? h('span', { class: 'mono' }, diskBootName(m.NEXTBOOT)) : faint('none')),
       line('Sync with status', sync),
       errs.length ? line('Bucket errors', h('span', { class: 'lines' }, errs.join('\n'))) : null));
@@ -1022,7 +1033,7 @@ function paintMachine(page, m, watchState) {
 
   const top = [
     h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), pill(m)),
-      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id), defMeta(1), disk2Active(m) ? defMeta(2) : null, h('span', {}, 'EC2: ' + m.EC2_STATE))),
+      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id), defMeta(1), disk2Participates(m) ? defMeta(2) : null, h('span', {}, 'EC2: ' + m.EC2_STATE))),
       h('div', { class: 'btns' },
         action(m.HOLD ? 'clear-hold' : 'hold'),
         action('boot', 'Boot'),
@@ -1045,7 +1056,7 @@ function paintMachine(page, m, watchState) {
           factRow('Requested boot', h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0')), 'S3'),
           factRow('Sync', m.SYNC || faint('unknown'), 'utility'),
           factRow('Installed disk 1', m.DISK1 ? h('span', { class: 'mono', title: m.DISK1 }, shortImage(m.DISK1)) : faint(m.DISK1 === 'unknown' ? 'unknown' : 'none'), 'status'),
-          factRow('Installed disk 2', disk2Active(m) ? (m.DISK2 ? h('span', { class: 'mono', title: m.DISK2 }, shortImage(m.DISK2)) : faint(m.DISK2 === 'unknown' ? 'unknown' : 'none')) : faint('no disk 2'), 'status'),
+          factRow('Installed disk 2', disk2Participates(m) ? (m.DISK2 ? h('span', { class: 'mono', title: m.DISK2 }, shortImage(m.DISK2)) : faint(m.DISK2 === 'unknown' ? 'unknown' : 'none')) : faint('no disk 2'), 'status'),
           factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, last ping ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
           factRow('Instance', m.EC2_STATE, 'EC2'),
           factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so default applies', 'EC2')))),
@@ -1054,7 +1065,7 @@ function paintMachine(page, m, watchState) {
       { value: '', text: 'Choose disk' },
       { value: '0', text: 'Memory OS' },
       { value: '1', text: 'Disk 1' },
-      ...(disk2Active(m) ? [{ value: '2', text: 'Disk 2' }] : []),
+      ...(disk2PhysicallyAttached(m) ? [{ value: '2', text: 'Disk 2' }] : []),
     ]) : null,
     h('section', { class: 'sec', id: 's-request' }, h('h2', {}, 'Request in S3'),
       h('p', {}, code(`instances/${id}/`), ' Hold wins. Boot and install files must match one of the valid states.'),
@@ -1063,12 +1074,12 @@ function paintMachine(page, m, watchState) {
         h('tbody', {},
           requestRow('hold', m.HOLD, m.HOLD_SINCE, 'Stay in the memory OS on the next boot. Wins over everything.'),
           requestRow('disk1/install', m.DISK1_INSTALL, m.DISK1_INSTALL_SINCE, 'Wipe disk 1 and install stage 1 and stage 2 there.'),
-          disk2Active(m) ? requestRow('disk2/install', m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, 'Wipe disk 2 and install stage 1 and stage 2 there.') : null,
+          disk2Participates(m) ? requestRow('disk2/install', m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, 'Wipe disk 2 and install stage 1 and stage 2 there.') : null,
           m.NEXTBOOT ? requestRow(m.NEXTBOOT === 'disk2' ? 'disk2/nextboot' : 'disk1/nextboot', true, null, 'Boot this disk after every selected install finishes.') : null))),
     h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Disk settings'),
       h('p', {}, 'Each disk looks up keys in its own file, then the definition it names, then the group tag, then ', code('default'), '.'),
       h('h3', {}, 'Disk 1'), diskSettingsTable(1), page.forms[0],
-      disk2Active(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), page.forms[1]) : null),
+      disk2Participates(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), page.forms[1]) : null),
   ];
   const menuItems = [['s-now', 'Now'], ['s-next', 'Next boot']];
   if (!isGone(m)) menuItems.push(['s-workflows', 'Workflows']);
@@ -1102,7 +1113,7 @@ function report(m, state) {
 // valuesForms builds one editable form per OS disk. PUT sends only keys that changed for that disk.
 function valuesForms(m, definitions, page) {
   page.formSync = [];
-  return [1, 2].filter(d => d === 1 || disk2Active(m)).map(d => valuesForm(m, definitions, d, page));
+  return [1, 2].filter(d => d === 1 || disk2Participates(m)).map(d => valuesForm(m, definitions, d, page));
 }
 
 function valuesForm(m, definitions, disk, page) {
