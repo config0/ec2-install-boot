@@ -663,17 +663,9 @@ function readWorkflowFields(verb, disk2) {
   return { opts };
 }
 
-function workflowBody(verb, opts, yes) {
-  const body = { yes: !!yes };
-  if (verb === 'boot' || verb === 'deploy') body.disk = opts.disk;
-  if ((verb === 'setup' || verb === 'deploy') && opts.definition) body.definition = opts.definition;
-  if (verb === 'deploy' && opts.boot) body.boot = opts.boot;
-  return body;
-}
-
 async function sendWorkflow(verb, id, opts, yes, who, mine) {
   try {
-    const r = await api('POST', 'workflows/' + id + '/' + verb, workflowBody(verb, opts, yes));
+    const r = await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes });
     if (mine !== generation) return { done: true };
     toast(r.output);
     setWorkflowOut(r.output);
@@ -704,16 +696,6 @@ function paintWorkflowWatch(data) {
   setWorkflowOut(data.output || '');
 }
 
-async function workflowWatchFetch(id) {
-  return await api('GET', 'workflows/' + id + '/watch');
-}
-
-async function workflowWatchOnce(id) {
-  const data = await workflowWatchFetch(id);
-  paintWorkflowWatch(data);
-  return data;
-}
-
 function startWorkflowWatch(page, id) {
   stopWorkflowWatch();
   stopWatch();
@@ -724,7 +706,7 @@ function startWorkflowWatch(page, id) {
     if (wfWatching !== w || generation !== w.gen) return;
     let data;
     try {
-      data = await workflowWatchFetch(id);
+      data = await api('GET', 'workflows/' + id + '/watch');
     } catch (e) {
       if (wfWatching !== w || generation !== w.gen) return;
       stopWorkflowWatch();
@@ -736,8 +718,14 @@ function startWorkflowWatch(page, id) {
       stopWorkflowWatch();
       if (generation === w.gen) {
         try {
-          await refreshMachinePage(page, id, true);
-        } catch { /* still show the last watch read below */ }
+          await refreshMachinePage(page, id);
+        } catch (e) {
+          if (generation !== w.gen) return;
+          stale = true;
+          lockActions();
+          page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'The workflow finished, but reading the machine again failed: ' + e.message + '\nThis page is old.\n'),
+            h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
+        }
         if (generation === w.gen) paintWorkflowWatch(data);
       }
       return;
@@ -748,24 +736,9 @@ function startWorkflowWatch(page, id) {
   tick();
 }
 
-function readWorkflowChoices() {
-  return {
-    disk: $('#workflow-disk')?.value ?? '',
-    definition: $('#workflow-definition')?.value ?? '',
-    boot: $('#workflow-boot')?.value ?? '',
-  };
-}
-
-function restoreWorkflowChoices(c) {
-  if (!c) return;
-  const set = (id, v) => { const el = $('#' + id); if (el && v != null && v !== '') el.value = v; };
-  set('workflow-disk', c.disk);
-  set('workflow-definition', c.definition);
-  set('workflow-boot', c.boot);
-}
-
 async function runWorkflow(page, m, verb) {
   return exclusive(async () => {
+    stopWorkflowWatch();
     stopWatch();
     const disk2 = disk2Active(m);
     const fields = readWorkflowFields(verb, disk2);
@@ -790,10 +763,11 @@ async function runWorkflow(page, m, verb) {
     const r = await sendWorkflow(verb, id, opts, false, who, mine);
     if (!r?.done || mine !== generation) return;
     try {
-      await refreshMachinePage(page, id, true);
+      await refreshMachinePage(page, id);
     } catch (e) {
       if (mine !== generation) return;
       stale = true;
+      lockActions();
       page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'The workflow was sent, but reading the machine again failed: ' + e.message + '\nThis page is old.\n'),
         h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
       return;
@@ -823,7 +797,9 @@ async function runWorkflowWatchManual(m) {
     stopWatch();
     const mine = generation;
     try {
-      await workflowWatchOnce(m.INSTANCE_ID);
+      const data = await api('GET', 'workflows/' + m.INSTANCE_ID + '/watch');
+      if (mine !== generation) return;
+      paintWorkflowWatch(data);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       if (mine !== generation) return;
@@ -862,7 +838,6 @@ function workflowSection(m, definitions, page, diskOpts) {
 let watching = null;
 const moving = m => stateOf(m).group === 'moving';
 const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
-const MACHINE_SETTING_KEYS = SETTING_KEYS;
 const disk2Active = m => m.DISK2_DEFINITION != null;
 
 function statusLogLines(m) {
@@ -964,15 +939,12 @@ async function machinePage(id) {
   } };
 }
 
-async function refreshMachinePage(page, id, keepWorkflowChoices) {
+async function refreshMachinePage(page, id) {
   const mine = generation;
-  const keep = keepWorkflowChoices && wfWatching?.id === id ? readWorkflowChoices() : null;
   const fresh = await api('GET', 'instances/' + id);
   if (mine !== generation) return;
   read();
-  page._wfKeep = keep;
   paintMachine(page, fresh, watching ? watching.state : null);
-  delete page._wfKeep;
 }
 
 // actThenWatch does an action on the machine and reads it again. An answer that comes after the operator has gone to
@@ -991,6 +963,7 @@ function actThenWatch(page, verb, m) {
     } catch (e) {
       if (mine !== generation) return;
       stale = true;
+      lockActions();
       page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, (r.done ? 'The action was done, but reading the machine again failed: ' : 'Reading the machine again failed: ') + e.message + '\nThis page is old.\n'),
         h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
       return;
@@ -1031,7 +1004,7 @@ function paintMachine(page, m, watchState) {
       h('tr', {}, h('th', { scope: 'row' }, 'DEFINITION'),
         h('td', { 'data-l': 'Value' }, m['DISK' + disk + '_DEFINITION'] ? link('#/definitions/' + m['DISK' + disk + '_DEFINITION'], m['DISK' + disk + '_DEFINITION']) : faint('not set')),
         h('td', { 'data-l': 'Comes from' }, faint('lookup'))),
-      ...MACHINE_SETTING_KEYS.map(k => settingRow(disk, k))));
+      ...SETTING_KEYS.map(k => settingRow(disk, k))));
 
   const requestRow = (file, set, since, about) => h('tr', {}, h('td', { 'data-l': 'File' }, code(file)),
     h('td', { 'data-l': 'Now' }, set ? [h('span', { class: 'tag' }, 'set'), ' ', h('span', { class: 'soft' }, agoText(since))] : faint('not set')),
@@ -1097,7 +1070,6 @@ function paintMachine(page, m, watchState) {
   menuItems.push(['s-request', 'Request'], ['s-values', 'Disk settings']);
   const menu = sectionMenu(menuItems);
   page.node.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
-  restoreWorkflowChoices(page._wfKeep);
 }
 
 function report(m, state) {
@@ -1127,7 +1099,7 @@ function valuesForms(m, definitions, page) {
 function valuesForm(m, definitions, disk, page) {
   const own = `instances/${m.INSTANCE_ID}/disk${disk}/definition.env`;
   const prefix = `DISK${disk}_`;
-  const keys = MACHINE_SETTING_KEYS;
+  const keys = SETTING_KEYS;
   const first = {};
   const inputs = {};
   const idOf = k => `own-${disk}-${k}`;
