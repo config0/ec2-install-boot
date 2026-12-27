@@ -407,3 +407,152 @@ func mixedPair(found map[string]setting) string {
 	return fmt.Sprintf("STAGE1_IMAGE comes from %s and STAGE2_IMAGE from %s: with switchroot stage 2 runs on the kernel of stage 1, "+
 		"so set both in one place, from the same build", one.from, two.from)
 }
+
+const diskImageUnknown = "unknown"
+
+// operatorView is what instance show and instance list print. evaluateOperator runs once per machine.
+type operatorView struct {
+	state             int
+	errs, warns       []string
+	sync              string
+	requestedBoot     string
+	currentBoot       string
+	disk1, disk2      string
+	disk1Install      bool
+	disk2Install      bool
+	disk1InstallSince time.Time
+	disk2InstallSince time.Time
+	nextboot          string
+	hold              bool
+	holdSince         time.Time
+	statusWord        string
+	statusSince       time.Time
+	statusCommit      string
+	statusLog         []string
+}
+
+func requestedBoot(m machine) string {
+	if _, ok := m.files["hold"]; ok {
+		return "disk0"
+	}
+	if _, ok := m.files[bootDisk1]; ok {
+		return "disk1"
+	}
+	if _, ok := m.files[bootDisk2]; ok {
+		return "disk2"
+	}
+	return "disk0"
+}
+
+// operatorSync implements section 8. Empty: status is not known.
+func operatorSync(m machine) string {
+	if m.status.word == "" {
+		return ""
+	}
+	statusAt := m.files["status"]
+	if requestedBoot(m) != m.status.boot {
+		return "needs a reboot"
+	}
+	for _, key := range []string{"hold", bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install"} {
+		if t, ok := m.files[key]; ok && !statusAt.IsZero() && t.After(statusAt) {
+			return "needs a reboot"
+		}
+	}
+	return "in sync"
+}
+
+func installedDiskImage(m machine, disk int) string {
+	if m.status.word == "" {
+		return diskImageUnknown
+	}
+	if disk == 1 {
+		return m.status.disk1
+	}
+	return m.status.disk2
+}
+
+func pendingNextboot(m machine) string {
+	if _, ok := m.files["disk1/nextboot"]; ok {
+		return "disk1"
+	}
+	if _, ok := m.files["disk2/nextboot"]; ok {
+		return "disk2"
+	}
+	return ""
+}
+
+func appendUnique(dst []string, items ...string) []string {
+	for _, item := range items {
+		if item == "" || slices.Contains(dst, item) {
+			continue
+		}
+		dst = append(dst, item)
+	}
+	return dst
+}
+
+func (a *account) operatorView(ctx context.Context, m machine) (operatorView, error) {
+	state, errs, warns, err := a.evaluateOperator(ctx, m)
+	if err != nil {
+		return operatorView{}, err
+	}
+	_, hold := m.files["hold"]
+	v := operatorView{
+		state:         state,
+		errs:          append([]string{}, errs...),
+		warns:         append([]string{}, warns...),
+		sync:          operatorSync(m),
+		requestedBoot: requestedBoot(m),
+		disk1:         installedDiskImage(m, 1),
+		disk2:         installedDiskImage(m, 2),
+		nextboot:      pendingNextboot(m),
+		hold:          hold,
+		holdSince:     m.files["hold"],
+		statusWord:    m.status.word,
+		statusCommit:  m.status.commit,
+		statusLog:     append([]string{}, m.status.lines...),
+	}
+	if m.status.word != "" {
+		v.currentBoot = m.status.boot
+		v.statusSince = m.files["status"]
+	} else {
+		v.currentBoot = diskImageUnknown
+	}
+	_, v.disk1Install = m.files["disk1/install"]
+	v.disk1InstallSince = m.files["disk1/install"]
+	_, v.disk2Install = m.files["disk2/install"]
+	v.disk2InstallSince = m.files["disk2/install"]
+	if m.known {
+		v.errs = appendUnique(v.errs, a.blind(m))
+	}
+	v.errs = appendUnique(v.errs, m.mistakes()...)
+	if w := mixedPair(m.found); w != "" {
+		v.warns = appendUnique(v.warns, w)
+	}
+	return v, nil
+}
+
+func (v operatorView) operatorFields(detail bool) record {
+	r := record{
+		{"SYNC", v.sync},
+		{"STATE", v.state},
+		{"STATUS", v.statusWord},
+		{"CURRENT_BOOT", v.currentBoot},
+		{"REQUESTED_BOOT", v.requestedBoot},
+		{"DISK1", v.disk1},
+		{"DISK2", v.disk2},
+		{"HOLD", v.hold},
+		{"DISK1_INSTALL", v.disk1Install},
+		{"DISK2_INSTALL", v.disk2Install},
+		{"NEXTBOOT", v.nextboot},
+	}
+	if detail {
+		r = append(r, field{"HOLD_SINCE", v.holdSince},
+			field{"DISK1_INSTALL_SINCE", v.disk1InstallSince},
+			field{"DISK2_INSTALL_SINCE", v.disk2InstallSince},
+			field{"STATUS_SINCE", v.statusSince},
+			field{"STATUS_COMMIT", v.statusCommit},
+			field{"STATUS_LOG", v.statusLog})
+	}
+	return r
+}

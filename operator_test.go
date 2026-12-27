@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -224,6 +226,53 @@ func TestEvaluateOperatorStaleHold(t *testing.T) {
 	state, errs, _, err = a.evaluateOperator(ctx, staleNoHold)
 	if err != nil || state != 1 || len(errs) == 0 {
 		t.Fatalf("hold file with stale m.hold=false: state=%d errs=%v err=%v", state, errs, err)
+	}
+}
+
+func TestOperatorShowListSync(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+
+	// Disk 2 in sync: status and boot/disk2 agree, nothing newer than status.
+	w.aged("instances/i-1/status", statusBody(starts, "disk2", "", "img2"), 2*time.Minute)
+	w.aged("instances/i-1/boot/disk2", "", 3*time.Minute)
+	r := w.show("i-1")
+	if r["SYNC"] != "in sync" || r["CURRENT_BOOT"] != "disk2" || r["DISK2"] != "img2" || r["REQUESTED_BOOT"] != "disk2" {
+		t.Fatalf("disk2 in sync: %v", r)
+	}
+
+	// Reissuing the same request must still require a fresh status.
+	w.aged("instances/i-1/boot/disk2", "", time.Minute)
+	var rows []map[string]any
+	w.json("instance list", &rows)
+	if len(rows) != 1 || rows[0]["SYNC"] != "needs a reboot" || w.show("i-1")["SYNC"] != "needs a reboot" {
+		t.Fatalf("reissued request: %v", rows)
+	}
+
+	// Changed request: status still on disk2, S3 asks for disk1.
+	if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/boot/disk2")); err != nil {
+		t.Fatal(err)
+	}
+	w.write("instances/i-1/boot/disk1", "")
+	r = w.show("i-1")
+	if r["SYNC"] != "needs a reboot" || r["REQUESTED_BOOT"] != "disk1" || r["CURRENT_BOOT"] != "disk2" {
+		t.Fatalf("changed request: %v", r)
+	}
+
+	// Hold targets disk0 while an OS runs on disk2.
+	w.write("instances/i-1/hold", "")
+	r = w.show("i-1")
+	if r["HOLD"] != true || r["REQUESTED_BOOT"] != "disk0" || r["SYNC"] != "needs a reboot" || r["STATE"].(float64) != 1 {
+		t.Fatalf("hold: %v", r)
+	}
+
+	// No status: installed images unknown, not empty.
+	if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/status")); err != nil {
+		t.Fatal(err)
+	}
+	r = w.show("i-1")
+	if r["DISK1"] != "unknown" || r["DISK2"] != "unknown" || r["CURRENT_BOOT"] != "unknown" || r["SYNC"] == "in sync" {
+		t.Fatalf("absent status: %v", r)
 	}
 }
 

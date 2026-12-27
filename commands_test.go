@@ -29,6 +29,13 @@ type world struct {
 
 const defaultFile = "definitions/default/definition.env"
 
+func strJSON(v any) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
 const ownDisk1 = "instances/i-1/disk1/definition.env"
 const ownDisk2 = "instances/i-1/disk2/definition.env"
 const ownRoot = "instances/i-1/definition.env"
@@ -373,7 +380,7 @@ func TestScript(t *testing.T) {
 	w.ok("instance set i-1 --stage2-scripts 10-disk.sh", "stage 0 runs 10-disk.sh, fix.sh, and stays when none of them calls the built-in flow. The flow boots stage 1")
 	show := w.ok("instance show i-1",
 		"STAGE0_SCRIPTS=fix.sh,10-disk.sh\nSTAGE0_SCRIPTS_FROM="+defaultFile+"\nSTAGE0_SCRIPTS_ORDER=10-disk.sh,fix.sh\n",
-		"STAGE2_SCRIPTS=10-disk.sh\nSTAGE2_SCRIPTS_FROM="+own+"\nSTAGE2_SCRIPTS_ORDER=10-disk.sh\n", "NEXT=scripts\n")
+		"STAGE2_SCRIPTS=10-disk.sh\nSTAGE2_SCRIPTS_FROM="+own+"\nSTAGE2_SCRIPTS_ORDER=10-disk.sh\n", "STATE=2\n")
 	if strings.Contains(show, "PROBLEM=scripts") {
 		t.Errorf("there is no problem:\n%s", show)
 	}
@@ -647,24 +654,25 @@ func TestInstanceListAndShow(t *testing.T) {
 	w.Instances["i-4"].State, w.Instances["i-4"].Ping = "stopped", time.Time{}
 	w.Instances["i-5"] = fakeaws.New("web")
 	w.Instances["i-5"].Tags["ec2-install-boot-bucket"] = "other"
-	w.aged("instances/i-1/install", "", 5*time.Minute)
-	w.aged("instances/i-1/report", "2026-01-01T00:00:00Z abc stays\nline 1\nline \x1b[31m2\n", time.Minute)
+	w.aged("instances/i-1/status", statusBody(stays, "disk0", w.two, ""), 10*time.Minute)
+	w.aged("instances/i-1/boot/disk0", "", 10*time.Minute)
+	w.aged("instances/i-1/disk1/install", "", 5*time.Minute)
 
 	var rows []map[string]any
 	w.json("instance list", &rows)
 	var got []string
 	for _, r := range rows {
-		got = append(got, fmt.Sprint(r["INSTANCE_ID"], " ", r["EC2_STATE"], " ", r["DEFINITION"], " ", r["NOW"], " ", r["SSM"]))
+		got = append(got, fmt.Sprint(r["INSTANCE_ID"], " ", r["EC2_STATE"], " ", r["DEFINITION"], " ", strJSON(r["SYNC"]), " ", strJSON(r["STATUS"]), " ", r["DISK1"], " ", r["SSM"]))
 	}
-	want := []string{"i-1 running web stage 0 stays Online", "i-2 running db unknown: no report Online",
-		"i-3 gone default unknown: no report not registered", "i-4 stopped web unknown: no report not registered"}
+	want := []string{"i-1 running web needs a reboot stays " + w.two + " Online", "i-2 running db   unknown Online",
+		"i-3 gone default   unknown not registered", "i-4 stopped web   unknown not registered"}
 	if !slices.Equal(got, want) {
 		t.Errorf("instance list is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if files := rows[0]["FILES"].(map[string]any); len(files) != 1 || files["install"] == nil {
-		t.Errorf("FILES of i-1 is %v", files)
+	if rows[0]["DISK1_INSTALL"] != true || rows[0]["SYNC"] != "needs a reboot" {
+		t.Errorf("i-1 list row is %v", rows[0])
 	}
-	w.ok("instance list", "INSTANCE_ID  NAME  EC2_STATE  DEFINITION", "install 5m")
+	w.ok("instance list", "INSTANCE_ID  NAME  EC2_STATE  DEFINITION", "DISK1_INSTALL")
 	if got := w.ok("instance list --definition web --ids"); got != "i-1\n" { // i-2 uses db, i-4 is stopped
 		t.Errorf("--definition web --ids is %q", got)
 	}
@@ -672,14 +680,16 @@ func TestInstanceListAndShow(t *testing.T) {
 	w.refused("instance list --definition wbe", "definitions/wbe/definition.env does not exist")
 
 	r := w.show("i-1")
-	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "NOW", "NOW_SINCE", "SSM", "SSM_LAST_PING", "HOLD", "HOLD_SINCE",
-		"LOCAL", "LOCAL_SINCE", "INSTALL", "INSTALL_SINCE", "DEFINITION", "STAGE0_SCRIPTS", "STAGE0_SCRIPTS_FROM", "STAGE0_SCRIPTS_ORDER",
-		"STAGE2_SCRIPTS", "STAGE2_SCRIPTS_FROM", "STAGE2_SCRIPTS_ORDER", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM", "STAGE2_IMAGE", "STAGE2_IMAGE_FROM", "TRANSITION", "TRANSITION_FROM", "KERNEL_OPTIONS", "KERNEL_OPTIONS_FROM", "PROBLEM", "WARNING", "NEXT", "NEXT_BOOT", "STAGE0_COMMIT", "REPORT"}
+	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
+		"REQUESTED_BOOT", "DISK1", "DISK2", "HOLD", "HOLD_SINCE", "DISK1_INSTALL", "DISK2_INSTALL", "DISK1_INSTALL_SINCE", "DISK2_INSTALL_SINCE",
+		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DEFINITION", "STAGE0_SCRIPTS", "STAGE0_SCRIPTS_FROM", "STAGE0_SCRIPTS_ORDER",
+		"STAGE2_SCRIPTS", "STAGE2_SCRIPTS_FROM", "STAGE2_SCRIPTS_ORDER", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM", "STAGE2_IMAGE", "STAGE2_IMAGE_FROM",
+		"TRANSITION", "TRANSITION_FROM", "KERNEL_OPTIONS", "KERNEL_OPTIONS_FROM", "ERRORS", "WARNINGS"}
 	if slices.Sort(names); !slices.Equal(slices.Sorted(maps.Keys(r)), names) {
 		t.Errorf("instance show has the fields %v", slices.Sorted(maps.Keys(r)))
 	}
-	if r["INSTALL"] != true || r["HOLD"] != false || r["HOLD_SINCE"] != "" || r["NEXT"] != "install" || r["STAGE0_COMMIT"] != "abc" ||
-		fmt.Sprintf("%q", r["REPORT"]) != `["line 1" "line [31m2"]` {
+	if r["DISK1_INSTALL"] != true || r["HOLD"] != false || r["SYNC"] != "needs a reboot" || r["DISK1"] != w.two ||
+		r["CURRENT_BOOT"] != "disk0" || r["REQUESTED_BOOT"] != "disk0" || r["STATE"].(float64) != 5.0 {
 		t.Errorf("instance show is %v", r)
 	}
 	w.refused("instance show i-99", "EC2 does not know i-99")
@@ -717,7 +727,7 @@ func TestPages(t *testing.T) {
 	w.json("instance list", &rows)
 	online := 0
 	for _, r := range rows {
-		if r["SSM"] == "Online" && r["FILES"].(map[string]any)["hold"] != nil {
+		if r["SSM"] == "Online" && r["HOLD"] == true {
 			online++
 		}
 	}
@@ -777,7 +787,7 @@ func TestCheck(t *testing.T) {
 	broken := defaultFile + " line 1 is not KEY=value"
 	w.refused("check", "ERROR "+defaultFile+": line 1 is not KEY=value")
 	w.ok("instance list", "i-1", broken)
-	w.ok("instance show i-2", "STAGE1_IMAGE=not read", "NEXT=stage0-fails", broken)
+	w.ok("instance show i-2", "STAGE1_IMAGE=not read", broken)
 	w.refused("instance install i-2 --yes", broken)
 	w.refused("definition set default --transition kexec", broken)
 

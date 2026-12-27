@@ -107,15 +107,12 @@ func instanceList(ctx context.Context, c *call) error {
 		if !m.known {
 			state = "gone"
 		}
-		files := map[string]time.Time{}
-		for _, name := range []string{"hold", "local", "install"} {
-			if t, ok := m.files[name]; ok {
-				files[name] = t
-			}
+		op, err := c.operatorView(ctx, m)
+		if err != nil {
+			return err
 		}
-		now, since := m.now()
-		rows = append(rows, append(record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", state}, {"DEFINITION", orNil(m.definition)},
-			{"FILES", files}, {"NOW", now}, {"NOW_SINCE", since}}, append(ssmFields(pings, m.id), field{"PROBLEM", c.problems(m)})...))
+		rows = append(rows, append(record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", state}, {"DEFINITION", orNil(m.definition)}},
+			append(op.operatorFields(false), append(ssmFields(pings, m.id), field{"ERRORS", op.errs}, field{"WARNINGS", op.warns})...)...))
 	}
 	if c.ids {
 		return nil
@@ -175,17 +172,16 @@ func instanceShow(ctx context.Context, c *call) error {
 	if err != nil {
 		log.Printf("SSM is not read, which needs the right ssm:DescribeInstanceInformation: %v", err)
 	}
-	now, since := m.now()
-	r := record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state}, {"GROUP_ID", m.group},
-		{"NOW", now}, {"NOW_SINCE", since}}
+	op, err := c.operatorView(ctx, m)
+	if err != nil {
+		return err
+	}
+	r := record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state}, {"GROUP_ID", m.group}}
 	r = append(r, ssmFields(pings, m.id)...)
-	r = append(r, field{"HOLD", m.hold}, field{"HOLD_SINCE", m.files["hold"]}, field{"LOCAL", m.local}, field{"LOCAL_SINCE", m.files["local"]},
-		field{"INSTALL", m.install}, field{"INSTALL_SINCE", m.files["install"]}, field{"DEFINITION", orNil(m.definition)})
+	r = append(r, op.operatorFields(true)...)
+	r = append(r, field{"DEFINITION", orNil(m.definition)})
 	r = append(r, m.fields()...)
-	word, sentence := m.next()
-	return c.print(append(r, field{"PROBLEM", strings.Join(c.problems(m), "; ")}, field{"WARNING", mixedPair(m.found)},
-		field{"NEXT", word}, field{"NEXT_BOOT", sentence},
-		field{"STAGE0_COMMIT", m.report.commit}, field{"REPORT", append([]string{}, m.report.lines...)}))
+	return c.print(append(r, field{"ERRORS", op.errs}, field{"WARNINGS", op.warns}))
 }
 
 func unknownInstance(id string) string {
