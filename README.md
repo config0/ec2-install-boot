@@ -611,6 +611,9 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
   instance reboot ID... [--yes]
   instance forget ID...
       Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.
+  workflow watch ID [--once]
+      Follow a machine that is on its way.
+      With --once, exit 0 done, 1 failed, 2 could not look, 3 not yet.
   version
       The commit this program was built from.
   ui [--listen 127.0.0.1:8484]

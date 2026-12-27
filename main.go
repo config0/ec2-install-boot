@@ -44,15 +44,30 @@ var run = func(args []string, out io.Writer) error {
 	return errors.New("usage: ec2-install-boot self show\n      ec2-install-boot self status runs|stays|starts [BOOT DISK1 DISK2]")
 }
 
+// cliExitCode maps one returned error to a process status. Instance-side unreachable errors stay 75.
+func cliExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var unreachable unreachableError
+	if errors.As(err, &unreachable) {
+		return exitUnreachable
+	}
+	var coded interface{ exitCode() int }
+	if errors.As(err, &coded) {
+		return coded.exitCode()
+	}
+	return 1
+}
+
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("ec2-install-boot: ")
 	if err := run(os.Args[1:], os.Stdout); err != nil {
-		log.Print(err)
-		if errors.As(err, new(unreachableError)) {
-			os.Exit(exitUnreachable)
+		if err.Error() != "" {
+			log.Print(err)
 		}
-		os.Exit(1)
+		os.Exit(cliExitCode(err))
 	}
 }
 

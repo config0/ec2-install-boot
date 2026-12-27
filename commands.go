@@ -58,6 +58,7 @@ func init() {
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
 		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
+		{"workflow watch", "ID [--once]", "Follow a machine that is on its way.\nWith --once, exit 0 done, 1 failed, 2 could not look, 3 not yet.", "once", workflowWatchCLI, nil},
 		{"version", "", "The commit this program was built from.", "", nil,
 			func(_ []string, out io.Writer) error { _, err := fmt.Fprintln(out, version); return err }},
 
@@ -170,6 +171,7 @@ type call struct {
 	args              []string
 	listen            string
 	json, yes, reboot bool
+	workflowOnce      bool
 	ids               bool
 	definition        string            // only the instances that use it
 	given             map[string]string // the keys to set
@@ -228,6 +230,8 @@ func dispatch(args []string, out io.Writer) error {
 			flags.BoolVar(&o.yes, "yes", false, "")
 		case "reboot":
 			flags.BoolVar(&o.reboot, "reboot", false, "")
+		case "once":
+			flags.BoolVar(&o.workflowOnce, "once", false, "")
 		case "ids":
 			flags.BoolVar(&o.ids, "ids", false, "")
 		case "definition-filter":
@@ -288,7 +292,8 @@ func dispatch(args []string, out io.Writer) error {
 		if flags.NArg() == 0 {
 			break
 		}
-		if arg := flags.Arg(0); !validID.MatchString(arg) || !slices.Contains(o.args, arg) { // an ID given twice is one instance
+		arg := flags.Arg(0)
+		if strings.HasPrefix(c.name, "workflow") || !validID.MatchString(arg) || !slices.Contains(o.args, arg) { // an ID given twice is one instance
 			o.args = append(o.args, arg)
 		}
 	}
@@ -306,10 +311,17 @@ func dispatch(args []string, out io.Writer) error {
 		return c.onInstance(o.args, out)
 	}
 	if bucketName == "" {
-		return errors.New("no bucket: use --bucket or EC2_INSTALL_BOOT_BUCKET")
+		err := errors.New("no bucket: use --bucket or EC2_INSTALL_BOOT_BUCKET")
+		if c.name == "workflow watch" && o.workflowOnce {
+			return workflowWatchExit{code: 2, err: err}
+		}
+		return err
 	}
 	for i, arg := range o.args {
 		noun, valid := strings.Fields(c.name)[0], validName
+		if noun == "workflow" && !validID.MatchString(arg) {
+			return fmt.Errorf("%q is not a valid instance ID", arg)
+		}
 		if noun == "instance" {
 			valid = validID
 		}
@@ -329,6 +341,9 @@ func dispatch(args []string, out io.Writer) error {
 	ctx := context.Background()
 	var err error
 	if o.account, err = openAccount(ctx, bucketName); err != nil {
+		if c.name == "workflow watch" && o.workflowOnce {
+			return workflowWatchExit{code: 2, err: err}
+		}
 		return err
 	}
 	if err := c.run(ctx, o); err != nil {
