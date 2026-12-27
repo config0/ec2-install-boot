@@ -32,7 +32,7 @@ type command struct {
 	onInstance func(args []string, out io.Writer) error
 }
 
-const keyArgs = "[--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]"
+const keyArgs = "[--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec] [--kernel-options LINE]"
 
 var commands []command
 

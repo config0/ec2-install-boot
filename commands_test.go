@@ -263,6 +263,61 @@ func TestDefinition(t *testing.T) {
 	}
 }
 
+func TestKernelOptions(t *testing.T) {
+	w := newWorld(t)
+	const web = "definitions/web/definition.env"
+	const own = "instances/i-1/definition.env"
+	opts := "isolcpus=2-7 nohz_full=2-7"
+	runArgv := func(want string, args ...string) string {
+		w.t.Helper()
+		all := args
+		var out strings.Builder
+		if err := run(all, &out); err != nil {
+			w.t.Fatalf("%v: %v\n%s", args, err, out.String())
+		}
+		if want != "" && !strings.Contains(out.String(), want) {
+			w.t.Fatalf("%v: output has no %q:\n%s", args, want, out.String())
+		}
+		return out.String()
+	}
+	w.ok("definition create web --stage2-image "+w.two, "web:")
+	runArgv("KERNEL_OPTIONS (not set) -> "+opts, "definition", "set", "web", "--kernel-options", opts)
+	if got := w.bucket()[web]; got != "STAGE2_IMAGE="+w.two+"\nKERNEL_OPTIONS="+opts+"\n" {
+		t.Errorf("%s is\n%s", web, got)
+	}
+	w.ok("definition set web --kernel-options=", "KERNEL_OPTIONS "+opts+" -> (not set)")
+	if strings.Contains(w.bucket()[web], "KERNEL_OPTIONS") {
+		t.Errorf("empty --kernel-options should remove the key: %s", w.bucket()[web])
+	}
+	for _, bad := range []string{`a"b`, `a$b`, `a\b`} {
+		before := w.bucket()
+		w.refused("definition set web --kernel-options="+bad, "KERNEL_OPTIONS must not")
+		if !maps.Equal(before, w.bucket()) {
+			t.Errorf("--kernel-options %q wrote to the bucket", bad)
+		}
+	}
+	before := w.bucket()
+	var out strings.Builder
+	if err := run([]string{"definition", "set", "web", "--kernel-options", "a\nb"}, &out); err == nil || !strings.Contains(fmt.Sprint(out.String(), err), "KERNEL_OPTIONS must not") {
+		t.Errorf("newline in kernel options: %v\n%s", err, out.String())
+	}
+	if !maps.Equal(before, w.bucket()) {
+		t.Errorf("newline in --kernel-options wrote to the bucket")
+	}
+
+	runArgv("", "definition", "set", "web", "--kernel-options", opts)
+	w.refused("instance set i-1 --kernel-options=x\"y", "KERNEL_OPTIONS must not")
+	runArgv("KERNEL_OPTIONS (not set) -> "+opts, "instance", "set", "i-1", "--kernel-options", opts)
+	show := w.ok("instance show i-1", "KERNEL_OPTIONS="+opts+"\nKERNEL_OPTIONS_FROM="+own)
+	if !strings.Contains(show, opts) {
+		t.Errorf("instance show:\n%s", show)
+	}
+	w.ok("instance set i-1 --kernel-options=", "KERNEL_OPTIONS "+opts+" -> (not set)")
+	if strings.Contains(w.bucket()[own], "KERNEL_OPTIONS") {
+		t.Errorf("instance file still has KERNEL_OPTIONS: %s", w.bucket()[own])
+	}
+}
+
 func TestScriptsOf(t *testing.T) {
 	for list, want := range map[string][]string{
 		"":                       nil,
@@ -585,7 +640,7 @@ func TestInstanceListAndShow(t *testing.T) {
 	r := w.show("i-1")
 	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "NOW", "NOW_SINCE", "SSM", "SSM_LAST_PING", "HOLD", "HOLD_SINCE",
 		"LOCAL", "LOCAL_SINCE", "INSTALL", "INSTALL_SINCE", "DEFINITION", "STAGE0_SCRIPTS", "STAGE0_SCRIPTS_FROM", "STAGE0_SCRIPTS_ORDER",
-		"STAGE2_SCRIPTS", "STAGE2_SCRIPTS_FROM", "STAGE2_SCRIPTS_ORDER", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM", "STAGE2_IMAGE", "STAGE2_IMAGE_FROM", "TRANSITION", "TRANSITION_FROM", "PROBLEM", "WARNING", "NEXT", "NEXT_BOOT", "STAGE0_COMMIT", "REPORT"}
+		"STAGE2_SCRIPTS", "STAGE2_SCRIPTS_FROM", "STAGE2_SCRIPTS_ORDER", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM", "STAGE2_IMAGE", "STAGE2_IMAGE_FROM", "TRANSITION", "TRANSITION_FROM", "KERNEL_OPTIONS", "KERNEL_OPTIONS_FROM", "PROBLEM", "WARNING", "NEXT", "NEXT_BOOT", "STAGE0_COMMIT", "REPORT"}
 	if slices.Sort(names); !slices.Equal(slices.Sorted(maps.Keys(r)), names) {
 		t.Errorf("instance show has the fields %v", slices.Sorted(maps.Keys(r)))
 	}

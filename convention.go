@@ -17,7 +17,10 @@ type reader interface {
 
 // keys are the keys of a definition.env file, in the order they are written. DEFINITION is only for
 // the file of an instance. The others are looked up, each on its own and as a whole: lists are not merged.
-var keys = []string{"DEFINITION", "STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION"}
+var keys = []string{"DEFINITION", "STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION", "KERNEL_OPTIONS"}
+
+// selfShowKeys are what resolve prints for the boot scripts until self show is disk-aware.
+var selfShowKeys = []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION"}
 
 // definition is the content of a definition.env file: the keys that have a value.
 type definition map[string]string
@@ -35,6 +38,11 @@ func (d definition) String() string {
 func definitionFile(name string) string   { return "definitions/" + name + "/definition.env" }
 func instanceFile(id, name string) string { return "instances/" + id + "/" + name }
 func scriptFile(name string) string       { return "scripts/" + name }
+
+// instanceDiskDefinitionFile is instances/<id>/disk<N>/definition.env for disk 1 or 2.
+func instanceDiskDefinitionFile(id string, disk int) string {
+	return fmt.Sprintf("instances/%s/disk%d/definition.env", id, disk)
+}
 
 const (
 	bootDisk0 = "boot/disk0"
@@ -193,6 +201,14 @@ func (m mistake) Error() string { return string(m) }
 
 func mistakef(format string, args ...any) error { return mistake(fmt.Sprintf(format, args...)) }
 
+// kernelOptionsOK refuses values that GRUB would read as shell syntax.
+func kernelOptionsOK(value string) error {
+	if strings.ContainsAny(value, "\"$\\\n\r") {
+		return mistakef("KERNEL_OPTIONS must not contain \", $, \\ or a line break")
+	}
+	return nil
+}
+
 // parseDefinition reads KEY=value lines of the file key as text. Blank lines and # comments are
 // skipped. An unknown key is ignored, and warn is told.
 func parseDefinition(key string, data []byte, warn func(string)) (definition, error) {
@@ -211,6 +227,11 @@ func parseDefinition(key string, data []byte, warn func(string)) (definition, er
 		case value == "":
 			delete(d, name)
 		default:
+			if name == "KERNEL_OPTIONS" {
+				if err := kernelOptionsOK(value); err != nil {
+					return d, mistakef("%s: %v", key, err)
+				}
+			}
 			d[name] = value
 		}
 	}
@@ -282,6 +303,16 @@ func filesOf(ctx context.Context, s reader, ownKey, group string) ([]file, error
 	return files, nil
 }
 
+// diskSettings is the lookup of one disk: instances/<id>/disk<N>/definition.env, then the definition it
+// names or else that of the group-id tag, then default.
+func diskSettings(ctx context.Context, s reader, id, group string, disk int) (map[string]setting, error) {
+	files, err := filesOf(ctx, s, instanceDiskDefinitionFile(id, disk), group)
+	if err != nil {
+		return nil, err
+	}
+	return settings(files), nil
+}
+
 // setting is the value of a key, and the file it comes from.
 type setting struct{ value, from string }
 
@@ -328,7 +359,7 @@ type resolved struct {
 func (r resolved) String() string {
 	yes := map[bool]string{true: "yes", false: "no"}
 	s := fmt.Sprintf("HOLD=%s\nLOCAL=%s\nINSTALL=%s\n", yes[r.hold], yes[r.local], yes[r.install])
-	for _, key := range keys[1:] {
+	for _, key := range selfShowKeys {
 		s += key + "=" + r.found[key].value + "\n"
 	}
 	return s + "PROBLEM=" + r.problem + "\n"

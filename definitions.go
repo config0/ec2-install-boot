@@ -72,6 +72,10 @@ func (c *call) checkKeys(ctx context.Context, given map[string]string) error {
 			} else if !found {
 				return fmt.Errorf("--%s: %s does not exist. ec2-install-boot definition list shows what there is", flagOf(key), definitionFile(value))
 			}
+		case "KERNEL_OPTIONS":
+			if err := kernelOptionsOK(value); err != nil {
+				return fmt.Errorf("--%s: %w", flagOf(key), err)
+			}
 		case "STAGE0_SCRIPTS", "STAGE2_SCRIPTS":
 			names, err := scriptsOf(value)
 			if err != nil {
@@ -182,12 +186,12 @@ func definitionSet(ctx context.Context, c *call) error {
 }
 
 func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) error) error {
+	if err := c.checkKeys(ctx, c.given); err != nil {
+		return err
+	}
 	e, err := c.edit(ctx, definitionFile(c.args[0]))
 	if err == nil {
 		err = refuse(e.old.found)
-	}
-	if err == nil {
-		err = c.checkKeys(ctx, c.given)
 	}
 	if err == nil {
 		err = c.put(ctx, e.key, []byte(e.d.String()), &e.old)
