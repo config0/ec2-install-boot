@@ -110,13 +110,24 @@ reports() {
   done
 }
 
+# QEMU has no EBS device names, so stage 0 identifies the second OS disk by label.
+# Keep it in this case's directory with the other temporary disks.
+attach_disk2() {
+  truncate -s 4G "$dir/os2"
+  mkfs.ext4 -q -L DISK2 -O ^orphan_file,^metadata_csum_seed "$dir/os2"
+}
+
 # bootindex: without it the BIOS boots the disk that answers first, and that is sometimes disk 1.
 boot() {  # boot [qemu option]...: start the instance. It keeps its disks from boot to boot.
+  local disk2_drive=()
+  if [ -f "$dir/os2" ]; then
+    disk2_drive=(-drive "file=$dir/os2,if=none,id=d2os,format=raw" -device nvme,drive=d2os,serial=os2)
+  fi
   : > "$log"
   qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -display none -no-reboot -serial "file:$log" \
     -drive "file=$dir/disk0,if=none,id=d0,format=raw" -device nvme,drive=d0,serial=disk0,bootindex=1 \
     -drive "file=$dir/disk1,if=none,id=d1,format=raw" -device nvme,drive=d1,serial=disk1 \
-    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 "$@" &
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 "${disk2_drive[@]}" "$@" &
   qemu=$!
 }
 
@@ -221,7 +232,7 @@ CMDS
 }
 
 stage0='Command line: BOOT_IMAGE=/stage0-vmlinuz'
-stage1='Command line: BOOT_IMAGE=/stage1-vmlinuz'
+stage1='Command line: BOOT_IMAGE=/disk[12]/stage1-vmlinuz'
 switched='switching root to stage 2 on disk 1'
 multi_user='Reached target .*Multi-User System'
 unreachable='cannot reach the metadata service, S3 or the registry: trying again in 10 seconds'
@@ -322,16 +333,25 @@ debugfs -R "dump /grub/grub.cfg $dir/grub.cfg" "$part" 2>/dev/null
 env="systemd.setenv=AWS_EC2_METADATA_SERVICE_ENDPOINT=http://10.0.2.2:$((9000 + n))"
 env+=" systemd.setenv=AWS_ENDPOINT_URL_S3=http://10.0.2.2:$((9000 + n))"
 [ "$1" != 17-unreachable ] || env+=" systemd.setenv=EC2_INSTALL_BOOT_RETRY_SECONDS=20"
-sed -i "s|kho=off|& $env|" "$dir/grub.cfg"
+sed -i "/^set common=/s|kho=off|& $env|" "$dir/grub.cfg"
 [ "$1" != 11-memory ] || sed -i 's|initrd /stage0-initrd.img|& /memwatch.img|' "$dir/grub.cfg"
-[ "$1" != 21-switch-refused ] || sed -i '/linux \/stage1-vmlinuz/s|$| rd.systemd.mask=ec2-install-boot-switch-root.target|' "$dir/grub.cfg"
+if [ "$1" = 21-switch-refused ]; then
+  sed -i '/linux \/disk[12]\/stage1-vmlinuz/s|$| rd.systemd.mask=ec2-install-boot-switch-root.target|' "$dir/grub.cfg"
+fi
 debugfs -w "$part" -f - > /dev/null 2>&1 <<CMDS
 rm /grub/grub.cfg
 write $dir/grub.cfg /grub/grub.cfg
 write /tmp/memwatch.img /memwatch.img
 CMDS
-[ "$(grep -c "linux.*$env" <<< "$(debugfs -R 'cat /grub/grub.cfg' "$part" 2>/dev/null)")" = 2 ] || fail "cannot edit grub.cfg"
-on_disk0 stage0.true && ! on_disk0 stage1-vmlinuz || fail "disk.raw must have the flag and no stage 1"
+grub_on_disk=$(debugfs -R 'cat /grub/grub.cfg' "$part" 2>/dev/null)
+grep '^set common=' <<< "$grub_on_disk" | grep -qF "kho=off $env" || fail "cannot edit the common GRUB options"
+[ "$(grep -cF "$env" <<< "$grub_on_disk")" = 1 ] || fail "fake endpoints must appear once"
+[ "$(grep -c '^[[:space:]]*linux .* \$common' <<< "$grub_on_disk")" = 3 ] || fail "all three kernels must use the fake endpoints"
+! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "disk.raw must have no GRUB boot markers"
+for d in disk1 disk2; do
+  files=$(debugfs -R "ls -p /$d" "$part" 2>/dev/null | cut -d/ -f6 | xargs)
+  [ "$files" = '. ..' ] || fail "disk.raw must have an empty /$d"
+done
 
 # data_disk <file> [mkfs.ext4 option]...: a 1 GB disk with an ext4 filesystem that holds the file /marker
 data_disk() {
