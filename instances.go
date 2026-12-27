@@ -293,9 +293,14 @@ func (c *call) reboot1by1(ctx context.Context, machines []machine, write func(ma
 	for i, m := range machines {
 		err := write(m)
 		if err == nil && c.reboot {
-			if err = c.account.reboot(ctx, false, m.id); err != nil && done == "install is set" {
-				err = fmt.Errorf("install is set and %s was NOT rebooted: its next reboot, whoever makes it, wipes disk 1. To cancel: "+
-					"ec2-install-boot instance clear-install %s\n%w", m.id, m.id, err)
+			if err = c.account.reboot(ctx, false, m.id); err != nil && strings.Contains(done, "install is set") {
+				if done == "install is set" {
+					err = fmt.Errorf("install is set and %s was NOT rebooted: its next reboot, whoever makes it, wipes disk 1. To cancel: "+
+						"ec2-install-boot instance clear-install %s\n%w", m.id, m.id, err)
+				} else {
+					err = fmt.Errorf("%s and %s was NOT rebooted: the next reboot, whoever makes it, starts the install. Run ec2-install-boot instance show %s\n%w",
+						done, m.id, m.id, err)
+				}
 			} else if err == nil {
 				c.say("%s: rebooted", m.label())
 			}
@@ -308,6 +313,20 @@ func (c *call) reboot1by1(ctx context.Context, machines []machine, write func(ma
 		}
 	}
 	return nil
+}
+
+func operatorRequestDone(req operatorRequest) string {
+	if req.install == 0 {
+		return bootMark(req.boot) + " is set"
+	}
+	var parts []string
+	if req.install&1 != 0 {
+		parts = append(parts, "disk 1 install is set")
+	}
+	if req.install&2 != 0 {
+		parts = append(parts, "disk 2 install is set")
+	}
+	return strings.Join(parts, ", ")
 }
 
 // riskier runs install, clear-hold, clear-local and reboot. Each can wipe a disk or stop a machine,
@@ -467,12 +486,24 @@ func instanceSet(ctx context.Context, c *call) error {
 
 // instanceBoot writes one boot target (section 2) and removes hold, install and nextboot it does not want.
 func instanceBoot(ctx context.Context, c *call) error {
-	req := operatorRequest{boot: c.disk}
+	return c.executeOperatorRequest(ctx, operatorRequest{boot: c.disk})
+}
+
+// instanceInstall writes boot/disk0 with install and nextboot (section 2). Flags are wired in a later change.
+func instanceInstall(ctx context.Context, c *call) error {
+	if c.installMask <= 0 || c.installMask > 3 {
+		return errors.New("nothing was written: no disk is selected for install")
+	}
+	return c.executeOperatorRequest(ctx, operatorRequest{boot: 0, install: c.installMask, nextboot: c.installNextboot})
+}
+
+// executeOperatorRequest validates every instance, then writes one complete S3 request per instance.
+func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) error {
 	machines, err := c.look(ctx, c.args)
 	if err != nil {
 		return fmt.Errorf("nothing was written: %w", err)
 	}
-	var refused []string
+	var refused, cautions []string
 	for _, m := range machines {
 		refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 		switch {
@@ -496,19 +527,100 @@ func instanceBoot(ctx context.Context, c *call) error {
 			refuse(strings.Join(errs, "; "))
 			continue
 		}
+		if req.install != 0 {
+			if err := c.checkSelectedInstallDisks(ctx, m, req.install, refuse); err != nil {
+				return fmt.Errorf("nothing was written: %w", err)
+			}
+			cautionsForInstall(m, req, func(why string) { cautions = append(cautions, m.label()+": "+why) })
+		}
 	}
 	if refused != nil {
 		return refusal{msg: "nothing was written:\n" + strings.Join(refused, "\n")}
 	}
-	done := bootMark(req.boot) + " is set"
+	if len(machines) > 1 && req.install != 0 {
+		cautions = append(cautions, fmt.Sprintf("this is for %d instances", len(machines)))
+	}
+	if cautions != nil && !c.yes {
+		var rows []record
+		for _, m := range machines {
+			rows = append(rows, record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state},
+				{"NEXT_BOOT", installNextSentence(req)}})
+		}
+		if err := c.printTable(rows); err != nil {
+			return err
+		}
+		return refusal{yes: true, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
+	}
+	done := operatorRequestDone(req)
 	return c.reboot1by1(ctx, machines, func(m machine) error {
 		out, err := c.writeOperatorRequest(ctx, m, req)
 		if err != nil {
 			return err
 		}
 		c.say("%s: %s. Requested boot: %s", out.label(), done, requestedBoot(out))
+		if req.install != 0 {
+			if nb := pendingNextboot(out); nb != "" {
+				c.say("%s: after the install boots %s", out.label(), nb)
+			} else {
+				c.say("%s: after the install stays in the memory OS", out.label())
+			}
+		}
 		return nil
 	}, done)
+}
+
+func (c *call) checkSelectedInstallDisks(ctx context.Context, m machine, mask int, refuse func(string)) error {
+	for _, disk := range []int{1, 2} {
+		if mask&(1<<(disk-1)) == 0 {
+			continue
+		}
+		ans, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		if err != nil {
+			return err
+		}
+		for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
+			if image := ans.found[key].value; image != "" && ans.broken == "" {
+				v := c.judge(ctx, image)
+				if v.missing != "" {
+					refuse(fmt.Sprintf("disk %d: %s", disk, v.missing))
+				} else if v.unchecked != "" {
+					c.say("%s: disk %d not checked: %s", m.label(), disk, v.unchecked)
+				}
+			}
+		}
+		if w := mixedPair(ans.found); w != "" {
+			c.say("%s: disk %d warning: %s", m.label(), disk, w)
+		}
+		s1, s2 := ans.found["STAGE1_IMAGE"], ans.found["STAGE2_IMAGE"]
+		lost := installedDiskImage(m, disk)
+		if lost != "" && lost != diskImageUnknown {
+			c.say("%s: disk %d wipes %s and installs stage 1 %s (%s) and stage 2 %s (%s)",
+				m.label(), disk, lost, s1.value, s1.from, s2.value, s2.from)
+		} else {
+			c.say("%s: disk %d installs stage 1 %s (%s) and stage 2 %s (%s)",
+				m.label(), disk, s1.value, s1.from, s2.value, s2.from)
+		}
+	}
+	return nil
+}
+
+func installNextSentence(req operatorRequest) string {
+	if req.nextboot == 0 {
+		return "the memory OS installs, then stays"
+	}
+	return fmt.Sprintf("the memory OS installs, then boots disk %d", req.nextboot)
+}
+
+func cautionsForInstall(m machine, req operatorRequest, caution func(string)) {
+	run := m.runningOSDisk()
+	for _, disk := range []int{1, 2} {
+		if req.install&(1<<(disk-1)) != 0 && run == disk {
+			caution(fmt.Sprintf("disk %d runs now, and the install wipes it", disk))
+		}
+	}
+	if req.nextboot == 0 && run != 0 {
+		caution("no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
+	}
 }
 
 // instanceForget deletes install first and hold last: if it stops in the middle, or the instance boots

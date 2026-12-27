@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -524,5 +526,134 @@ func TestOperatorWriteReadbackFail(t *testing.T) {
 				t.Fatalf("expected one write before readback, got %v", calls)
 			}
 		})
+	}
+}
+
+func operatorInstallCall(t *testing.T, ids []string, req operatorRequest, yes, reboot bool) error {
+	t.Helper()
+	ctx := context.Background()
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &call{
+		account: a,
+		out:     io.Discard,
+		args:    ids,
+		typed:   "ec2-install-boot test",
+		yes:     yes,
+		reboot:  reboot,
+	}
+	return c.executeOperatorRequest(ctx, req)
+}
+
+func TestOperatorInstallInactiveDiskNextboot(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	req := operatorRequest{boot: 0, install: 2, nextboot: 2}
+	if err := operatorInstallCall(t, []string{"i-1"}, req, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.bucket()["instances/i-1/disk2/install"]; !ok {
+		t.Fatal("disk2/install not written")
+	}
+	if _, ok := w.bucket()["instances/i-1/disk2/nextboot"]; !ok {
+		t.Fatal("disk2/nextboot not written")
+	}
+}
+
+func TestOperatorInstallBothDisks(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"))
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	req := operatorRequest{boot: 0, install: 3, nextboot: 1}
+	if err := operatorInstallCall(t, []string{"i-1"}, req, false, false); err != nil {
+		t.Fatal(err)
+	}
+	b := w.bucket()
+	for _, key := range []string{"instances/i-1/disk1/install", "instances/i-1/disk2/install", "instances/i-1/disk1/nextboot"} {
+		if _, ok := b[key]; !ok {
+			t.Fatalf("missing %s in %v", key, b)
+		}
+	}
+}
+
+func TestOperatorInstallNeedsYesWipeRunning(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	before := w.bucket()
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	err := operatorInstallCall(t, []string{"i-1"}, req, false, false)
+	if err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("want --yes refusal, err=%v", err)
+	}
+	if !maps.Equal(w.bucket(), before) {
+		t.Fatal("bucket changed without --yes")
+	}
+}
+
+func TestOperatorInstallNeedsYesNoNextbootWhileOSRuns(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", "img2"))
+	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	before := w.bucket()
+	req := operatorRequest{boot: 0, install: 2, nextboot: 0}
+	err := operatorInstallCall(t, []string{"i-1"}, req, false, false)
+	if err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("want --yes refusal, err=%v", err)
+	}
+	if !maps.Equal(w.bucket(), before) {
+		t.Fatal("bucket changed without --yes")
+	}
+}
+
+func TestOperatorInstallBatchBadDisk2BlocksAll(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-2"] = fakeaws.New("web")
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.Instances["i-2"].Volumes = append(w.Instances["i-2"].Volumes, "/dev/sdc")
+	for _, id := range []string{"i-1", "i-2"} {
+		w.write("instances/"+id+"/status", statusBody(runs, "disk0", "img1", ""))
+		w.write("instances/"+id+"/disk1/definition.env", "DEFINITION=default\n")
+	}
+	w.write("instances/i-2/disk2/definition.env", "STAGE2_IMAGE="+w.two+"x\n")
+	w.Calls()
+	before := w.bucket()
+	req := operatorRequest{boot: 0, install: 3, nextboot: 1}
+	err := operatorInstallCall(t, []string{"i-1", "i-2"}, req, true, true)
+	if err == nil || !strings.Contains(err.Error(), "i-2: disk 2: the registry does not give the image "+w.two+"x") || strings.Contains(err.Error(), "i-1:") {
+		t.Fatalf("want only i-2 refused for bad disk 2 image, got %v", err)
+	}
+	w.rebooted("batch with a bad image")
+	if after := w.bucket(); !maps.Equal(after, before) {
+		t.Fatalf("batch wrote anyway:\nbefore %v\nafter %v", before, after)
+	}
+}
+
+func TestOperatorInstallRefusedNoReboot(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	req := operatorRequest{boot: 0, install: 2, nextboot: 2}
+	err := operatorInstallCall(t, []string{"i-1"}, req, true, true)
+	if err == nil || !strings.Contains(err.Error(), "nothing was written") {
+		t.Fatalf("E6 refusal err=%v", err)
+	}
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "ec2:RebootInstances") {
+			t.Fatalf("rebooted on refusal: %v", w.Calls())
+		}
 	}
 }

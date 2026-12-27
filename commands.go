@@ -176,6 +176,8 @@ type call struct {
 	given             map[string]string // the keys to set
 	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
 	diskGiven         bool              // instance boot requires --disk; instance set uses disk only when this is set
+	installMask       int               // instance install: bitmask 1 disk 1, 2 disk 2 (not wired to flags yet)
+	installNextboot   int               // instance install: 0 memory OS, 1 or 2 boot that disk after install
 }
 
 var (

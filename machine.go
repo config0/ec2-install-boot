@@ -476,6 +476,21 @@ func installedDiskImage(m machine, disk int) string {
 	return m.status.disk2
 }
 
+// runningOSDisk is 1 or 2 when status says that OS is up (section 8). Else 0 for the memory OS or unknown.
+func (m machine) runningOSDisk() int {
+	if m.status.word != starts {
+		return 0
+	}
+	switch m.status.boot {
+	case "disk1":
+		return 1
+	case "disk2":
+		return 2
+	default:
+		return 0
+	}
+}
+
 func pendingNextboot(m machine) string {
 	if _, ok := m.files["disk1/nextboot"]; ok {
 		return "disk1"
