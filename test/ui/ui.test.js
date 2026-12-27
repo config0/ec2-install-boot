@@ -31,6 +31,31 @@ function same(got, want, what) {
   if (got !== want) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
 }
 
+async function instanceApi(id) {
+  const r = await fetch(BASE + 'api/instances/' + encodeURIComponent(id));
+  if (!r.ok) throw new Error(`instance ${id}: ${r.status}`);
+  return r.json();
+}
+
+function samePostBodies(got, want, what) {
+  same(got.length, want.length, what + ' length');
+  for (let i = 0; i < want.length; i++) {
+    const g = got[i];
+    const w = want[i];
+    same(JSON.stringify(g.ids), JSON.stringify(w.ids), what);
+    for (const k of Object.keys(w)) {
+      if (k === 'ids') continue;
+      same(g[k], w[k], `${what}[${i}].${k}`);
+    }
+  }
+}
+
+async function waitPostCount(arr, n, what) {
+  const end = Date.now() + SLOW;
+  while (arr.length < n && Date.now() < end) await new Promise(r => setTimeout(r, 50));
+  same(arr.length, n, what);
+}
+
 async function waitForServer() {
   for (let i = 0; i < 180; i++) {
     try {
@@ -100,7 +125,8 @@ async function waitForServer() {
     same(await page.locator('#rows tr').count(), 1, 'filter by state');
     await page.locator('.chip', { hasText: 'All' }).click();
     await page.check('#pending');
-    same(await page.locator('#rows tr').count(), 2, 'only with a pending file');
+    same(await page.locator('#rows tr').count(), 3, 'only with a pending request');
+    same((await page.locator('#rows tr .name').allInnerTexts()).sort().join('\n'), 'api-01\nweb-03\nweb-04', 'pending request machines');
     await page.uncheck('#pending');
     // A machine that a filter hides is not chosen any more
     await page.locator(`input[aria-label="Select web-01"]`).check();
@@ -132,8 +158,8 @@ async function waitForServer() {
     await page.locator('#script-body').waitFor();
     await shot('script');
     await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#s-own').waitFor();
-    same(await page.locator('#own-TRANSITION').isVisible(), false, 'machine form starts closed');
+    await page.locator('#s-own-1').waitFor();
+    same(await page.locator('#own-1-TRANSITION').isVisible(), false, 'disk 1 settings form starts closed');
     await page.locator('#s-values', { hasText: 'rocky:9-stage2' }).waitFor();
     await statusLog().waitFor();
     await page.locator('#machine pre.lines.raw', { hasText: 'install is done' }).waitFor();
@@ -152,16 +178,18 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
     await settled('OS 1', 'clear hold');
 
-    // A plain reboot asks first, names the machine, and reads again. The machine is Moving until it answers later
-    const logBeforeReboot = await statusLog().innerText();
+    // A plain reboot asks first, names the machine, and reads again until OS 1 is back
+    const showBeforeReboot = await instanceApi(WEB1);
+    const sinceBeforeReboot = showBeforeReboot.STATUS_SINCE;
+    const logAtReboot = await statusLog().innerText();
     await page.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.locator('li', { hasText: 'web-01' }).filter({ hasText: WEB1 }).waitFor();
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await machinePill('Moving').waitFor();
     await settled('OS 1', 'reboot');
-    const logAfterReboot = await statusLog().innerText();
-    same(logAfterReboot !== logBeforeReboot && /rebooting into disk1|nothing is pending/i.test(logAfterReboot), true, 'status log after reboot');
+    const showAfterReboot = await instanceApi(WEB1);
+    same(await statusLog().innerText(), logAtReboot, 'status log unchanged across reboot');
+    same(showAfterReboot.STATUS_SINCE !== sinceBeforeReboot, true, 'STATUS_SINCE changed after reboot');
 
     // Install of one machine: disk and boot are chosen first, and cancel sends nothing
     let sent = 0;
@@ -190,13 +218,24 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     same(sent, 0, 'requests after cancel');
     await page.waitForFunction(() => [...document.querySelectorAll('button[data-act]')].some(b => b.textContent === 'Install' && !b.disabled));
+    const dbPosts = [];
+    const recordDb = r => { if (r.method() === 'POST' && r.url().includes('/api/instances/install')) dbPosts.push(JSON.parse(r.postData())); };
+    page.on('request', recordDb);
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.locator('#action-disk').waitFor();
     same(await dialog.locator('#action-disk').inputValue(), '1', 'install defaults to disk 1');
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install and reboot' }).click();
+    await page.selectOption('#action-boot', '1');
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
+    await dialog.getByText('disk 1 runs now').waitFor();
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     await settled('OS 1', 'install');
+    samePostBodies(dbPosts, [
+      { ids: [DB1], reboot: true, yes: false, disk: '1', boot: '1' },
+      { ids: [DB1], reboot: true, yes: true, disk: '1', boot: '1' },
+    ], 'db-01 running reinstall');
     page.off('request', count);
+    page.off('request', recordDb);
 
     // Install of two machines: the API wants yes, and the dialog shows its sentences
     const posts = [];
@@ -220,8 +259,8 @@ async function waitForServer() {
     await dialog.getByText('--disk 1 --reboot --yes').waitFor();
     same(await dialog.locator('input[type=checkbox]').count(), 0, 'no box to tick in the second dialog');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
-    await page.waitForTimeout(1000);
-    same(JSON.stringify(posts), JSON.stringify([{ ids: [WEB1, WEB2], reboot: true, yes: false, disk: '1' }]), 'the requests of the cancelled batch');
+    await waitPostCount(posts, 1, 'the cancelled batch request');
+    samePostBodies(posts, [{ ids: [WEB1, WEB2], reboot: true, yes: false, disk: '1' }], 'the requests of the cancelled batch');
     // A separate run without a reboot: the same request, and then the same with yes
     posts.length = 0;
     await batch();
@@ -230,10 +269,11 @@ async function waitForServer() {
     await dialog.getByText('this is for 2 instances').waitFor();
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install' }).click();
     await page.locator('.toast', { hasText: WEB2 }).waitFor();
-    same(JSON.stringify(posts), JSON.stringify([
+    await waitPostCount(posts, 2, 'the accepted batch requests');
+    samePostBodies(posts, [
       { ids: [WEB1, WEB2], reboot: false, yes: false, disk: '1' },
       { ids: [WEB1, WEB2], reboot: false, yes: true, disk: '1' },
-    ]), 'the requests of the accepted batch');
+    ], 'the requests of the accepted batch');
     page.off('request', record);
     // Pending install is cleared with Boot to the memory OS, which cancels the queued wipe
     for (const id of [WEB1, WEB2]) {
@@ -246,7 +286,10 @@ async function waitForServer() {
       await dialog.locator('input[type=checkbox]').uncheck();
       await dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click();
       await page.locator('.toast').first().waitFor();
-      await machinePill('OS 1').waitFor({ timeout: SLOW });
+      const queued = await instanceApi(id);
+      same(queued.REQUESTED_BOOT, 'disk0', 'queued boot clears requested boot');
+      same(!!queued.DISK1_INSTALL, false, 'queued boot clears disk1 install');
+      same(!!queued.DISK2_INSTALL, false, 'queued boot clears disk2 install');
     }
     console.log('ok: install');
 
@@ -272,10 +315,11 @@ async function waitForServer() {
     });
     await page.getByRole('button', { name: 'Hold', exact: true }).click();
     await dialog.locator('input[type=checkbox]').uncheck();
+    const holdDone = page.waitForResponse(r => r.url().includes('/api/instances/hold') && r.ok());
     await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
     await page.evaluate(id => { location.hash = '#/machines/' + id; }, DB1);
     await page.locator('main h1', { hasText: 'db-01' }).waitFor();
-    await page.waitForTimeout(4000);
+    await holdDone;
     same(await page.locator('main h1').first().innerText(), 'db-01', 'the page of the machine that was opened last');
     same(await page.getByRole('button', { name: 'Clear hold' }).count(), 0, 'nothing of the other machine is drawn');
     slow = false;
@@ -325,6 +369,8 @@ async function waitForServer() {
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.locator('#action-disk').waitFor();
     await dialog.locator('input[type=checkbox]').uncheck();
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
+    await dialog.getByText('stays in the memory OS while an OS runs now').waitFor();
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
     await page.locator('#s-request', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor();
     same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install is still offered with install pending');
@@ -451,8 +497,10 @@ async function waitForServer() {
 
     // The machine that failed shows its report
     await open('#/machines/' + API1, 'api-01');
+    await page.locator('#s-now .mono', { hasText: 'stays' }).first().waitFor();
+    await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     await page.locator('.said p', { hasText: 'stage 1 could not boot stage 2' }).waitFor();
-    await page.locator('.said pre', { hasText: 'staying in stage 0' }).waitFor();
+    await page.locator('#machine pre.lines.raw', { hasText: 'staying in the memory OS' }).waitFor();
     same(await page.locator('.head .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
     console.log('ok: a failed machine');
   } catch (e) {
