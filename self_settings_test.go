@@ -233,6 +233,67 @@ func TestBootSettingsInvalidScriptList(t *testing.T) {
 	}
 }
 
+func TestBootSettingsInstallRejectsCLIFlagImages(t *testing.T) {
+	const id = "i-1"
+	def := "definitions/default/definition.env"
+	disk1 := "instances/i-1/disk1/definition.env"
+	disk2 := "instances/i-1/disk2/definition.env"
+
+	cases := []struct {
+		name      string
+		badKey    string
+		badDisk   int
+		badValue  string
+		otherDisk int
+	}{
+		{name: "disk2--help", badKey: "STAGE2_IMAGE", badDisk: 2, badValue: "--help", otherDisk: 1},
+		{name: "disk2-h", badKey: "STAGE2_IMAGE", badDisk: 2, badValue: "-h", otherDisk: 1},
+		{name: "disk1--help", badKey: "STAGE2_IMAGE", badDisk: 1, badValue: "--help", otherDisk: 2},
+		{name: "disk2-stage1-h", badKey: "STAGE1_IMAGE", badDisk: 2, badValue: "-h", otherDisk: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := fakeS3{
+				def:   "STAGE1_IMAGE=registry.example/one:1\nSTAGE2_IMAGE=registry.example/two:1\n",
+				disk1: "KERNEL_OPTIONS=ok\n",
+				disk2: "KERNEL_OPTIONS=ok\n",
+			}
+			badFile := disk2
+			if tc.badDisk == 1 {
+				badFile = disk1
+			}
+			store[badFile] = tc.badKey + "=" + tc.badValue + "\n"
+			req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
+			got, err := bootSettingsForRequest(t.Context(), store, id, "", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok := got.Disk1
+			bad := got.Disk2
+			if tc.otherDisk == 2 {
+				ok, bad = got.Disk2, got.Disk1
+			}
+			if ok.broken != "" {
+				t.Fatalf("valid disk must not be broken: %q", ok.broken)
+			}
+			if ok.found["STAGE1_IMAGE"].value != "registry.example/one:1" {
+				t.Fatalf("valid disk images: %+v", ok.found)
+			}
+			wantFile := badFile
+			if bad.broken == "" || !strings.Contains(bad.broken, wantFile) || !strings.Contains(bad.broken, tc.badKey) {
+				t.Fatalf("bad disk broken=%q want file %q and key %q", bad.broken, wantFile, tc.badKey)
+			}
+			if bad.found != nil {
+				t.Fatalf("bad disk must not export settings to the shell: %+v", bad.found)
+			}
+			body := formatTwoDiskSelfShow(req, got)
+			if strings.Contains(body, tc.badValue+"\n") && strings.Contains(body, tc.badKey+"="+tc.badValue) {
+				t.Fatalf("self show must not pass flag image to shell:\n%s", body)
+			}
+		})
+	}
+}
+
 func TestBootSettingsBootReadsOnlyDefinitions(t *testing.T) {
 	store := fakeS3{
 		"definitions/default/definition.env": "STAGE0_SCRIPTS=missing.sh\nKERNEL_OPTIONS=k",

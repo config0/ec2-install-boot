@@ -5,7 +5,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 func lookupInstallDisk(ctx context.Context, s reader, id, group string, disk int) (diskBootSettings, error) {
@@ -16,6 +19,29 @@ func lookupInstallDisk(ctx context.Context, s reader, id, group string, disk int
 	d := diskBootSettings{found: w.found, broken: sanitizeSelfOutput(strings.Join(w.mistakes(), "; "))}
 	if err := sortScripts(w.found); err != nil {
 		// lookupKeysAt already included the invalid list in the disk's mistakes.
+		d.found = nil
+	}
+	var imageMistakes []string
+	for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
+		s := w.found[key]
+		if s.value == "" {
+			continue
+		}
+		if strings.HasPrefix(s.value, "-") {
+			imageMistakes = append(imageMistakes, fmt.Sprintf("%s: %s is %q: looks like a command-line flag", s.from, key, s.value))
+			continue
+		}
+		if _, err := name.ParseReference(s.value); err != nil {
+			imageMistakes = append(imageMistakes, fmt.Sprintf("%s: %s is %q: %v", s.from, key, s.value, err))
+		}
+	}
+	if len(imageMistakes) > 0 {
+		extra := strings.Join(imageMistakes, "; ")
+		if d.broken != "" {
+			d.broken = sanitizeSelfOutput(d.broken + "; " + extra)
+		} else {
+			d.broken = sanitizeSelfOutput(extra)
+		}
 		d.found = nil
 	}
 	return d, nil
