@@ -12,7 +12,7 @@
 # The pair "local" is stage 1 of Ubuntu and the test image nokernel, both from the fake registry.
 set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
-all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-local 7-corrupt
+all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-blue-green 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
   19-scripts-install 20-no-data 21-switch-refused'
 
@@ -147,6 +147,9 @@ attach_disk2() {
 # bootindex: without it the BIOS boots the disk that answers first, and that is sometimes disk 1.
 boot() {  # boot [qemu option]...: start the instance. It keeps its disks from boot to boot.
   local disk2_drive=()
+  if [ -f "$dir/persistent" ]; then
+    set -- "$@" -drive "file=$dir/persistent,if=none,id=dp,format=raw" -device nvme,drive=dp,serial=persistent
+  fi
   if [ -f "$dir/os2" ]; then
     disk2_drive=(-drive "file=$dir/os2,if=none,id=d2os,format=raw" -device nvme,drive=d2os,serial=os2)
   fi
@@ -346,7 +349,7 @@ installs() {
   on_disk0 grub-disk2 && fail "disk 0 still has grub-disk2"
   ! on_disk0 stage0.true && ! on_disk0 stage1-vmlinuz || fail "disk 0 still has the old layout"
   expect_os_on_disk0 1
-  reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no NEXTBOOT=
+  reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no NEXTBOOT= "DISK1=$stage2_image" STATE=3
 }
 
 # to_stage2 [pattern]...: boot stage 1, which boots stage 2 by switch root, up to the probe.
@@ -538,30 +541,81 @@ case $1 in
     to_stage2
     echo "PASS: install --yes on a machine that runs Rocky Linux 10: stage 1 hands over, the memory OS installs both stages, it ends in Ubuntu"
     ;;
-  6-local)
+  6-blue-green)
+    # Blue-green: disk 1 Ubuntu, disk 2 Rocky Linux 10, PERSISTENT /data on every boot, workflow CLI.
+    data_disk "$dir/persistent" -L PERSISTENT
+    check_color() {
+      local cmdline
+      cmdline=" $(probe cmdline) "
+      [[ $cmdline = *" eib.disk=$1 "* && $cmdline = *" eib.test=$2 "* && $cmdline != *" eib.test=$3 "* ]] ||
+        fail "wrong kernel options for disk $1: $cmdline"
+      [ "$(probe data)" = "PERSISTENT the data" ] || fail "/data on disk $1 is '$(probe data)'"
+    }
+
     pair local
+    cli instance set "$id" --disk 1 --kernel-options eib.test=blue
     install_in_stage0
-    cli instance local "$id"
-    refuses "local is set, so nothing will be installed until" instance install "$id"
-    cli instance install "$id" --yes
-    to_stage2 "local is in S3, install is left there"
-    [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-    echo "PASS: local beside install: stage 1 boots stage 2, install stays in S3"
-    orders hold
-    hands_over "hold is in S3"
-    holds
-    echo "PASS: hold beside local and install: stage 1 hands over, stage 0 holds"
-    # local beats install in stage 0 too: stage 0 does not wipe disk 1, and boots stage 1.
-    # clear-hold --reboot is refused with install in S3: remove hold, then reboot with local.
-    cli instance clear-hold "$id" --yes
-    predicts stage2
-    orders local
+    to_stage2
+    check_color 1 blue green
+    sum_disk1=$(sha256sum < "$dir/disk1")
+    s2_disk1=$stage2_image
+
+    attach_disk2
+    s1_disk2=$registry/stage1-rocky10 s2_disk2=$ROCKY-10
+    cli instance set "$id" --disk 2 --stage1-image "$s1_disk2" --stage2-image "$s2_disk2" --kernel-options eib.test=green
+    rm -f "$switches/$id/rebooted"
+    cli workflow deploy "$id" --no-wait
+    shown=$(show)
+    check_fields "$shown" STATE=10 REQUESTED_BOOT=disk0 DISK1_INSTALL=no DISK2_INSTALL=yes NEXTBOOT=disk2 \
+      "SYNC=needs a reboot"
+    [ -e "$switches/$id/rebooted" ] || fail "workflow deploy did not ask EC2 for a reboot"
+    [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk2/nextboot" ] || fail "disk2 install is not in S3"
+    [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3"
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install must not be set"
+
+    hands_over
     boot
-    rebooted "$stage0" "local is in S3, install is left there and ignored: rebooting into stage 1"
+    rebooted "$stage0" "looking up $s1_disk2 and $s2_disk2 for disk2" \
+      "writing the stage 1 files of $s1_disk2 to disk2 on disk 0" \
+      "wrote the stage 1 files of $s1_disk2 to disk2 on disk 0" \
+      "installing $s2_disk2 on /dev/nvme" "installed $s2_disk2 on /dev/nvme" \
+      "finished install on disk2: $s2_disk2" "rebooting into stage 1 of disk2"
+    refuse "installing $s2_disk1"
+    reports runs STATE=4 CURRENT_BOOT=disk0 REQUESTED_BOOT=disk2 DISK2_INSTALL=no NEXTBOOT= "DISK1=$s2_disk1" "DISK2=$s2_disk2"
+    on_disk0 grub-disk2 && ! on_disk0 grub-disk1 || fail "GRUB did not select disk 2 alone"
+    stage2_image=$s2_disk2 expect_os_on_disk0 2
+
+    inject_probe 2
+    boot
+    expect 'Command line: BOOT_IMAGE=/disk2/stage1-vmlinuz' "booting stage 2, $s2_disk2, by switchroot" \
+      "$switched" "Welcome to .*Rocky Linux 10" "$multi_user" "PROBE done"
+    refuse "$stage0"
+    check_probe "Rocky Linux 10" net 2
+    check_color 2 green blue
+    reports starts CURRENT_BOOT=disk2 REQUESTED_BOOT=disk2 "DISK1=$s2_disk1" "DISK2=$s2_disk2"
+
+    rm -f "$switches/$id/rebooted"
+    cli workflow boot "$id" --disk 1 --no-wait
+    shown=$(show)
+    check_fields "$shown" STATE=3 REQUESTED_BOOT=disk1 DISK1_INSTALL=no DISK2_INSTALL=no "SYNC=needs a reboot"
+    [ -e "$switches/$id/rebooted" ] || fail "workflow boot did not ask EC2 for a reboot"
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
+    boot
+    rebooted 'Command line: BOOT_IMAGE=/disk2/stage1-vmlinuz' "S3 asks for disk1: rebooting so GRUB starts stage 1 of disk1"
+    refuse "$stage0"
     refuse "installing"
-    to_stage2 "local is in S3, install is left there"
-    [ -e "$s3/instances/$id/install" ] && [ -e "$s3/instances/$id/local" ] || fail "local or install was deleted"
-    echo "PASS: local and install in stage 0: no install, stage 1, stage 2"
+    on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB did not select disk 1 alone"
+    # Check before booting the read-write OS. Its own boot changes the filesystem.
+    [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during the disk 2 deployment"
+    expect_os_on_disk0 1
+    boot
+    expect 'Command line: BOOT_IMAGE=/disk1/stage1-vmlinuz' "booting stage 2, $s2_disk1, by switchroot" \
+      "$switched" "Welcome to .*Ubuntu" "$multi_user" "PROBE done"
+    refuse "$stage0"
+    check_probe Ubuntu net 1
+    check_color 1 blue green
+    reports starts CURRENT_BOOT=disk1 REQUESTED_BOOT=disk1 "DISK1=$s2_disk1" "DISK2=$s2_disk2"
+    echo "PASS: workflow deploy picks disk 2, installs only OS 2, boots it, then workflow boot rolls back to OS 1 without the memory OS or a reinstall"
     ;;
   7-corrupt)
     pair local
