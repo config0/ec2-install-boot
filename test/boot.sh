@@ -305,11 +305,15 @@ install_in_stage0() {
   installs
 }
 
-# reinstall: install on a machine that runs stage 2. Stage 1 hands over to stage 0.
+# reinstall: install on a machine that runs stage 2. Stage 1 points GRUB at the memory OS and reboots.
 reinstall() {
-  orders install
+  rm -f "$switches/$id/rebooted"
+  refuses "disk 1 runs now, and the install wipes it" instance install "$id" --disk 1 --boot 1 --reboot
+  [ ! -e "$switches/$id/rebooted" ] || fail "refused reinstall rebooted the instance"
+  predicts stage2
+  orders install --yes
   predicts install
-  hands_over "install is in S3"
+  hands_over
   boot
   installs
 }
@@ -346,21 +350,21 @@ to_stage2() {
   check_probe "$os" net
 }
 
-# hands_over <why>: boot stage 1, which creates the flag and reboots.
+# hands_over [line before handover]: boot stage 1, which points GRUB at the memory OS and reboots.
 hands_over() {
   boot
-  rebooted "$stage1" "$1" "handing over to stage 0: rebooting"
-  on_disk0 stage0.true || fail "no stage0.true on disk 0"
-  [ -z "$(flag)" ] || fail "stage0.true is not empty: $(flag)"
+  rebooted "$stage1" "$@" "handing over to stage 0: rebooting"
+  ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB still points at an OS after handover"
+  ! disk0_has note || fail "handover left /note on disk 0"
 }
 
-# holds: boot stage 0, which stays because of hold and touches no disk.
+# holds: boot the memory OS, which stays because of hold and touches no disk.
 holds() {
   predicts hold
   boot
-  expect "$stage0" "hold is in S3: staying in stage 0. No disk is touched" "Reached target multi-user.target"
+  expect "$stage0" "hold is in S3: staying in the memory OS without touching any disk" "Reached target multi-user.target"
   refuse "installing"
-  reports "stage 0 stays" "hold is in S3: staying in stage 0"
+  reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "hold is in S3: staying in the memory OS without touching any disk"
 }
 
 # stays <pattern>...: stage 0, which has just been booted, fails with these lines. They are in its report too.
@@ -472,15 +476,17 @@ case $1 in
     boot "${disk2[@]}"
     expect "$stage1" "copied the modules of the kernel" "$switched" "PROBE done"
     check_probe Ubuntu net
+    reports starts CURRENT_BOOT=disk1 REQUESTED_BOOT=disk1 "DISK1=$stage2_image"
     [ "$(probe data)" = "PERSISTENT the data" ] || fail "/data is '$(probe data)'"
     [[ "$(probe fstab)" = *"LABEL=PERSISTENT /data ext4 defaults,nofail 0 2;"* ]] || fail "fstab: $(probe fstab)"
     echo "PASS: a stage 2 without modules of its own gets those of stage 1, and mounts the PERSISTENT filesystem on /data"
     orders reboot
     boot "${disk2[@]}"
-    expect "$stage1" "nothing is pending in S3: booting stage 2" "$switched" "PROBE done"
+    expect "$stage1" "booting stage 2, $stage2_image, by switchroot" "$switched" "PROBE done"
     refuse "$stage0"
     refuse "copied the modules"
     check_probe Ubuntu net
+    reports starts CURRENT_BOOT=disk1 REQUESTED_BOOT=disk1 "DISK1=$stage2_image"
     [ "$(probe data)" = "PERSISTENT the data" ] || fail "/data is '$(probe data)'"
     echo "PASS: the reboot of an installed machine: stage 1, then stage 2. Stage 0 never runs. /data keeps its file"
     ;;
@@ -489,22 +495,26 @@ case $1 in
     install_in_stage0
     to_stage2
     orders hold
-    reports "has not reached stage 0 yet"
     predicts hold
+    shown=$(show)
+    check_fields "$shown" HOLD=yes "SYNC=needs a reboot"
     sum1=$(sha256sum < "$dir/disk1")
     hands_over "hold is in S3"
+    sum0=$(sha256sum < "$dir/disk0")
     holds
     [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed with hold"
-    on_disk0 stage0.true || fail "the flag is gone"
-    echo "PASS: hold on an installed machine: stage 1 sets the flag, stage 0 holds, disk 1 stays byte-identical"
+    [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] || fail "disk 0 changed during the memory OS hold"
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 during hold"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "the memory OS hold must not set a GRUB marker"
+    ! disk0_has note || fail "the memory OS hold must not leave /note on disk 0"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" HOLD=yes "SYNC=in sync"
+    echo "PASS: hold on an installed machine: stage 1 hands over, the memory OS holds, boot/disk1 stays in S3, disk 1 stays byte-identical"
     orders clear-hold
     predicts stage2
     boot
-    rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
-    ! on_disk0 stage0.true || fail "the flag is still there"
-    reports "left stage 0" "nothing is pending in S3: rebooting into stage 1"
+    rebooted "$stage0" "rebooting into stage 1 of disk1"
     to_stage2
-    echo "PASS: hold removed: stage 0 removes the flag, stage 1 boots stage 2 again"
+    echo "PASS: clear-hold --reboot: the memory OS points GRUB at disk 1, stage 1 boots stage 2 again"
     ;;
   5-reinstall)
     pair rocky10
@@ -513,7 +523,7 @@ case $1 in
     pair ubuntu
     reinstall
     to_stage2
-    echo "PASS: install on a machine with Rocky Linux 10: stage 1 sets the flag, stage 0 installs both stages, it ends in Ubuntu"
+    echo "PASS: install --yes on a machine that runs Rocky Linux 10: stage 1 hands over, the memory OS installs both stages, it ends in Ubuntu"
     ;;
   6-local)
     pair local
