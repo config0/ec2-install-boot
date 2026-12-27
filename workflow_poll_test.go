@@ -279,6 +279,45 @@ func TestPollWorkflowWatchContextCancel(t *testing.T) {
 	}
 }
 
+func TestPollWorkflowMemoryOSSameSecondInstallClearedOnStatusGet(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 4 * time.Minute
+	w.aged("instances/i-1/boot/disk0", "", reqAgo)
+	w.aged("instances/i-1/disk1/install", "", reqAgo)
+	statusAt := time.Now().UTC().Add(-reqAgo + time.Minute).Truncate(time.Second)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+	statusPath := filepath.Join(w.Dir, "instances/i-1/status")
+	if err := os.Chtimes(statusPath, statusAt, statusAt); err != nil {
+		t.Fatal(err)
+	}
+	w.Instances["i-1"].Ping = statusAt.Add(-30 * time.Second)
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 0}
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject instances/i-1/status" {
+			if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/disk1/install")); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("remove install: %v", err)
+			}
+			if err := os.WriteFile(statusPath, []byte(statusBody(stays, "disk0", "img1", "")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(statusPath, statusAt, statusAt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return 0, ""
+	}
+	r, err, out := pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchPending {
+		t.Fatalf("stale install in first list with old SSM must stay pending: %v %+v %q", err, r, out)
+	}
+	w.Fail = nil
+	w.Instances["i-1"].Ping = statusAt.Add(time.Second)
+	r, err, out = pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchDone {
+		t.Fatalf("refreshed listing and newer SSM must finish memory OS install: %v %+v %q", err, r, out)
+	}
+}
+
 func TestPollWorkflowMemoryOSDoneAfterInstallClearedDuringSSM(t *testing.T) {
 	w := newWorld(t)
 	reqAgo := 4 * time.Minute

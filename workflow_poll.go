@@ -48,7 +48,6 @@ func workflowWatchMachine(ctx context.Context, a *account, id string, files map[
 	if !filePresent(files, "status") {
 		return m, false, nil
 	}
-	listedAt := files["status"]
 	obj, err := a.read(ctx, instanceFile(id, "status"))
 	if err != nil {
 		return machine{}, false, err
@@ -60,16 +59,14 @@ func workflowWatchMachine(ctx context.Context, a *account, id string, files map[
 		return m, false, nil
 	}
 	m.status = parseStatus(obj.data)
-	if s3WholeSecond(obj.modified) != s3WholeSecond(listedAt) {
-		entries, err := a.list(ctx, instanceFile(id, ""))
-		if err != nil {
-			return machine{}, false, err
-		}
-		m.files = folders(entries)[id]
-		relistedAt, ok := m.files["status"]
-		if !ok || s3WholeSecond(relistedAt) != s3WholeSecond(obj.modified) {
-			return m, true, nil
-		}
+	entries, err := a.list(ctx, instanceFile(id, ""))
+	if err != nil {
+		return machine{}, false, err
+	}
+	m.files = folders(entries)[id]
+	relistedAt, ok := m.files["status"]
+	if !ok || s3WholeSecond(relistedAt) != s3WholeSecond(obj.modified) {
+		return m, true, nil
 	}
 	return m, false, nil
 }
