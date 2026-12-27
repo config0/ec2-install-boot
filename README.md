@@ -656,7 +656,7 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       The script itself, on stdout.
   script set NAME FILE [--yes]
       Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.
-      Stage 0 runs it from its next boot on. Stage 2 gets it at the next install of a machine.
+      The memory OS uses the new script at the next install of each disk that names it.
   script delete NAME
       Refused while a definition or an instance names it.
   instance list [--definition NAME] [--ids] [--json]
@@ -716,65 +716,61 @@ On the instance, with the bucket from its tags:
       Write the files of an OCI image to stdout, as tar.
 ```
 
-The first machine, and then a group of them:
+### Install on one disk
 
-```
+Use [paired commit tags](#stage-1-and-stage-2-images) from a build that supports both OS disks.
+Set `COMMIT` to the full Rocky image build revision. The example assumes disk 1 is running and
+disk 2 can be erased. Inspect the resolved settings before requesting the install.
+
+```sh
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
-ec2-install-boot definition create web --stage1-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage1 \
-                                       --stage2-image docker.io/config0/ec2-boot-image-rocky:<commit>-10-stage2
-ec2-install-boot instance set i-0abc123 --definition web
-ec2-install-boot instance install i-0abc123 --disk 1 --boot 1 --reboot
+: "${COMMIT:?Set COMMIT to the Rocky image build revision}"
+ec2-install-boot definition create web-v42 \
+  --stage1-image "docker.io/config0/ec2-boot-image-rocky:${COMMIT}-10-stage1" \
+  --stage2-image "docker.io/config0/ec2-boot-image-rocky:${COMMIT}-10-stage2"
+ec2-install-boot instance set i-0abc123 --disk 2 --definition web-v42
 ec2-install-boot instance show i-0abc123
-ec2-install-boot instance install $(ec2-install-boot instance list --definition web --ids) --disk 1 --boot 1 --reboot --yes
 ```
 
-What the commands promise:
+The next command requests a wipe of disk 2, then boots it. Without `--reboot`, the request waits
+for the next reboot. Without `--boot`, the memory OS stays after the install.
 
-- Only `instance install` lets the built-in flow wipe disk 1. `clear-hold` and `clear-local` without `--reboot` stop when an
-  `install` that is still there would wipe disk 1 at the next boot, and say so. `reboot`, `clear-hold --reboot` and
-  `clear-local --reboot` refuse whenever `install` is set, also when a mistake in the files would keep stage 0 from
-  installing. What your own scripts do to a disk, no command can see.
-- `hold`, `local` and `clear-install` write first and look afterwards: nothing keeps you from stopping a machine.
-- Every other command that can wipe or reboot checks all instances and the right to reboot before its first write, and
-  `instance install` also both images. It refuses an instance that does not read this bucket. Then it goes from one instance
-  to the next. If one fails, it names those that are left.
-- `--yes` is needed to install or reboot more than one instance, to install where `hold` or `local` is set, to let an older
-  `install` run, to reboot an instance that is on hold, and to replace a script.
-- `check` warns when a machine has no images, and exits 0 when that is all.
-- `script delete` refuses while a list of a definition or an instance names the script.
-- `instance show` and `definition show` print both lists, the file each one comes from, and as `STAGE0_SCRIPTS_ORDER` and
-  `STAGE2_SCRIPTS_ORDER` the order in which the scripts run.
-- A `definition.env` that somebody else changed in the meantime is not overwritten.
-- `--json` has the same names as the text. `null` means that it could not be read.
-- The exit status is 0, or 1 for an error or a refusal.
+```sh
+ec2-install-boot instance install i-0abc123 --disk 2 --boot 2 --reboot
+ec2-install-boot workflow watch i-0abc123
+```
 
-`NOW` in `instance list` and `instance show` comes from the report of stage 0:
+- `instance set` defaults to disk 1 and keeps overrides you did not change. Check the source of each
+  setting in `instance show`. A workflow's `--definition` replaces all overrides on the target disk.
+- `instance boot` and `instance install` replace the whole request, including any hold and pending
+  installs on either disk. Use `instance boot ID --disk 0` to cancel pending installs and select memory.
+- `instance hold` writes the hold before consulting EC2. `instance clear-hold` validates what will run
+  and removes only the hold. `instance reboot` leaves the request unchanged.
+- Confirm a pending install before clearing hold or rebooting into it. The CLI also asks for `--yes`
+  before overwriting a running OS or rebooting a held instance with `instance reboot`.
+  Confirmation cannot override an invalid request.
+- `instance forget` deletes the entire S3 prefix for an instance that EC2 reports as terminated or
+  unknown. It does not terminate the instance.
+- `check` exits successfully if the only findings are warnings. Settings changes can leave a request
+  invalid. If the CLI says a change is already written, inspect the affected instances before rebooting.
 
-| `NOW` | What it means |
-|---|---|
-| `stage 0 runs` | It installs, or tries again. `instance show` has the last lines. |
-| `stage 0 stays` | It waits for you. `instance show` says why. |
-| `left stage 0` | It rebooted into stage 1. A plain reboot does not change this line, because it does not go through stage 0. |
-| `has not reached stage 0 yet` | `hold` or `install` is set, and stage 0 has not seen it: `instance install ID --reboot` (or `instance hold ID --reboot`), or wait. A plain `instance reboot` is refused while `install` is set. With `local` beside `install` it stays like this, because stage 2 boots instead. |
-| `unknown: no report` | The instance has never booted a stage 0 that writes reports, or has no right to write one. |
+### Fleet rollout
 
-`SSM` is `Online`, `ConnectionLost` or `not registered`. The agent runs in stage 0 and in stage 2, so `Online` alone does not
-say which of them runs, and AWS says it for minutes after an agent has gone. Stage 2 is up when `NOW` is `left stage 0`, or
-`has not reached stage 0 yet` with `local`, and `SSM_LAST_PING` is more than 10 seconds later than `NOW_SINCE` and than the
-last reboot.
+Use `ec2-install-boot instance list --definition web-v41 --ids` to find running instances that use the
+definition on **either** OS disk. Check which disk runs on every machine before choosing a target.
+Try the new pair on one machine first. Check [status](#the-status), the latest SSM ping and application
+health before continuing.
 
-Rules for a fleet:
+Batch installs require `--yes`. The CLI checks the batch before starting, then writes and reboots one
+machine at a time. An error partway through leaves earlier changes in place. Inspect each request before
+retrying. Avoid overlapping writers.
 
-- Try a new pair of images on one machine first, with `instance set` and `instance install --reboot`. Then change the definition.
-- The same for `TRANSITION`. It needs no install: a change in a definition acts at the next reboot of every machine that uses it.
-- A change of `STAGE0_SCRIPTS`, or of one of these scripts, acts at the next boot of stage 0. A change of `STAGE2_SCRIPTS`, or of
-  one of those, reaches a machine at its next install.
-- Set both images in the same file, from the same build. `check` warns when the two image keys come from different files.
-- Stage 0 reads the files once, when it starts. An image that is set while it installs is not the one it installs: the report has
-  the line `installed <image>`. Run `instance install --reboot` again if that is the old one.
-- Install a fleet from a private ECR repository, with commit tags. Docker Hub limits the pulls of one IP address,
-  and every install is two pulls.
-- Put `hold` on both machines before you attach the disk 1 of one to the other. Its label says that it may be wiped.
+- The memory OS stores `TRANSITION` on disk 0 during installation. Reinstall the target disk to change it.
+- Script and image changes apply at the next install of each affected disk. `script delete` refuses
+  to remove a script still named in a definition or instance file.
+- Set both image keys in the same file and use matching, immutable versions. For large fleets consider
+  private ECR to avoid shared registry pull limits.
+- Put both machines on hold before moving OS volumes. Their filesystem labels identify install targets.
 
 ## Build and test
 

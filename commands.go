@@ -47,7 +47,7 @@ func init() {
 		{"definition delete", "NAME", "Refused while an instance uses it.", "", definitionDelete, nil},
 		{"script list", "[--json]", "", "json", scriptList, nil},
 		{"script show", "NAME", "The script itself, on stdout.", "", scriptShow, nil},
-		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.\nStage 0 runs it from its next boot on. Stage 2 gets it at the next install of a machine.", "yes", scriptSet, nil},
+		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.\nThe memory OS uses the new script at the next install of each disk that names it.", "yes", scriptSet, nil},
 		{"script delete", "NAME", "Refused while a definition or an instance names it.", "", scriptDeleteCLI, nil},
 		{"instance list", "[--definition NAME] [--ids] [--json]", "The instances of this bucket, where each one is, and what is wrong with it.\n--definition: only those that use NAME. --ids: only the IDs of those that run.", "json definition-filter ids", instanceList, nil},
 		{"instance show", "ID [--json]", "What is set, where each key comes from, where the instance is and what its next boot does.", "json", instanceShow, nil},
