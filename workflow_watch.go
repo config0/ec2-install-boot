@@ -36,11 +36,9 @@ type workflowWatchContext struct {
 	Repair    bool // hold-only repair: memory OS counts as done even with install markers
 }
 
-// workflowWatchProgress carries deadlines between polls. Identical observations do not move the clocks.
+// workflowWatchProgress holds the no-progress clock between polls. Identical observations do not move it.
 type workflowWatchProgress struct {
-	activeDisk   int
-	installSince time.Time
-	lastHeard    time.Time
+	lastHeard time.Time
 }
 
 // inferWorkflowWatch infers goal and request time from S3 only, without definitions (section 11).
@@ -80,9 +78,52 @@ func workflowBootRequestTime(files map[string]time.Time, req operatorRequest) (t
 	return best, true
 }
 
+// workflowWatchInstallDisk is which disk install marker is active (disk 1 wins when both are present).
+func workflowWatchInstallDisk(m machine, ctx workflowWatchContext) int {
+	if ctx.Repair {
+		return 0
+	}
+	if filePresent(m.files, "disk1/install") {
+		return 1
+	}
+	if filePresent(m.files, "disk2/install") {
+		return 2
+	}
+	return 0
+}
+
+// workflowWatchInstallOrigin is when the 15 minute install clock starts for disk N (sections 7, 8, 11).
+// Disk 1 is always the operator request. Disk 2 uses a memory OS "runs" status newer than the request when present.
+func workflowWatchInstallOrigin(m machine, ctx workflowWatchContext, disk int) time.Time {
+	switch disk {
+	case 1:
+		return ctx.RequestAt
+	case 2:
+		statusAt := m.files["status"]
+		if m.status.word == runs && statusAt.After(ctx.RequestAt) {
+			return statusAt
+		}
+		return ctx.RequestAt
+	default:
+		return time.Time{}
+	}
+}
+
+func workflowWatchInstallOverdue(m machine, ctx workflowWatchContext, now time.Time) (string, bool) {
+	disk := workflowWatchInstallDisk(m, ctx)
+	if disk == 0 {
+		return "", false
+	}
+	since := workflowWatchInstallOrigin(m, ctx, disk)
+	if now.Sub(since) > lateInstall {
+		return fmt.Sprintf("disk %d install has not finished in 15 minutes", disk), true
+	}
+	return "", false
+}
+
 // Use server timestamps even on the first poll. A new watch --once process
 // must see the same stalled request that a continuous watch would see.
-func (p *workflowWatchProgress) observe(m machine, ssm time.Time, ctx workflowWatchContext, now time.Time) {
+func (p *workflowWatchProgress) observe(m machine, ssm time.Time, ctx workflowWatchContext) {
 	for _, at := range []time.Time{ctx.RequestAt, m.files["status"], m.files[bootDisk1], m.files[bootDisk2]} {
 		if at.After(p.lastHeard) {
 			p.lastHeard = at
@@ -93,38 +134,9 @@ func (p *workflowWatchProgress) observe(m machine, ssm time.Time, ctx workflowWa
 	if working && ssm.After(p.lastHeard) {
 		p.lastHeard = ssm
 	}
-	disk := 0
-	if !ctx.Repair {
-		if filePresent(m.files, "disk1/install") {
-			disk = 1
-		} else if filePresent(m.files, "disk2/install") {
-			disk = 2
-		}
-	}
-	if disk == p.activeDisk {
-		return
-	}
-	// S3 does not timestamp deletions. When watching live, seeing disk 1
-	// finish starts a separate clock for disk 2. After a restart, use the
-	// memory OS runs status from the start of the current install.
-	if p.activeDisk != 0 {
-		p.lastHeard = now
-		p.installSince = now
-	} else {
-		p.installSince = ctx.RequestAt
-		if working {
-			if disk == 2 || now.Sub(ctx.RequestAt) <= lateInstall {
-				p.installSince = m.files["status"]
-			}
-		}
-	}
-	p.activeDisk = disk
 }
 
-func (p *workflowWatchProgress) overdue(now time.Time) (string, bool) {
-	if p.activeDisk != 0 && now.Sub(p.installSince) > lateInstall {
-		return fmt.Sprintf("disk %d install has not finished in 15 minutes", p.activeDisk), true
-	}
+func (p *workflowWatchProgress) hearOverdue(now time.Time) (string, bool) {
 	if now.Sub(p.lastHeard) >= workflowWatchHearTimeout {
 		return "nothing heard for 10 minutes", true
 	}
@@ -151,8 +163,11 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 			return workflowWatchResult{Verdict: workflowWatchDone}
 		}
 	}
-	prog.observe(m, ssm, ctx, now)
-	if reason, yes := prog.overdue(now); yes {
+	prog.observe(m, ssm, ctx)
+	if reason, yes := workflowWatchInstallOverdue(m, ctx, now); yes {
+		return workflowWatchFail(id, m, reason)
+	}
+	if reason, yes := prog.hearOverdue(now); yes {
 		return workflowWatchFail(id, m, reason)
 	}
 	return workflowWatchResult{Verdict: workflowWatchPending}

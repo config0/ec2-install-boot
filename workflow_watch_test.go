@@ -23,6 +23,32 @@ func watchMachine(t *testing.T, body string, files map[string]time.Time) machine
 	return m
 }
 
+// evaluateWorkflowWatchContinuous polls from the request time through now, as a long-running watch would.
+// SSM pings advance with each tick so the 10 minute hear rule does not mask install deadlines.
+func evaluateWorkflowWatchContinuous(id string, m machine, ctx workflowWatchContext, now time.Time) workflowWatchResult {
+	prog := &workflowWatchProgress{}
+	var got workflowWatchResult
+	for tick := ctx.RequestAt; !tick.After(now); tick = tick.Add(time.Minute) {
+		got = evaluateWorkflowWatch(id, m, tick, ctx, prog, tick)
+	}
+	return got
+}
+
+func assertWatchOnceAndContinuous(t *testing.T, id string, m machine, ctx workflowWatchContext, now time.Time, want workflowWatchVerdict) {
+	t.Helper()
+	once := evaluateWorkflowWatch(id, m, now, ctx, nil, now)
+	cont := evaluateWorkflowWatchContinuous(id, m, ctx, now)
+	if once.Verdict != want {
+		t.Fatalf("watch --once at %v: %+v want %v", now, once, want)
+	}
+	if cont.Verdict != want {
+		t.Fatalf("continuous watch at %v: %+v want %v", now, cont, want)
+	}
+	if once.Verdict != cont.Verdict {
+		t.Fatalf("once %v != continuous %v at %v", once.Verdict, cont.Verdict, now)
+	}
+}
+
 func TestEvaluateWorkflowWatchDoneOS(t *testing.T) {
 	t.Parallel()
 	req := mustUTC(2026, 1, 2, 10, 0)
@@ -188,17 +214,18 @@ func TestEvaluateWorkflowWatchDiskTwoTimerAfterDiskOne(t *testing.T) {
 	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
 	prog := &workflowWatchProgress{}
 	evaluateWorkflowWatch("i-1", m, t0, ctx, prog, t0)
-	if prog.activeDisk != 1 {
-		t.Fatalf("only disk1 timer should run: %+v", prog)
+	if disk := workflowWatchInstallDisk(m, ctx); disk != 1 {
+		t.Fatalf("only disk 1 install should be active, got %d", disk)
 	}
 	t1 := t0.Add(2 * time.Minute)
 	files2 := maps.Clone(files)
 	delete(files2, "disk1/install")
+	files2["status"] = t1
 	m2 := watchMachine(t, statusBody(runs, "disk0", "", ""), files2)
-	evaluateWorkflowWatch("i-1", m2, t1, ctx, prog, t1)
-	if !prog.installSince.Equal(t1) {
-		t.Fatalf("disk2 timer should start at %v, got %v", t1, prog.installSince)
+	if origin := workflowWatchInstallOrigin(m2, ctx, 2); !origin.Equal(t1) {
+		t.Fatalf("disk 2 origin should be the completion runs at %v, got %v", t1, origin)
 	}
+	evaluateWorkflowWatch("i-1", m2, t1, ctx, prog, t1)
 	for _, offset := range []time.Duration{4 * time.Minute, 8 * time.Minute} {
 		step := t1.Add(offset)
 		evaluateWorkflowWatch("i-1", m2, step, ctx, prog, step)
@@ -292,6 +319,42 @@ func TestWatchOnceDisk1OverdueAfterRestart(t *testing.T) {
 	if got.Verdict != workflowWatchFailed || !strings.Contains(got.Reason, "disk 1") {
 		t.Fatalf("fresh runs must not reset the disk 1 install deadline after restart: %+v", got)
 	}
+}
+
+func TestWatchInstallDeadlineDisk1OnceAndContinuous(t *testing.T) {
+	t.Parallel()
+	req := mustUTC(2026, 1, 2, 10, 0)
+	runsAt := req.Add(4 * time.Minute)
+	files := map[string]time.Time{
+		"boot/disk0":    req,
+		"disk1/install": req,
+		"status":        runsAt,
+	}
+	m := watchMachine(t, statusBody(runs, "disk0", "", ""), files)
+	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
+	min4 := runsAt
+	assertWatchOnceAndContinuous(t, "i-1", m, ctx, min4, workflowWatchPending)
+	min16 := req.Add(16 * time.Minute)
+	assertWatchOnceAndContinuous(t, "i-1", m, ctx, min16, workflowWatchFailed)
+}
+
+func TestWatchInstallDeadlineDisk2OnceAndContinuous(t *testing.T) {
+	t.Parallel()
+	req := mustUTC(2026, 1, 2, 10, 0)
+	runsAt := req.Add(4 * time.Minute)
+	files := map[string]time.Time{
+		"boot/disk0":    req,
+		"disk2/install": req,
+		"status":        runsAt,
+	}
+	m := watchMachine(t, statusBody(runs, "disk0", "", ""), files)
+	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
+	min4 := runsAt
+	assertWatchOnceAndContinuous(t, "i-1", m, ctx, min4, workflowWatchPending)
+	min16 := req.Add(16 * time.Minute)
+	assertWatchOnceAndContinuous(t, "i-1", m, ctx, min16, workflowWatchPending)
+	min20 := req.Add(20 * time.Minute)
+	assertWatchOnceAndContinuous(t, "i-1", m, ctx, min20, workflowWatchFailed)
 }
 
 func TestWatchOnceAfterRestart(t *testing.T) {
