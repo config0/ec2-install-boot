@@ -2,7 +2,7 @@ version: '3'
 
 vars:
   IMAGE: docker.io/config0/ec2-install-boot
-  # What "ec2-install-boot version" and the reports of stage 0 say.
+  # What "ec2-install-boot version" and the status from stage 0 say.
   COMMIT:
     sh: git describe --always --dirty --abbrev=40 --exclude='*'
   # The boot images that the QEMU test builds stage 1 from and installs as stage 2: commit tags on
@@ -12,12 +12,12 @@ vars:
 
 tasks:
   build:
-    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw (stage 0, the flag, no stage 1) and the CLI out/ec2-install-boot
+    desc: Build out/vmlinuz, out/initrd.img, out/disk.raw (the memory OS, no boot selection or stage 1) and the CLI out/ec2-install-boot
     cmds:
       - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
   test:
-    desc: Run the Go unit tests, try the image of the CLI, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
+    desc: Run disk selection and Go unit tests, try the image of the CLI, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
     deps: [unit, cli-image, images]
     cmds:
       - task: boot
@@ -37,7 +37,7 @@ tasks:
       - docker save -o out/images/{{.TAG}}.tar {{.TAG}}
 
   unit:
-    desc: Run the Go unit tests
+    desc: Run disk selection and Go unit tests
     cmds:
       - docker build --progress plain --target unit --output type=cacheonly .
 

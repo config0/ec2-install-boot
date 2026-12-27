@@ -32,7 +32,7 @@ type command struct {
 	onInstance func(args []string, out io.Writer) error
 }
 
-const keyArgs = "[--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec]"
+const keyArgs = "[--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec] [--kernel-options LINE]"
 
 var commands []command
 
@@ -43,23 +43,29 @@ func init() {
 		{"definition list", "[--json]", "", "json", definitionList, nil},
 		{"definition show", "NAME [--json]", "Each key an instance with this definition gets, and the file it comes from.", "json", definitionShow, nil},
 		{"definition create", "NAME " + keyArgs, "", "keys", definitionCreate, nil},
-		{"definition set", "NAME " + keyArgs, "Change the keys given and keep the others. An empty value removes a key: --transition=", "keys", definitionSet, nil},
+		{"definition set", "NAME " + keyArgs, "Change the keys given and keep the others. An empty value removes a key: --transition=", "keys", definitionSetCLI, nil},
 		{"definition delete", "NAME", "Refused while an instance uses it.", "", definitionDelete, nil},
 		{"script list", "[--json]", "", "json", scriptList, nil},
 		{"script show", "NAME", "The script itself, on stdout.", "", scriptShow, nil},
-		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.\nStage 0 runs it from its next boot on. Stage 2 gets it at the next install of a machine.", "yes", scriptSet, nil},
-		{"script delete", "NAME", "Refused while a definition or an instance names it.", "", scriptDelete, nil},
+		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.\nThe memory OS uses the new script at the next install of each disk that names it.", "yes", scriptSet, nil},
+		{"script delete", "NAME", "Refused while a definition or an instance names it.", "", scriptDeleteCLI, nil},
 		{"instance list", "[--definition NAME] [--ids] [--json]", "The instances of this bucket, where each one is, and what is wrong with it.\n--definition: only those that use NAME. --ids: only the IDs of those that run.", "json definition-filter ids", instanceList, nil},
 		{"instance show", "ID [--json]", "What is set, where each key comes from, where the instance is and what its next boot does.", "json", instanceShow, nil},
-		{"instance set", "ID... [--definition NAME] " + keyArgs, "Change the keys given for these instances only. An empty value removes a key.", "keys definition", instanceSet, nil},
-		{"instance install", "ID... [--reboot] [--yes]", "The next boot wipes disk 1 and installs stage 1 and stage 2.", "reboot yes", riskier("install", true), nil},
-		{"instance clear-install", "ID... [--reboot] [--yes]", "", "reboot yes", safer("install", false), nil},
-		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", safer("hold", true), nil},
-		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", riskier("hold", false), nil},
-		{"instance local", "ID... [--reboot] [--yes]", "The next boots boot stage 2, also with install there.", "reboot yes", safer("local", true), nil},
-		{"instance clear-local", "ID... [--reboot] [--yes]", "", "reboot yes", riskier("local", false), nil},
-		{"instance reboot", "ID... [--yes]", "", "yes", riskier("", false), nil},
-		{"instance forget", "ID...", "Delete the folder of an instance that is gone. It does not terminate anything.", "", instanceForget, nil},
+		{"instance set", "ID... [--disk 1|2] [--definition NAME] " + keyArgs, "Change the keys given for these instances only. An empty value removes a key.", "keys definition disk", instanceSet, nil},
+		{"instance boot", "ID... --disk 0|1|2 [--reboot] [--yes]", "Boot the selected disk next and cancel any waiting install.", "reboot yes disk", instanceBoot, nil},
+		{"instance install", "ID... --disk 1|2|1,2 [--boot 1|2] [--reboot] [--yes]", "Wipe the selected OS disk or disks and install stage 1 and stage 2 from their definitions.\nWithout --boot the machine stays in the memory OS after the install.", "reboot yes disk boot", instanceInstall, nil},
+		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", instanceHold, nil},
+		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
+		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
+		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
+		{"workflow", "ID", "What runs now, what is on each disk, and the workflow commands that make sense now.", "", workflowAdviceCLI, nil},
+		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes workflow-definition no-wait", workflowCLI("setup"), nil},
+		{"workflow boot", "ID --disk 0|1|2 [--yes] [--no-wait]", "Boot the selected disk and cancel any pending install.", "yes disk no-wait", workflowCLI("boot"), nil},
+		{"workflow deploy", "ID [--disk 1|2] [--definition NAME] [--boot 1|2] [--yes] [--no-wait]",
+			"Install on the selected disk. By default use the inactive disk, or disk 1 if it is the only OS disk.\nBoot the newly installed OS unless --boot specifies a different disk.", "yes workflow-definition disk boot no-wait", workflowCLI("deploy"), nil},
+		{"workflow repair", "ID [--no-wait]", "Set hold and reboot into the memory OS without touching either OS disk.", "no-wait", workflowCLI("repair"), nil},
+		{"workflow resume", "ID [--yes] [--no-wait]", "Clear hold and follow the request in S3. Use this to retry a failed install.", "yes no-wait", workflowCLI("resume"), nil},
+		{"workflow watch", "ID [--once]", "Follow a machine that is on its way.\nWith --once, exit 0 done, 1 failed, 2 could not look, 3 not yet.", "once", workflowWatchCLI, nil},
 		{"version", "", "The commit this program was built from.", "", nil,
 			func(_ []string, out io.Writer) error { _, err := fmt.Fprintln(out, version); return err }},
 
@@ -75,10 +81,10 @@ func init() {
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error { return selfDelete(ctx, args[0]) })
 			}},
-		{"self report", "runs|stays|left", "Write instances/<id>/report, with the last lines of the boot service.", "", nil,
-			func(args []string, _ io.Writer) error {
-				return onInstance(func(ctx context.Context) error { return selfReport(ctx, args[0]) })
-			}},
+		{"self status", "runs|stays|starts [BOOT DISK1 DISK2]", "Write instances/<id>/status, with the last lines of the boot service.", "", nil,
+			runSelfStatus},
+		{"self boot", "disk1|disk2", "Remove the other boot/ files and write this one.", "", nil,
+			runSelfBoot},
 		{"lookup", "IMAGE...", "Fail when a registry does not have one of the images.", "", nil,
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error {
@@ -123,6 +129,7 @@ func selfDelete(ctx context.Context, key string) error {
 // wants is the number of arguments that the command needs: the words before the first flag.
 func (c command) wants() int {
 	required, _, _ := strings.Cut(c.args, "[")
+	required, _, _ = strings.Cut(required, "--")
 	return len(strings.Fields(required))
 }
 
@@ -167,9 +174,15 @@ type call struct {
 	args              []string
 	listen            string
 	json, yes, reboot bool
+	workflowOnce      bool
+	workflowNoWait    bool
 	ids               bool
 	definition        string            // only the instances that use it
 	given             map[string]string // the keys to set
+	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
+	diskGiven         bool              // instance boot requires --disk; instance set uses disk only when this is set
+	installMask       int               // instance install: bitmask 1 disk 1, 2 disk 2
+	installNextboot   int               // instance install: 0 memory OS, 1 or 2 boot that disk after install
 }
 
 var (
@@ -221,6 +234,24 @@ func dispatch(args []string, out io.Writer) error {
 			flags.BoolVar(&o.yes, "yes", false, "")
 		case "reboot":
 			flags.BoolVar(&o.reboot, "reboot", false, "")
+		case "once":
+			flags.BoolVar(&o.workflowOnce, "once", false, "")
+		case "no-wait":
+			flags.BoolVar(&o.workflowNoWait, "no-wait", false, "")
+		case "workflow-definition":
+			flags.Func("definition", "", func(v string) error {
+				if o.definition != "" {
+					return errors.New("give --definition only once")
+				}
+				if v == "" {
+					return errors.New("--definition needs a name")
+				}
+				if !validName.MatchString(v) {
+					return fmt.Errorf("%q is not a valid definition name", v)
+				}
+				o.definition = v
+				return nil
+			})
 		case "ids":
 			flags.BoolVar(&o.ids, "ids", false, "")
 		case "definition-filter":
@@ -231,6 +262,46 @@ func dispatch(args []string, out io.Writer) error {
 			for _, key := range keys[1:] {
 				flags.Func(flagOf(key), "", func(v string) error { o.given[key] = v; return nil })
 			}
+		case "disk":
+			flags.Func("disk", "", func(v string) error {
+				if o.diskGiven {
+					return errors.New("give --disk only once")
+				}
+				switch c.name {
+				case "instance install":
+					switch v {
+					case "1", "2":
+						o.installMask = int(v[0] - '0')
+					case "1,2":
+						o.installMask = 3
+					default:
+						return fmt.Errorf("--disk must be 1, 2 or 1,2, not %q", v)
+					}
+				case "workflow boot", "instance boot":
+					if v != "0" && v != "1" && v != "2" {
+						return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
+					}
+					o.disk = int(v[0] - '0')
+				default:
+					if v != "1" && v != "2" {
+						return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+					}
+					o.disk = int(v[0] - '0')
+				}
+				o.diskGiven = true
+				return nil
+			})
+		case "boot":
+			flags.Func("boot", "", func(v string) error {
+				if o.installNextboot != 0 {
+					return errors.New("give --boot only once")
+				}
+				if v != "1" && v != "2" {
+					return fmt.Errorf("--boot must be 1 or 2, not %q", v)
+				}
+				o.installNextboot = int(v[0] - '0')
+				return nil
+			})
 		}
 	}
 	// The flag package stops at the first argument that is not a flag. Go on after it.
@@ -241,21 +312,36 @@ func dispatch(args []string, out io.Writer) error {
 		if flags.NArg() == 0 {
 			break
 		}
-		if arg := flags.Arg(0); !validID.MatchString(arg) || !slices.Contains(o.args, arg) { // an ID given twice is one instance
+		arg := flags.Arg(0)
+		if strings.HasPrefix(c.name, "workflow") || !validID.MatchString(arg) || !slices.Contains(o.args, arg) { // an ID given twice is one instance
 			o.args = append(o.args, arg)
 		}
 	}
-	if want := c.wants(); len(o.args) < want || len(o.args) > want && !strings.Contains(c.args, "...") {
+	if c.name == "self status" {
+		if len(o.args) == 2 || len(o.args) == 3 {
+			return fmt.Errorf("%s: give BOOT, DISK1 and DISK2 together, or leave all three out", o.args[0])
+		}
+		if len(o.args) != 1 && len(o.args) != 4 {
+			return fmt.Errorf("%s: wrong number of arguments. The usage:\n%s", c.name, c.usage())
+		}
+	} else if want := c.wants(); len(o.args) < want || len(o.args) > want && !strings.Contains(c.args, "...") {
 		return fmt.Errorf("%s: wrong number of arguments. The usage:\n%s", c.name, c.usage())
 	}
 	if c.run == nil {
 		return c.onInstance(o.args, out)
 	}
 	if bucketName == "" {
-		return errors.New("no bucket: use --bucket or EC2_INSTALL_BOOT_BUCKET")
+		err := errors.New("no bucket: use --bucket or EC2_INSTALL_BOOT_BUCKET")
+		if c.name == "workflow watch" && o.workflowOnce {
+			return workflowWatchExit{code: 2, err: err}
+		}
+		return err
 	}
 	for i, arg := range o.args {
 		noun, valid := strings.Fields(c.name)[0], validName
+		if noun == "workflow" && !validID.MatchString(arg) {
+			return fmt.Errorf("%q is not a valid instance ID", arg)
+		}
 		if noun == "instance" {
 			valid = validID
 		}
@@ -266,9 +352,18 @@ func dispatch(args []string, out io.Writer) error {
 	if strings.Contains(c.flags, "keys") && len(o.given) == 0 {
 		return fmt.Errorf("%s needs a key to set. The usage:\n%s", c.name, c.usage())
 	}
+	if (c.name == "instance boot" || c.name == "workflow boot") && !o.diskGiven {
+		return fmt.Errorf("%s needs --disk 0, 1 or 2. The usage:\n%s", c.name, c.usage())
+	}
+	if c.name == "instance install" && !o.diskGiven {
+		return fmt.Errorf("%s needs --disk 1, 2 or 1,2. The usage:\n%s", c.name, c.usage())
+	}
 	ctx := context.Background()
 	var err error
 	if o.account, err = openAccount(ctx, bucketName); err != nil {
+		if c.name == "workflow watch" && o.workflowOnce {
+			return workflowWatchExit{code: 2, err: err}
+		}
 		return err
 	}
 	if err := c.run(ctx, o); err != nil {

@@ -59,6 +59,8 @@ type Server struct {
 	Fail func(call string) (status int, code string)
 	// Rebooted is told of each instance that is rebooted.
 	Rebooted func(id string)
+	// Disk2Attached lets QEMU expose an additional EBS volume on the next EC2 read.
+	Disk2Attached func(id string) bool
 
 	mu    sync.Mutex
 	calls []string
@@ -90,13 +92,18 @@ func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bo
 	allowed := false
 	switch {
 	case strings.Contains(auth, "Credential="+RoleKey+"/"):
+		// The fake metadata service uses the instance ID as its session token.
+		id := r.Header.Get("X-Amz-Security-Token")
+		rel, own := strings.CutPrefix(object, "instances/"+id+"/")
+		own = own && s.Instances[id] != nil && path.Clean(object) == object
 		allowed = action == "s3:ListBucket" ||
-			action == "s3:GetObject" && match(object, "definitions/*/*", "scripts/*", "instances/*/*") ||
-			action == "s3:PutObject" && match(object, "instances/*/report") ||
-			action == "s3:DeleteObject" && match(object, "instances/*/install")
+			action == "s3:GetObject" && (match(object, "definitions/*/*", "scripts/*") || own) ||
+			own && action == "s3:PutObject" && match(rel, "status", "boot/disk1", "boot/disk2") ||
+			own && action == "s3:DeleteObject" && (strings.HasPrefix(rel, "boot/") ||
+				match(rel, "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot"))
 	case strings.Contains(auth, "Credential="+OperatorKey+"/"):
 		allowed = !strings.HasPrefix(action, "s3:") || action == "s3:ListBucket" ||
-			match(object, "definitions/*/*", "scripts/*", "instances/*/*")
+			match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/boot/*", "instances/*/disk1/*", "instances/*/disk2/*")
 	}
 	status, code := http.StatusForbidden, "AccessDenied"
 	if allowed {
@@ -163,6 +170,9 @@ func (s *Server) s3(w http.ResponseWriter, r *http.Request, key string) {
 			fail(http.StatusNotFound, "NoSuchKey")
 			return
 		}
+		if info, err := os.Stat(name); err == nil {
+			w.Header().Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
+		}
 		w.Header().Set("ETag", etag(old))
 		w.Write(old)
 	case http.MethodPut:
@@ -189,6 +199,16 @@ func (s *Server) s3(w http.ResponseWriter, r *http.Request, key string) {
 		}
 		w.Header().Set("ETag", etag(data))
 	case http.MethodDelete:
+		if want := r.Header.Get("If-Match"); want != "" {
+			if missing {
+				fail(http.StatusNotFound, "NoSuchKey")
+				return
+			}
+			if want != etag(old) {
+				fail(http.StatusPreconditionFailed, "PreconditionFailed")
+				return
+			}
+		}
 		os.Remove(name)
 		os.Remove(filepath.Dir(name)) // S3 has no empty folders
 		w.WriteHeader(http.StatusNoContent)
@@ -219,6 +239,7 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request) {
 	type content struct {
 		Key          string
 		LastModified string
+		ETag         string
 	}
 	var all []content
 	filepath.WalkDir(s.Dir, func(name string, d fs.DirEntry, err error) error {
@@ -228,7 +249,11 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request) {
 		key, _ := filepath.Rel(s.Dir, name)
 		info, err := d.Info()
 		if err == nil && strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
-			all = append(all, content{key, info.ModTime().UTC().Format("2006-01-02T15:04:05.000Z")})
+			tag := ""
+			if data, readErr := os.ReadFile(name); readErr == nil {
+				tag = etag(data)
+			}
+			all = append(all, content{key, info.ModTime().UTC().Format("2006-01-02T15:04:05.000Z"), tag})
 		}
 		return err
 	})
@@ -326,6 +351,9 @@ func (s *Server) ec2(w http.ResponseWriter, r *http.Request) {
 			for _, v := range i.Volumes {
 				n.Volumes = append(n.Volumes, device{v})
 			}
+			if s.Disk2Attached != nil && s.Disk2Attached(id) {
+				n.Volumes = append(n.Volumes, device{"/dev/sdc"})
+			}
 			all = append(all, n)
 		}
 		part, next := page(all, r.Form.Get("NextToken"), s.pageSize(1000))
@@ -378,7 +406,7 @@ func Metadata(id, group string) http.Handler {
 		"/latest/meta-data/tags/instance/ec2-install-boot-group-id": group,
 		"/latest/meta-data/iam/security-credentials/":               "role",
 		"/latest/meta-data/iam/security-credentials/role": `{"Code":"Success","Type":"AWS-HMAC","AccessKeyId":"` + RoleKey +
-			`","SecretAccessKey":"s","Token":"t","LastUpdated":"2026-01-01T00:00:00Z","Expiration":"2099-01-01T00:00:00Z"}`,
+			`","SecretAccessKey":"s","Token":"` + id + `","LastUpdated":"2026-01-01T00:00:00Z","Expiration":"2099-01-01T00:00:00Z"}`,
 		"/latest/dynamic/instance-identity/document": `{"region":"eu-west-1"}`,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -4,11 +4,197 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 )
+
+const e4NoStatusWarn = "status is missing or not valid, so the utility cannot tell which disks have an OS"
+
+// evaluateOperator classifies the files of one machine (section 2) and reports E4–E6. It uses
+// machine.files as the only source of request files. hold keeps state 1 even when errors are
+// reported. Invalid unheld requests are never returned as a valid state.
+func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, errs, warns []string, err error) {
+	names := slices.Sorted(maps.Keys(m.files))
+	state, errs, warns = classifyRequest(names)
+	_, hold := m.files["hold"]
+	statusOK := m.status.word != ""
+
+	install := func(disk int) bool {
+		_, ok := m.files[fmt.Sprintf("disk%d/install", disk)]
+		return ok
+	}
+	diskHasOS := func(disk int) bool {
+		switch disk {
+		case 1:
+			return m.status.disk1 != ""
+		case 2:
+			return m.status.disk2 != ""
+		default:
+			return false
+		}
+	}
+	checkBootDisk := func(disk int, via string) {
+		if disk == 0 || install(disk) {
+			return
+		}
+		if statusOK {
+			if !diskHasOS(disk) {
+				errs = append(errs, fmt.Sprintf("%s asks for disk %d, which has no installed OS", via, disk))
+			}
+			return
+		}
+		if !slices.Contains(warns, e4NoStatusWarn) {
+			warns = append(warns, e4NoStatusWarn)
+		}
+	}
+
+	for _, name := range names {
+		switch name {
+		case bootDisk1:
+			checkBootDisk(1, bootDisk1)
+		case bootDisk2:
+			checkBootDisk(2, bootDisk2)
+		case "disk1/nextboot":
+			checkBootDisk(1, "disk1/nextboot")
+		case "disk2/nextboot":
+			checkBootDisk(2, "disk2/nextboot")
+		}
+	}
+
+	for disk := 1; disk <= 2; disk++ {
+		if !install(disk) {
+			continue
+		}
+		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		errs = append(errs, ans.mistakes()...)
+	}
+
+	if m.known && !disk2Attached(m.instance) && disk2Requested(names) {
+		errs = append(errs, "disk 2 is used but EC2 shows no volume at /dev/sdc or /dev/xvdc")
+	}
+
+	if len(errs) > 0 && !hold {
+		state = 0
+	}
+	return state, errs, warns, nil
+}
+
+// reportAffectedLiveMachines re-reads the bucket and runs evaluateOperator once per live instance
+// for which affected says true (section 3: definition set, script set, script delete).
+func (c *call) reportAffectedLiveMachines(ctx context.Context, affected func(*account, machine) (bool, error)) error {
+	fresh := c.fresh()
+	machines, err := fresh.fleet(ctx)
+	if err != nil {
+		return fmt.Errorf("the change is already written, but the fleet could not be read back: %w", err)
+	}
+	var failed error
+	for _, m := range machines {
+		if !fresh.uses(m) {
+			continue
+		}
+		ok, err := affected(fresh, m)
+		if err != nil {
+			return fmt.Errorf("%s: the change is already written, but its users could not be checked: %w", m.label(), err)
+		}
+		if !ok {
+			continue
+		}
+		if err := c.reportWrittenRequest(ctx, fresh, m); err != nil {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return failed
+}
+
+// The operator has already changed S3. Hold keeps the machine safe even
+// when the request under it is invalid, so report those errors as warnings.
+func (c *call) reportWrittenRequest(ctx context.Context, fresh *account, m machine) error {
+	state, errs, warns, err := fresh.evaluateOperator(ctx, m)
+	if err != nil {
+		return fmt.Errorf("%s: the change is already written, but the request could not be checked: %w. Run ec2-install-boot instance show %s", m.label(), err, m.id)
+	}
+	for _, w := range warns {
+		c.say("%s: warning: %s", m.label(), w)
+	}
+	if state == 0 {
+		return fmt.Errorf("%s: the change is already written, but the request matches no valid state: %s. Run ec2-install-boot instance show %s",
+			m.label(), strings.Join(errs, "; "), m.id)
+	}
+	for _, e := range errs {
+		c.say("%s: warning: %s", m.label(), e)
+	}
+	return nil
+}
+
+// Read the selected disk's settings and the actual request from the same fresh account.
+func (c *call) reportInstanceSettingsWrite(ctx context.Context, m machine, disk int, want string) error {
+	fresh := c.fresh()
+	failed := func(err error) error {
+		return fmt.Errorf("%s: the change is already written, but disk %d settings or request could not be read back: %w. Run ec2-install-boot instance show %s", m.label(), disk, err, m.id)
+	}
+	entries, err := fresh.list(ctx, instanceFile(m.id, ""))
+	if err != nil {
+		return failed(err)
+	}
+	out, err := fresh.machineOfDisk(ctx, m.id, m.instance, m.known, folders(entries)[m.id], disk)
+	if err != nil {
+		return failed(err)
+	}
+	key := instanceDiskDefinitionFile(m.id, disk)
+	data, found, err := fresh.get(ctx, key)
+	if err != nil {
+		return failed(err)
+	}
+	if !found || string(data) != want {
+		return failed(changedError(key))
+	}
+	for _, p := range append(fresh.problems(out), present(mixedPair(out.found))...) {
+		c.say("%s: warning: %s", m.label(), p)
+	}
+	if err := c.reportWrittenRequest(ctx, fresh, out); err != nil {
+		return err
+	}
+	c.say("%s: Next boot: %s", m.label(), operatorCurrentNextSentence(out))
+	return nil
+}
+
+func (c *call) reportMachinesUsingDefinition(ctx context.Context, name string) error {
+	return c.reportAffectedLiveMachines(ctx, func(a *account, m machine) (bool, error) {
+		// The default is always read, even when a named definition supplies some keys.
+		if name == "default" {
+			return true, nil
+		}
+		return a.usesDefinition(ctx, m, name)
+	})
+}
+
+func (c *call) reportMachinesUsingScript(ctx context.Context, script string) error {
+	return c.reportAffectedLiveMachines(ctx, func(a *account, m machine) (bool, error) {
+		return a.machineUsesScript(ctx, m, script)
+	})
+}
+
+func disk2Requested(names []string) bool {
+	return slices.Contains(names, bootDisk2) || slices.Contains(names, "disk2/install") || slices.Contains(names, "disk2/nextboot")
+}
+
+const unknownBucketObject = "nothing reads an object with this name. Delete it, or give it the right name"
+
+func appendOperatorFindings(find func(level, object, problem string), object string, errs, warns []string) {
+	for _, e := range errs {
+		find("ERROR", object, e)
+	}
+	for _, w := range warns {
+		find("WARNING", object, w)
+	}
+}
 
 // finding is one line of check. An error keeps an instance from booting or installing as asked.
 type finding struct {
@@ -39,15 +225,16 @@ func check(ctx context.Context, c *call) error {
 	for _, e := range entries {
 		parts := strings.Split(e.key, "/")
 		switch {
-		case len(parts) == 3 && parts[2] == "definition.env" && (parts[0] == "definitions" || parts[0] == "instances" && validID.MatchString(parts[1])):
+		case recognizedDefinitionKey(e.key):
 			if err := c.checkFile(ctx, e.key, find); err != nil {
 				return err
 			}
 		case len(parts) == 2 && parts[0] == "scripts":
-		case len(parts) == 3 && parts[0] == "instances" && validID.MatchString(parts[1]) &&
-			slices.Contains([]string{"hold", "local", "install", "report"}, parts[2]):
 		default:
-			find("WARNING", e.key, "nothing reads an object with this name. Delete it, or give it the right name")
+			if len(parts) >= 3 && parts[0] == "instances" && validID.MatchString(parts[1]) {
+				continue
+			}
+			find("WARNING", e.key, unknownBucketObject)
 		}
 	}
 
@@ -65,21 +252,61 @@ func check(ctx context.Context, c *call) error {
 	}
 
 	machines, ec2Err := c.fleet(ctx)
+	if ec2Err != nil {
+		if !errors.Is(ec2Err, errDescribeInstances) {
+			return ec2Err
+		}
+		// S3 still tells us which request files are present. Only EC2 can tell us a machine is gone.
+		byID := folders(entries)
+		for _, id := range slices.Sorted(maps.Keys(byID)) {
+			if validID.MatchString(id) {
+				_, opErrs, opWarns := classifyRequest(slices.Sorted(maps.Keys(byID[id])))
+				appendOperatorFindings(find, "instance "+id, opErrs, opWarns)
+			}
+		}
+	}
 	for _, m := range machines {
 		object := "instance " + m.label()
 		if !m.known || !m.live() {
-			find("WARNING", object, "it is gone, and its folder is still there. ec2-install-boot instance forget "+m.id)
+			if m.known && m.state == "shutting-down" {
+				find("WARNING", object, "it is shutting down in EC2. Wait until it is terminated before deleting its folder")
+			} else {
+				find("WARNING", object, "it is gone, and its folder is still there. ec2-install-boot instance forget "+m.id)
+			}
+			_, _, warns := classifyRequest(slices.Sorted(maps.Keys(m.files)))
+			appendOperatorFindings(find, object, nil, warns)
 			continue
 		}
 		find("ERROR", object, c.blind(m))
 		if m.definition == "default" && m.group != "default" && m.group != "" && !slices.Contains(names, m.group) {
 			find("WARNING", object, fmt.Sprintf("its tag %s is %s, but there is no definition with that name, so it uses default", groupTag, m.group))
 		}
-		if set, ok := m.files["install"]; ok && m.state == "running" && time.Since(set) > lateInstall {
-			now, _ := m.now()
-			find("WARNING", object, fmt.Sprintf("install was set %s ago and is still there (%s). Its next boot: ec2-install-boot instance show %s", age(set), now, m.id))
+		_, opErrs, opWarns, err := c.evaluateOperator(ctx, m)
+		if err != nil {
+			return err
+		}
+		appendOperatorFindings(find, object, opErrs, opWarns)
+		if !filePresent(m.files, "hold") {
+			for disk := 1; disk <= 2; disk++ {
+				key := fmt.Sprintf("disk%d/install", disk)
+				if set, ok := m.files[key]; ok && m.state == "running" && time.Since(set) > lateInstall {
+					last := "no valid status"
+					if m.status.word != "" {
+						last = m.status.word + " " + m.status.boot
+					}
+					find("WARNING", object, fmt.Sprintf("%s was set %s ago and is still there. Last status: %s. Run ec2-install-boot instance show %s",
+						key, age(set), last, m.id))
+				}
+			}
 		}
 		c.checkAnswer(ctx, object, m.answer, find)
+		if disk2Counts(m.instance, m.files) || disk2Requested(slices.Sorted(maps.Keys(m.files))) {
+			m2, err := c.machineOfDisk(ctx, m.id, m.instance, true, m.files, 2)
+			if err != nil {
+				return err
+			}
+			c.checkAnswer(ctx, object, m2.answer, find)
+		}
 	}
 
 	if ec2Err != nil {

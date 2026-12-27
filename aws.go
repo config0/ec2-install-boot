@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -29,9 +32,10 @@ func newBucket(cfg aws.Config, name string) bucket {
 
 // object is one version of a file in the bucket, or the fact that there is none.
 type object struct {
-	data  []byte
-	found bool
-	etag  string
+	data     []byte
+	found    bool
+	etag     string
+	modified time.Time
 }
 
 func (b bucket) read(ctx context.Context, key string) (object, error) {
@@ -48,12 +52,96 @@ func (b bucket) read(ctx context.Context, key string) (object, error) {
 	if err != nil {
 		return object{}, fmt.Errorf("read s3://%s/%s: %w", b.name, key, err)
 	}
-	return object{data, true, aws.ToString(out.ETag)}, nil
+	return object{data: data, found: true, etag: aws.ToString(out.ETag), modified: aws.ToTime(out.LastModified)}, nil
 }
 
 func (b bucket) get(ctx context.Context, key string) (data []byte, found bool, err error) {
 	o, err := b.read(ctx, key)
 	return o.data, o.found, err
+}
+
+// entry is one object in a listing.
+type entry struct {
+	key      string
+	modified time.Time
+	etag     string
+}
+
+func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
+	return b.listObjects(ctx, prefix, false)
+}
+
+// Only forget includes the empty folder markers created by the S3 console.
+func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders bool) ([]entry, error) {
+	var entries []entry
+	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list s3://%s/%s: %w", b.name, prefix, err)
+		}
+		for _, o := range page.Contents {
+			// The S3 console makes an object with this name for each folder.
+			if includeFolders || !strings.HasSuffix(*o.Key, "/") {
+				entries = append(entries, entry{
+					key: *o.Key, modified: aws.ToTime(o.LastModified), etag: aws.ToString(o.ETag),
+				})
+			}
+		}
+	}
+	return entries, nil
+}
+
+// put writes an object. With over it writes only over that version, or only if there is still no
+// object, so that two operators cannot undo each other.
+func (b bucket) put(ctx context.Context, key string, data []byte, over *object) error {
+	in := &s3.PutObjectInput{Bucket: &b.name, Key: &key, Body: bytes.NewReader(data)}
+	switch {
+	case over != nil && over.found:
+		in.IfMatch = &over.etag
+	case over != nil:
+		in.IfNoneMatch = aws.String("*")
+	}
+	_, err := b.client.PutObject(ctx, in)
+	var response *smithyhttp.ResponseError
+	if over != nil && errors.As(err, &response) {
+		status := response.HTTPStatusCode()
+		// 404: the object that was read is gone. If there was none, it is the bucket that does not exist.
+		if status == http.StatusPreconditionFailed || status == http.StatusConflict || status == http.StatusNotFound && over.found {
+			return changedError(key)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("write s3://%s/%s: %w", b.name, key, err)
+	}
+	return nil
+}
+
+// changedError is the key of an object that is not what it was when it was read.
+type changedError string
+
+func (key changedError) Error() string {
+	return "somebody else changed " + string(key) + " at the same time. Nothing was written: run the command again"
+}
+
+func (b bucket) deleteObject(ctx context.Context, in *s3.DeleteObjectInput) error {
+	_, err := b.client.DeleteObject(ctx, in)
+	return err
+}
+
+func (b bucket) deleteIfMatch(ctx context.Context, key, etag string) error {
+	in := &s3.DeleteObjectInput{Bucket: &b.name, Key: &key, IfMatch: &etag}
+	if err := b.deleteObject(ctx, in); err != nil {
+		var response *smithyhttp.ResponseError
+		if errors.As(err, &response) {
+			status := response.HTTPStatusCode()
+			if status == http.StatusPreconditionFailed || status == http.StatusConflict {
+				return changedError(key)
+			}
+		}
+		return fmt.Errorf("delete s3://%s/%s: %w", b.name, key, err)
+	}
+	return nil
 }
 
 // thisInstance is what the metadata service says about the instance this program runs on.

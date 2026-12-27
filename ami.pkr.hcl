@@ -1,4 +1,4 @@
-# The AMI made from disk.raw: disk 0 is a 2 GB volume with disk.raw on it, which has /stage0.true and no
+# The AMI made from disk.raw: disk 0 is a 2 GB volume with disk.raw on it, which has no GRUB selection or
 # stage 1, so a new instance boots stage 0. Disk 1 is an empty 8 GB volume.
 # Packer starts a small Ubuntu instance, attaches a new 2 GB volume, writes disk.raw onto it over SSH,
 # and registers a snapshot of that volume as the root of the AMI. Run it with "task ami".

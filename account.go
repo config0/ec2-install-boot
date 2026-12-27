@@ -3,11 +3,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -20,70 +18,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
-// put writes an object. With over it writes only over that version, or only if there is still no
-// object, so that two operators cannot undo each other.
-func (b bucket) put(ctx context.Context, key string, data []byte, over *object) error {
-	in := &s3.PutObjectInput{Bucket: &b.name, Key: &key, Body: bytes.NewReader(data)}
-	switch {
-	case over != nil && over.found:
-		in.IfMatch = &over.etag
-	case over != nil:
-		in.IfNoneMatch = aws.String("*")
-	}
-	_, err := b.client.PutObject(ctx, in)
-	var response *smithyhttp.ResponseError
-	if over != nil && errors.As(err, &response) {
-		status := response.HTTPStatusCode()
-		// 404: the object that was read is gone. If there was none, it is the bucket that does not exist.
-		if status == http.StatusPreconditionFailed || status == http.StatusConflict || status == http.StatusNotFound && over.found {
-			return changedError(key)
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("write s3://%s/%s: %w", b.name, key, err)
-	}
-	return nil
-}
-
-// changedError is the key of an object that is not what it was when it was read.
-type changedError string
-
-func (key changedError) Error() string {
-	return "somebody else changed " + string(key) + " at the same time. Nothing was written: run the command again"
-}
-
 func (b bucket) delete(ctx context.Context, key string) error {
-	if _, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key}); err != nil {
+	if err := b.deleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key}); err != nil {
 		return fmt.Errorf("delete s3://%s/%s: %w", b.name, key, err)
 	}
 	return nil
-}
-
-// entry is one object in a listing.
-type entry struct {
-	key      string
-	modified time.Time
-}
-
-func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
-	var entries []entry
-	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix})
-	for pages.HasMorePages() {
-		page, err := pages.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list s3://%s/%s: %w", b.name, prefix, err)
-		}
-		for _, o := range page.Contents {
-			// The S3 console makes an object with this name for each folder.
-			if !strings.HasSuffix(*o.Key, "/") {
-				entries = append(entries, entry{*o.Key, aws.ToTime(o.LastModified)})
-			}
-		}
-	}
-	return entries, nil
 }
 
 // account is what the commands of the operator use: one bucket, EC2 and SSM. It reads each object and
@@ -184,6 +125,8 @@ func (i instance) live() bool { return i.state != "terminated" && i.state != "sh
 // The tags that tell an instance where to look.
 const bucketTag, groupTag = "ec2-install-boot-bucket", "ec2-install-boot-group-id"
 
+var errDescribeInstances = errors.New("cannot read the instances from EC2, which needs the right ec2:DescribeInstances")
+
 // instances asks EC2 with a filter. Unlike a list of IDs, a filter leaves out IDs that do not exist.
 func (a *account) instances(ctx context.Context, filter string, values ...string) (map[string]instance, error) {
 	found := map[string]instance{}
@@ -193,7 +136,7 @@ func (a *account) instances(ctx context.Context, filter string, values ...string
 		for pages.HasMorePages() {
 			page, err := pages.NextPage(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("cannot read the instances from EC2, which needs the right ec2:DescribeInstances: %w", err)
+				return nil, fmt.Errorf("%w: %w", errDescribeInstances, err)
 			}
 			for _, r := range page.Reservations {
 				for _, i := range r.Instances {

@@ -7,7 +7,7 @@
 #   --target cli-image  the CLI alone, for operators, pushed as the tag "cli"
 #   --target stage1     stage 1 made from the boot image STAGE1_BASE: /stage1-vmlinuz,
 #                       /stage1-initrd.img and /stage1.sha256. Its kernel is that of STAGE1_BASE.
-#   --target unit       runs the Go unit tests, of the full build and of the stage 1 build
+#   --target unit       tests disk selection and the full and stage 1 Go builds
 
 ARG STAGE1_BASE=docker.io/config0/ec2-boot-image-ubuntu
 
@@ -33,12 +33,28 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
  && ! grep -E 'aws-sdk-go-v2/service/(ec2|ssm|ecr)$|go-containerregistry' /tmp/deps \
  && touch /ok
 
-# The two run side by side.
+# Use stub block devices only, independent of the Go tests.
+FROM golang:1.27 AS unit-disks
+WORKDIR /src
+COPY stage0/rootfs/usr/local/lib/ec2-install-boot/disks.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
+COPY test/disks.sh test/
+COPY rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh rootfs/usr/local/lib/ec2-install-boot/
+COPY stage0/rootfs/usr/local/lib/ec2-install-boot/install-disk.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
+COPY stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
+COPY stage1/rootfs/usr/local/lib/ec2-install-boot/stage1.sh stage1/rootfs/usr/local/lib/ec2-install-boot/
+COPY test/start-os.sh test/stage1-route.sh test/disk-assertions.sh test/boot-disk.sh test/install-disk.sh test/preflight.sh test/complete-request.sh test/install-builtin.sh test/run-installs.sh test/memory-action.sh test/
+USER 65534:65534
+RUN bash test/disks.sh && bash test/boot-disk.sh && bash test/install-disk.sh && bash test/preflight.sh \
+ && bash test/complete-request.sh && bash test/install-builtin.sh && bash test/run-installs.sh && bash test/memory-action.sh \
+ && bash test/stage1-route.sh && bash test/start-os.sh && touch /tmp/ok
+
+# The unit tests run side by side.
 FROM scratch AS unit
 COPY --from=unit-full /ok /ok-full
 COPY --from=unit-stage1 /ok /ok-stage1
+COPY --from=unit-disks /tmp/ok /ok-disks
 
-# COMMIT is what "version" and the reports of stage 0 say.
+# COMMIT is what "version" and the status from stage 0 say.
 FROM source AS cli
 ARG COMMIT=unknown
 RUN --mount=type=cache,target=/root/.cache/go-build \

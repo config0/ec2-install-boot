@@ -1,5 +1,5 @@
 [Unit]
-Description=Hand over the network and switch root to stage 2 on disk 1
+Description=Hand over the network and switch root to stage 2
 DefaultDependencies=no
 AssertPathExists=/etc/initrd-release
 # A unit that stops is always stopped before a unit that starts, if one is ordered after the other.

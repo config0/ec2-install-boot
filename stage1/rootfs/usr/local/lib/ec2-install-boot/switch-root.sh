@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs when ec2-install-boot-switch-root.target has stopped stage 1. Disk 1 is on /mnt/target.
+# Runs when ec2-install-boot-switch-root.target has stopped stage 1. The OS disk is on /mnt/target.
 set -euo pipefail
 say() { echo "ec2-install-boot: $*" >&2; }
 
@@ -33,5 +33,5 @@ done
 rm -rf /run/systemd/netif /run/NetworkManager
 udevadm info --cleanup-db
 
-say "switching root to stage 2 on disk 1"
+say "switching root to stage 2"
 exec systemctl --no-block switch-root /mnt/target

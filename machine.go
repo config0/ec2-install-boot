@@ -9,20 +9,23 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 // answer is what the definition files give, and the mistakes in them.
 type answer struct {
-	found     map[string]setting
-	broken    string   // the mistake that makes the lookup fail. Then each boot without hold ends in stage 0
-	noStage0  []string // a list of scripts is not valid, or one of STAGE0_SCRIPTS is missing: stage 0 stays. Stage 1 does not look
-	noInstall []string // an image or one of STAGE2_SCRIPTS is missing: an install stops before the first write
+	found        map[string]setting
+	broken       string   // the mistake that makes the lookup fail. Then each boot without hold ends in stage 0
+	noStage0     []string // a list of scripts is not valid, or one of STAGE0_SCRIPTS is missing: stage 0 stays. Stage 1 does not look
+	noInstall    []string // an image or one of STAGE2_SCRIPTS is missing: an install stops before the first write
+	invalidImage bool     // a set STAGE1_IMAGE or STAGE2_IMAGE is a flag or not a valid OCI reference
 }
 
-// lookupKeys is the lookup of the instance, for the operator: a mistake is part of the answer.
-func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer, error) {
+// lookupKeysAt is the definition lookup through a reader only. The operator and the memory OS share it.
+func lookupKeysAt(ctx context.Context, s reader, ownKey, group string) (answer, error) {
 	var w answer
-	files, err := filesOf(ctx, a, ownKey, group)
+	files, err := filesOf(ctx, s, ownKey, group)
 	var wrong mistake
 	if errors.As(err, &wrong) {
 		w.broken = string(wrong)
@@ -40,7 +43,7 @@ func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer,
 			w.noStage0 = append(w.noStage0, err.Error())
 		}
 		for _, name := range names {
-			_, there, err := a.get(ctx, scriptFile(name))
+			_, there, err := s.get(ctx, scriptFile(name))
 			if err != nil {
 				return w, err
 			}
@@ -55,7 +58,27 @@ func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer,
 			}
 		}
 	}
+	for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
+		s := w.found[key]
+		if s.value == "" {
+			continue
+		}
+		if strings.HasPrefix(s.value, "-") {
+			w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: looks like a command-line flag", s.from, key, s.value))
+			w.invalidImage = true
+			continue
+		}
+		if _, err := name.ParseReference(s.value); err != nil {
+			w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: %v", s.from, key, s.value, err))
+			w.invalidImage = true
+		}
+	}
 	return w, nil
+}
+
+// lookupKeys is the lookup of the instance, for the operator: a mistake is part of the answer.
+func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer, error) {
+	return lookupKeysAt(ctx, a, ownKey, group)
 }
 
 func (w answer) mistakes() []string {
@@ -77,10 +100,16 @@ type machine struct {
 	answer
 	definition string // the definition it uses. Empty: its own file is broken
 	report     report
+	status     status // instances/<id>/status when it is listed
 }
 
-// machineOf reads what the bucket says about one instance.
+// machineOf reads what the bucket says about one instance. Settings come from disk 1.
 func (a *account) machineOf(ctx context.Context, id string, i instance, known bool, files map[string]time.Time) (machine, error) {
+	return a.machineOfDisk(ctx, id, i, known, files, 1)
+}
+
+// machineOfDisk is machineOf for one OS disk's definition.env.
+func (a *account) machineOfDisk(ctx context.Context, id string, i instance, known bool, files map[string]time.Time, disk int) (machine, error) {
 	if files == nil {
 		files = map[string]time.Time{} // it has no folder yet
 	}
@@ -88,16 +117,17 @@ func (a *account) machineOf(ctx context.Context, id string, i instance, known bo
 	_, m.hold = files["hold"]
 	_, m.local = files["local"]
 	_, m.install = files["install"]
-	own := instanceFile(id, "definition.env")
-	if _, ok := files["definition.env"]; !ok {
+	own := instanceDiskDefinitionFile(id, disk)
+	ownName := fmt.Sprintf("disk%d/definition.env", disk)
+	if _, ok := files[ownName]; !ok {
 		a.objects[own] = object{} // the listing says so already
 	}
-	if _, ok := files["report"]; ok {
-		data, _, err := a.get(ctx, instanceFile(id, "report"))
+	if _, ok := files["status"]; ok {
+		data, _, err := a.get(ctx, instanceFile(id, "status"))
 		if err != nil {
 			return m, err
 		}
-		m.report = parseReport(data)
+		m.status = parseStatus(data)
 	}
 	var err error
 	if m.answer, err = a.lookupKeys(ctx, own, i.group); err != nil {
@@ -105,6 +135,126 @@ func (a *account) machineOf(ctx context.Context, id string, i instance, known bo
 	}
 	m.definition, err = a.definitionOf(ctx, own, i.group)
 	return m, err
+}
+
+// loadReportIfListed reads instances/<id>/report when the listing shows it. Operator show, workflow,
+// and check use machineOf without this; safer and riskier handlers call it before m.next().
+func (a *account) loadReportIfListed(ctx context.Context, m machine) (machine, error) {
+	if _, ok := m.files["report"]; !ok {
+		return m, nil
+	}
+	data, _, err := a.get(ctx, instanceFile(m.id, "report"))
+	if err != nil {
+		return m, err
+	}
+	m.report = parseReport(data)
+	return m, nil
+}
+
+// disk2DeviceNames are how EC2 can attach disk 2 (section 4). Data disks use other names.
+var disk2DeviceNames = []string{"/dev/sdc", "/dev/xvdc"}
+
+// disk2Attached says if EC2 shows a volume at disk 2's device name.
+func disk2Attached(i instance) bool {
+	return slices.ContainsFunc(i.volumes, func(d string) bool { return slices.Contains(disk2DeviceNames, d) })
+}
+
+// disk2Counts says if disk 2's definition lookup can apply: the volume is attached, or disk 2 has its own file.
+func disk2Counts(i instance, files map[string]time.Time) bool {
+	if disk2Attached(i) {
+		return true
+	}
+	if files == nil {
+		return false
+	}
+	_, ok := files["disk2/definition.env"]
+	return ok
+}
+
+// diskDefinition is the lookup of one OS disk: the name it uses, and if a participating disk has a
+// broken own file so the name is not known.
+type diskDefinition struct {
+	name    string
+	unknown bool
+}
+
+// definitionOnDisk looks up the definition of one OS disk independently of the other.
+func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (diskDefinition, error) {
+	var d diskDefinition
+	if disk == 2 && !disk2Counts(i, files) {
+		return d, nil
+	}
+	ownKey := instanceDiskDefinitionFile(id, disk)
+	own, _, err := readFile(ctx, a, ownKey)
+	if errors.As(err, new(mistake)) {
+		d.unknown = true
+		return d, nil
+	}
+	if err != nil {
+		return d, err
+	}
+	if own.d["DEFINITION"] != "" {
+		d.name = own.d["DEFINITION"]
+		return d, nil
+	}
+	d.name, err = a.definitionInherited(ctx, i.group)
+	return d, err
+}
+
+func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, disk2 diskDefinition, err error) {
+	disk1, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 1)
+	if err != nil {
+		return disk1, disk2, err
+	}
+	disk2, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 2)
+	return disk1, disk2, err
+}
+
+// usesDefinition says if a live instance names the definition on disk 1 or on disk 2 when disk 2 counts.
+func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
+	d1, d2, err := a.definitionsOnDisks(ctx, m)
+	if err != nil {
+		return false, err
+	}
+	return d1.name == name || d2.name == name, nil
+}
+
+// machineUsesScript says if the effective script lists on disk 1 or on disk 2 when disk 2 counts name the script.
+func (a *account) machineUsesScript(ctx context.Context, m machine, script string) (bool, error) {
+	for disk := 1; disk <= 2; disk++ {
+		if disk == 2 && !disk2Counts(m.instance, m.files) {
+			continue
+		}
+		w, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		if err != nil {
+			return false, err
+		}
+		for _, key := range scriptKeys {
+			list := w.found[key]
+			names, err := list.scripts(key)
+			if err != nil {
+				raw := strings.FieldsFunc(list.value, func(r rune) bool { return !validName.MatchString("x" + string(r)) })
+				if slices.Contains(raw, script) {
+					return true, nil
+				}
+				continue
+			}
+			if slices.Contains(names, script) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// definitionInherited is the group-id tag definition, or else the default.
+func (a *account) definitionInherited(ctx context.Context, group string) (string, error) {
+	if group != "" {
+		if _, found, err := a.get(ctx, definitionFile(group)); found || err != nil {
+			return group, err
+		}
+	}
+	return "default", nil
 }
 
 // definitionOf names the definition that an instance uses: that of its file ownKey, or else that of
@@ -117,12 +267,7 @@ func (a *account) definitionOf(ctx context.Context, ownKey, group string) (strin
 	if err != nil || own.d["DEFINITION"] != "" {
 		return own.d["DEFINITION"], err
 	}
-	if group != "" {
-		if _, found, err := a.get(ctx, definitionFile(group)); found || err != nil {
-			return group, err
-		}
-	}
-	return "default", nil
+	return a.definitionInherited(ctx, group)
 }
 
 // look reads the instances named on the command line, in that order.
@@ -151,7 +296,11 @@ func (a *account) look(ctx context.Context, ids []string) ([]machine, error) {
 func folders(entries []entry) map[string]map[string]time.Time {
 	found := map[string]map[string]time.Time{}
 	for _, e := range entries {
-		id, name, _ := strings.Cut(strings.TrimPrefix(e.key, "instances/"), "/")
+		rel, ok := strings.CutPrefix(e.key, "instances/")
+		if !ok {
+			continue
+		}
+		id, name, _ := strings.Cut(rel, "/")
 		if found[id] == nil {
 			found[id] = map[string]time.Time{}
 		}
@@ -256,6 +405,47 @@ func (m machine) next() (word, sentence string) {
 	return word, "stage 0 " + sentence
 }
 
+func operatorInstallPending(m machine) bool {
+	_, a := m.files["disk1/install"]
+	_, b := m.files["disk2/install"]
+	return a || b
+}
+
+// operatorPendingInstallCaution is why reboot or clear-hold needs --yes when an install waits. Empty: no install is waiting.
+func operatorPendingInstallCaution(m machine) string {
+	if !operatorInstallPending(m) || filePresent(m.files, "hold") {
+		return ""
+	}
+	var disks []string
+	for _, disk := range []int{1, 2} {
+		if filePresent(m.files, fmt.Sprintf("disk%d/install", disk)) {
+			disks = append(disks, fmt.Sprintf("disk %d", disk))
+		}
+	}
+	return fmt.Sprintf("a pending install would wipe %s at the next boot. To cancel it and stay in the memory OS, run ec2-install-boot instance boot %s --disk 0",
+		strings.Join(disks, " and "), m.id)
+}
+
+func operatorCurrentNextSentence(m machine) string {
+	if _, ok := m.files["hold"]; ok {
+		return "the memory OS stays (hold)"
+	}
+	if operatorInstallPending(m) {
+		if nb := pendingNextboot(m); nb != "" {
+			return fmt.Sprintf("the memory OS installs, then boots %s", nb)
+		}
+		return "the memory OS installs, then stays"
+	}
+	switch requestedBoot(m) {
+	case "disk1":
+		return "boots disk 1"
+	case "disk2":
+		return "boots disk 2"
+	default:
+		return "stays in the memory OS"
+	}
+}
+
 // pendingInstallReboot says why reboot, clear-hold --reboot and clear-local --reboot must stop.
 // hold --reboot and local --reboot may still reboot: they do not install.
 func pendingInstallReboot(m machine) string {
@@ -307,4 +497,256 @@ func mixedPair(found map[string]setting) string {
 	}
 	return fmt.Sprintf("STAGE1_IMAGE comes from %s and STAGE2_IMAGE from %s: with switchroot stage 2 runs on the kernel of stage 1, "+
 		"so set both in one place, from the same build", one.from, two.from)
+}
+
+const diskImageUnknown = "unknown"
+
+// operatorView is what instance show and instance list print. evaluateOperator runs once per machine.
+type operatorView struct {
+	state             int
+	errs, warns       []string
+	sync              string
+	requestedBoot     string
+	currentBoot       string
+	disk1, disk2      string
+	disk1Install      bool
+	disk2Install      bool
+	disk1InstallSince time.Time
+	disk2InstallSince time.Time
+	nextboot          string
+	hold              bool
+	holdSince         time.Time
+	statusWord        string
+	statusSince       time.Time
+	statusCommit      string
+	statusLog         []string
+	disk1Def          diskDefinition
+	disk2Def          diskDefinition
+	disk1Settings     answer
+	disk2Settings     answer
+	disk2Active       bool
+}
+
+func requestedBoot(m machine) string {
+	if _, ok := m.files["hold"]; ok {
+		return "disk0"
+	}
+	if _, ok := m.files[bootDisk1]; ok {
+		return "disk1"
+	}
+	if _, ok := m.files[bootDisk2]; ok {
+		return "disk2"
+	}
+	return "disk0"
+}
+
+// operatorSync implements section 8. Empty: status is not known.
+func operatorSync(m machine) string {
+	if m.status.word == "" {
+		return ""
+	}
+	statusAt := m.files["status"]
+	if requestedBoot(m) != m.status.boot {
+		return "needs a reboot"
+	}
+	for _, key := range []string{"hold", bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install"} {
+		if t, ok := m.files[key]; ok && !statusAt.IsZero() && t.After(statusAt) {
+			return "needs a reboot"
+		}
+	}
+	return "in sync"
+}
+
+func installedDiskImage(m machine, disk int) string {
+	if m.status.word == "" {
+		return diskImageUnknown
+	}
+	if disk == 1 {
+		return m.status.disk1
+	}
+	return m.status.disk2
+}
+
+// runningOSEvidence is which OS is up from the machine the operator loaded (section 8), not a preview.
+type runningOSEvidence struct {
+	Disk    int
+	Certain bool
+}
+
+// operatorRunningOS is the single decision for implicit deploy target and wipe confirmation (sections 8 and 11).
+func operatorRunningOS(m machine) runningOSEvidence {
+	w := m.status.word
+	statusAt := m.files["status"]
+	for _, key := range []string{bootDisk0, bootDisk1, bootDisk2, "hold"} {
+		if _, ok := m.files[key]; !ok {
+			continue
+		}
+		if w == "" {
+			return runningOSEvidence{}
+		}
+		if !statusAt.IsZero() && !m.files[key].Before(statusAt) {
+			return runningOSEvidence{}
+		}
+	}
+	if w == "" {
+		if _, ok := m.files["status"]; ok {
+			return runningOSEvidence{}
+		}
+		return runningOSEvidence{Disk: 0, Certain: true}
+	}
+	if w == stays {
+		return runningOSEvidence{Disk: 0, Certain: true}
+	}
+	if w == runs {
+		if _, ok := m.files[bootDisk1]; ok {
+			return runningOSEvidence{}
+		}
+		if _, ok := m.files[bootDisk2]; ok {
+			return runningOSEvidence{}
+		}
+		return runningOSEvidence{Disk: 0, Certain: true}
+	}
+	if w == starts && m.status.boot == "disk1" {
+		return runningOSEvidence{Disk: 1, Certain: true}
+	}
+	if w == starts && m.status.boot == "disk2" {
+		return runningOSEvidence{Disk: 2, Certain: true}
+	}
+	return runningOSEvidence{}
+}
+
+// operatorInstallWipeCautions is why setup, deploy and instance install need --yes before they wipe (sections 10–11).
+func operatorInstallWipeCautions(m machine, installMask int, nextboot int) []string {
+	run := operatorRunningOS(m)
+	var reasons []string
+	for d := 1; d <= 2; d++ {
+		if installMask&(1<<(d-1)) == 0 || (run.Certain && run.Disk != d) {
+			continue
+		}
+		verb := "may run now"
+		if run.Certain && run.Disk == d {
+			verb = "runs now"
+		}
+		reasons = append(reasons, fmt.Sprintf("disk %d %s, and the install wipes it", d, verb))
+	}
+	if nextboot == 0 && (!run.Certain || run.Disk != 0) {
+		reasons = append(reasons, "no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
+	}
+	return reasons
+}
+
+func pendingNextboot(m machine) string {
+	if _, ok := m.files["disk1/nextboot"]; ok {
+		return "disk1"
+	}
+	if _, ok := m.files["disk2/nextboot"]; ok {
+		return "disk2"
+	}
+	return ""
+}
+
+func appendUnique(dst []string, items ...string) []string {
+	for _, item := range items {
+		if item == "" || slices.Contains(dst, item) {
+			continue
+		}
+		dst = append(dst, item)
+	}
+	return dst
+}
+
+func (a *account) operatorView(ctx context.Context, m machine) (operatorView, error) {
+	state, errs, warns, err := a.evaluateOperator(ctx, m)
+	if err != nil {
+		return operatorView{}, err
+	}
+	_, hold := m.files["hold"]
+	v := operatorView{
+		state:         state,
+		errs:          append([]string{}, errs...),
+		warns:         append([]string{}, warns...),
+		sync:          operatorSync(m),
+		requestedBoot: requestedBoot(m),
+		disk1:         installedDiskImage(m, 1),
+		disk2:         installedDiskImage(m, 2),
+		nextboot:      pendingNextboot(m),
+		hold:          hold,
+		holdSince:     m.files["hold"],
+		statusWord:    m.status.word,
+		statusCommit:  m.status.commit,
+		statusLog:     append([]string{}, m.status.lines...),
+	}
+	if m.status.word != "" {
+		v.currentBoot = m.status.boot
+		v.statusSince = m.files["status"]
+	} else {
+		v.currentBoot = diskImageUnknown
+	}
+	_, v.disk1Install = m.files["disk1/install"]
+	v.disk1InstallSince = m.files["disk1/install"]
+	_, v.disk2Install = m.files["disk2/install"]
+	v.disk2InstallSince = m.files["disk2/install"]
+	v.disk1Def, v.disk2Def, err = a.definitionsOnDisks(ctx, m)
+	if err != nil {
+		return operatorView{}, err
+	}
+	v.disk1Settings = m.answer
+	v.disk2Active = disk2Counts(m.instance, m.files)
+	if v.disk2Active {
+		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.instance.group)
+		if err != nil {
+			return operatorView{}, err
+		}
+	}
+	if m.known {
+		v.errs = appendUnique(v.errs, a.blind(m))
+	}
+	v.errs = appendUnique(v.errs, m.mistakes()...)
+	if v.disk2Active {
+		v.errs = appendUnique(v.errs, v.disk2Settings.mistakes()...)
+	}
+	if w := mixedPair(v.disk1Settings.found); w != "" {
+		v.warns = appendUnique(v.warns, w)
+	}
+	if v.disk2Active {
+		if w := mixedPair(v.disk2Settings.found); w != "" {
+			v.warns = appendUnique(v.warns, w)
+		}
+	}
+	return v, nil
+}
+
+// The list shows definition names. The detailed view also gives the settings and their sources.
+func (v operatorView) definitionOutputFields(detail bool) record {
+	r := record{{"DISK1_DEFINITION", orNil(v.disk1Def.name)}, {"DISK2_DEFINITION", orNil(v.disk2Def.name)}}
+	if detail {
+		r = append(r, v.disk1Settings.fields("DISK1_")...)
+		r = append(r, v.disk2Settings.fields("DISK2_")...)
+	}
+	return r
+}
+
+func (v operatorView) operatorFields(detail bool) record {
+	r := record{
+		{"SYNC", v.sync},
+		{"STATE", v.state},
+		{"STATUS", v.statusWord},
+		{"CURRENT_BOOT", v.currentBoot},
+		{"REQUESTED_BOOT", v.requestedBoot},
+		{"DISK1", v.disk1},
+		{"DISK2", v.disk2},
+		{"HOLD", v.hold},
+		{"DISK1_INSTALL", v.disk1Install},
+		{"DISK2_INSTALL", v.disk2Install},
+		{"NEXTBOOT", v.nextboot},
+	}
+	if detail {
+		r = append(r, field{"HOLD_SINCE", v.holdSince},
+			field{"DISK1_INSTALL_SINCE", v.disk1InstallSince},
+			field{"DISK2_INSTALL_SINCE", v.disk2InstallSince},
+			field{"STATUS_SINCE", v.statusSince},
+			field{"STATUS_COMMIT", v.statusCommit},
+			field{"STATUS_LOG", v.statusLog})
+	}
+	return r
 }

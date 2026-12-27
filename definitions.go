@@ -72,6 +72,10 @@ func (c *call) checkKeys(ctx context.Context, given map[string]string) error {
 			} else if !found {
 				return fmt.Errorf("--%s: %s does not exist. ec2-install-boot definition list shows what there is", flagOf(key), definitionFile(value))
 			}
+		case "KERNEL_OPTIONS":
+			if err := kernelOptionsOK(value); err != nil {
+				return fmt.Errorf("--%s: %w", flagOf(key), err)
+			}
 		case "STAGE0_SCRIPTS", "STAGE2_SCRIPTS":
 			names, err := scriptsOf(value)
 			if err != nil {
@@ -116,19 +120,17 @@ func (s setting) scripts(key string) ([]string, error) {
 	return names, err
 }
 
-func init() {
-	sortScripts = func(found map[string]setting) error {
-		for _, key := range scriptKeys {
-			names, err := found[key].scripts(key)
-			if err != nil {
-				return err
-			}
-			if names != nil {
-				found[key] = setting{strings.Join(names, ","), found[key].from}
-			}
+func sortScripts(found map[string]setting) error {
+	for _, key := range scriptKeys {
+		names, err := found[key].scripts(key)
+		if err != nil {
+			return err
 		}
-		return nil
+		if names != nil {
+			found[key] = setting{strings.Join(names, ","), found[key].from}
+		}
 	}
+	return nil
 }
 
 func definitionList(ctx context.Context, c *call) error { return c.printNames(ctx, "definitions") }
@@ -159,7 +161,7 @@ func definitionShow(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	r := append(record{{"DEFINITION", c.args[0]}}, w.fields()...)
+	r := append(record{{"DEFINITION", c.args[0]}}, w.fields("")...)
 	return c.print(append(r, field{"PROBLEM", strings.Join(w.mistakes(), "; ")}, field{"WARNING", mixedPair(w.found)}))
 }
 
@@ -172,6 +174,13 @@ func definitionCreate(ctx context.Context, c *call) error {
 	})
 }
 
+func definitionSetCLI(ctx context.Context, c *call) error {
+	if err := definitionSet(ctx, c); err != nil {
+		return err
+	}
+	return c.reportMachinesUsingDefinition(ctx, c.args[0])
+}
+
 func definitionSet(ctx context.Context, c *call) error {
 	return c.writeDefinition(ctx, func(there bool) error {
 		if !there {
@@ -182,12 +191,12 @@ func definitionSet(ctx context.Context, c *call) error {
 }
 
 func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) error) error {
+	if err := c.checkKeys(ctx, c.given); err != nil {
+		return err
+	}
 	e, err := c.edit(ctx, definitionFile(c.args[0]))
 	if err == nil {
 		err = refuse(e.old.found)
-	}
-	if err == nil {
-		err = c.checkKeys(ctx, c.given)
 	}
 	if err == nil {
 		err = c.put(ctx, e.key, []byte(e.d.String()), &e.old)
@@ -197,17 +206,61 @@ func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) erro
 	}
 	for _, change := range e.changes {
 		key, _, _ := strings.Cut(change, " ")
-		when := map[string]string{"STAGE0_SCRIPTS": "the next boot of stage 0", "TRANSITION": "the next boot"}[key]
-		if when == "" {
-			when = "the next install"
+		if key == "KERNEL_OPTIONS" {
+			c.say("%s: %s. Each instance that uses it gets this when the memory OS next selects the disk.", c.args[0], change)
+		} else {
+			c.say("%s: %s. Each instance that uses it gets this at the next install.", c.args[0], change)
 		}
-		c.say("%s: %s, from %s of each instance that uses it", c.args[0], change, when)
 	}
 	w, err := c.lookupKeys(ctx, e.key, "")
 	for _, p := range append(w.mistakes(), present(mixedPair(w.found))...) {
 		c.say("%s: warning: %s", c.args[0], p)
 	}
 	return err
+}
+
+// definitionDeleteOnDisks is the per-disk outcome of definitionsOnDisks for definition delete.
+func definitionDeleteOnDisks(id, name, label string, disks []diskDefinition) (blocked bool, user string, advice []string) {
+	if name == "default" {
+		return true, label, nil
+	}
+	var parts []string
+	for n, d := range disks {
+		disk := n + 1
+		if disk == 2 && !d.unknown && d.name == "" {
+			continue
+		}
+		if d.unknown {
+			blocked = true
+			parts = append(parts, fmt.Sprintf("disk %d broken", disk))
+			advice = append(advice, fmt.Sprintf("Fix %s by hand first", instanceDiskDefinitionFile(id, disk)))
+			continue
+		}
+		if d.name == name {
+			blocked = true
+			parts = append(parts, fmt.Sprintf("disk %d", disk))
+			advice = append(advice, fmt.Sprintf("ec2-install-boot instance set %s --disk %d --definition OTHER", id, disk))
+		}
+	}
+	user = label
+	if len(parts) > 0 {
+		user = fmt.Sprintf("%s (%s)", label, strings.Join(parts, ", "))
+	}
+	return blocked, user, advice
+}
+
+func definitionDeleteRefusal(name string, users, advice []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "nothing was deleted: definition %s is in use by %s.", name, strings.Join(users, ", "))
+	if name == "default" {
+		b.WriteString("\ndefinitions/default/definition.env is read for keys a disk does not set. It cannot be deleted.")
+		return b.String()
+	}
+	if advice != nil {
+		b.WriteString("\nGive them another one first:\n")
+		b.WriteString(strings.Join(advice, "\n"))
+	}
+	return b.String()
 }
 
 func definitionDelete(ctx context.Context, c *call) error {
@@ -221,16 +274,25 @@ func definitionDelete(ctx context.Context, c *call) error {
 	if err != nil {
 		return fmt.Errorf("nothing was deleted: %w", err)
 	}
-	var users []string
+	var users, advice []string
 	for _, m := range machines {
-		// Every lookup reads the default. An instance with a broken file could use any definition.
-		if c.uses(m) && (m.definition == name || m.definition == "" || name == "default") {
-			users = append(users, m.label())
+		if !c.uses(m) {
+			continue
 		}
+		d1, d2, err := c.definitionsOnDisks(ctx, m)
+		if err != nil {
+			return err
+		}
+		disks := []diskDefinition{d1, d2}
+		blocked, user, lines := definitionDeleteOnDisks(m.id, name, m.label(), disks)
+		if !blocked {
+			continue
+		}
+		users = append(users, user)
+		advice = append(advice, lines...)
 	}
 	if users != nil {
-		return refusal{msg: fmt.Sprintf("nothing was deleted: definition %s is in use by %s.\nGive them another one first: "+
-			"ec2-install-boot instance set ID... --definition OTHER", name, strings.Join(users, ", "))}
+		return refusal{msg: definitionDeleteRefusal(name, users, advice)}
 	}
 	entries, err := c.list(ctx, "definitions/"+name+"/")
 	if err != nil {
@@ -245,6 +307,21 @@ func definitionDelete(ctx context.Context, c *call) error {
 	return nil
 }
 
+// recognizedDefinitionKey is true only for definitions/<name>/definition.env and
+// instances/<id>/disk1|disk2/definition.env with a valid instance id.
+func recognizedDefinitionKey(key string) bool {
+	parts := strings.Split(key, "/")
+	switch {
+	case len(parts) == 3 && parts[0] == "definitions" && parts[2] == "definition.env":
+		return true
+	case len(parts) == 4 && parts[0] == "instances" && validID.MatchString(parts[1]) &&
+		(parts[2] == "disk1" || parts[2] == "disk2") && parts[3] == "definition.env":
+		return true
+	default:
+		return false
+	}
+}
+
 // scriptUsers returns the files that name the script. A broken file could name it too, so it is an error.
 func (a *account) scriptUsers(ctx context.Context, script string) (users []string, broken error, err error) {
 	for _, folder := range []string{"definitions/", "instances/"} {
@@ -253,7 +330,7 @@ func (a *account) scriptUsers(ctx context.Context, script string) (users []strin
 			return nil, nil, err
 		}
 		for _, e := range entries {
-			if !strings.HasSuffix(e.key, "/definition.env") {
+			if !recognizedDefinitionKey(e.key) {
 				continue
 			}
 			f, _, err := readFile(ctx, a, e.key)
@@ -288,11 +365,15 @@ func scriptSet(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	return scriptUpload(ctx, c, c.args[0], data, c.args[1])
+	return uploadScript(ctx, c, c.args[0], data, c.args[1], true)
 }
 
 // scriptUpload writes scripts/NAME from data. label is the name in mistakes about empty content or line ends.
 func scriptUpload(ctx context.Context, c *call, script string, data []byte, label string) error {
+	return uploadScript(ctx, c, script, data, label, false)
+}
+
+func uploadScript(ctx context.Context, c *call, script string, data []byte, label string, checkMachines bool) error {
 	key := scriptFile(script)
 	if len(bytes.TrimSpace(data)) == 0 {
 		return fmt.Errorf("%s is empty", label)
@@ -324,8 +405,19 @@ func scriptUpload(ctx context.Context, c *call, script string, data []byte, labe
 		return err
 	}
 	c.say("%s: written to %s. It is named by: %s", script, key, cmp.Or(strings.Join(users, ", "), "no file"))
-	c.say("%s: stage 0 runs this version from its next boot on. Stage 2 gets it only at the next install of a machine", script)
+	c.say("%s: the memory OS uses the new script at the next install of each disk that names it", script)
+	c.say("%s: Stage 2 gets it only at the next install", script)
+	if checkMachines {
+		return c.reportMachinesUsingScript(ctx, script)
+	}
 	return nil
+}
+
+func scriptDeleteCLI(ctx context.Context, c *call) error {
+	if err := scriptDelete(ctx, c); err != nil {
+		return err
+	}
+	return c.reportMachinesUsingScript(ctx, c.args[0])
 }
 
 func scriptDelete(ctx context.Context, c *call) error {

@@ -32,7 +32,7 @@ rm -rf "/lib/modules/$version/vmlinuz" "/lib/modules/$version/System.map" /boot/
   /etc/udev/hwdb.bin /usr/lib/udev/hwdb.bin /usr/lib/udev/hwdb.d \
   /usr/share/doc /usr/share/man /usr/share/info /usr/share/locale /usr/share/python3-wheels
 # Only the modules stage 1 needs, and those they need: the disks (nvme, ext4) and the network on
-# EC2 (ena) and in QEMU (virtio). The OS on disk 1 has its own modules.
+# EC2 (ena) and in QEMU (virtio). The installed OS has its own modules.
 # ponytail: a stage 2 without modules for this kernel gets a copy of only these.
 # The output goes to a file first, so that set -e stops the build when modprobe fails.
 modprobe -S "$version" --show-depends -a nvme ext4 ena virtio_net virtio_pci > /tmp/depends
@@ -44,6 +44,9 @@ depmod "$version"
 # Stage 1 runs no scripts: this is what runs those of STAGE2_SCRIPTS in the boot image.
 rm -f /etc/systemd/system/stage2-scripts.service /etc/systemd/system/multi-user.target.wants/stage2-scripts.service \
   /usr/local/sbin/stage2-scripts
+
+# PID 1 treats the system as an initramfs when /etc/initrd-release exists at startup.
+cp /etc/os-release /etc/initrd-release
 
 # The kernel runs /init from the initramfs. ec2-install-boot.service runs boot.sh.
 ln -s usr/lib/systemd/systemd /init

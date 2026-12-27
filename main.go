@@ -1,17 +1,15 @@
 // ec2-install-boot manages the S3 bucket that says what each EC2 instance installs and boots.
 // The same binary runs on the instance, where the boot script uses "self", "lookup" and "export".
-// The stage 1 build (-tags stage1) has only "self show": no install code and no operator commands.
+// The stage 1 build (-tags stage1) has only the instance commands: no install code and no operator commands.
 package main
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
-	"slices"
 	"time"
 
 	smithyhttp "github.com/aws/smithy-go/transport/http"
@@ -31,21 +29,44 @@ func (u unreachableError) Unwrap() error { return u.error }
 
 // run executes the command line. commands.go replaces it with the full set of commands.
 var run = func(args []string, out io.Writer) error {
-	if !slices.Equal(args, []string{"self", "show"}) {
-		return errors.New("usage: ec2-install-boot self show")
+	if len(args) >= 2 && args[0] == "self" {
+		switch args[1] {
+		case "show":
+			if len(args) != 2 {
+				return errors.New("usage: ec2-install-boot self show")
+			}
+			return onInstance(func(ctx context.Context) error { return selfShow(ctx, out) })
+		case "status":
+			return runSelfStatus(args[2:], out)
+		}
 	}
-	return onInstance(func(ctx context.Context) error { return selfShow(ctx, out) })
+	return errors.New("usage: ec2-install-boot self show\n      ec2-install-boot self status runs|stays|starts [BOOT DISK1 DISK2]")
+}
+
+// cliExitCode maps one returned error to a process status. Instance-side unreachable errors stay 75.
+func cliExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var unreachable unreachableError
+	if errors.As(err, &unreachable) {
+		return exitUnreachable
+	}
+	var coded interface{ exitCode() int }
+	if errors.As(err, &coded) {
+		return coded.exitCode()
+	}
+	return 1
 }
 
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("ec2-install-boot: ")
 	if err := run(os.Args[1:], os.Stdout); err != nil {
-		log.Print(err)
-		if errors.As(err, new(unreachableError)) {
-			os.Exit(exitUnreachable)
+		if err.Error() != "" {
+			log.Print(err)
 		}
-		os.Exit(1)
+		os.Exit(cliExitCode(err))
 	}
 }
 
@@ -100,17 +121,5 @@ func selfShow(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	r, err := resolve(ctx, t.bucket, t.id, t.group)
-	if err == nil {
-		err = sortScripts(r.found)
-	}
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, r)
-	return err
+	return t.twoDiskSelfShow(ctx, out)
 }
-
-// sortScripts gives stage 0 the lists of scripts in the order in which the scripts run. A list that is not valid is
-// a mistake. Stage 1 ignores both lists, so its build does nothing here.
-var sortScripts = func(map[string]setting) error { return nil }
