@@ -5,17 +5,26 @@ work=/run/ec2-install-boot
 # stopping: the machine goes down, because a script or the operator rebooted it.
 stopping() { [ "$(systemctl is-system-running)" = stopping ]; }
 
+# self show at the start of an install request. assert_install_request_unchanged and completion rechecks refresh $state.
+memory_install_request_state=
+
+memory_bind_install_request_state() {
+  disk_install_requested disk1 || disk_install_requested disk2 || return 0
+  memory_install_request_state=$state
+}
+
 # True when the install snapshot at boot is stale: S3 moved to hold, another boot, or a new request.
 memory_install_request_superseded_at_exit() {
-  local hold d1 d2 original_at
-  [ -n "${state:-}" ] || return 1
+  local snap hold d1 d2 original_at
+  snap=${memory_install_request_state:-${state:-}}
+  [ -n "$snap" ] || return 1
+  state=$snap
   hold=$(value HOLD)
   d1=$(value DISK1_INSTALL)
   d2=$(value DISK2_INSTALL)
   [ "$hold" = yes ] && return 1
   [ "$d1" != yes ] && [ "$d2" != yes ] && return 1
   original_at=$(value REQUEST_AT)
-  local state
   state=$(ec2-install-boot self show) || return 1
   if [ "$(value HOLD)" = yes ] ||
      [ "$(value BOOT)" != disk0 ] ||
@@ -249,6 +258,7 @@ memory_action() {
     *) die "unknown boot target $boot" ;;
   esac
   if disk_install_requested disk1 || disk_install_requested disk2; then
+    memory_bind_install_request_state
     preflight_installs
     run_installs
     next=$(value NEXTBOOT)

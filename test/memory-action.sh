@@ -76,6 +76,7 @@ patch_state() {
 reset_run() {
   memory_reboot_target=
   memory_disk0_mounted=no
+  memory_install_request_state=
   status_calls=()
   runs_since_calls=()
   status_rc=0
@@ -341,6 +342,49 @@ status_rc=0
 expect_rc publish_flag_succeeds 0 memory_publish_runs_flag "$work/runs-published"
 expect_rc publish_flag_touched 0 test -f "$work/runs-published"
 expect_rc publish_flag_disk2_since 0 test "$(tail -n 1 "$work/runs-since-log")" = "$(<"$work/disk2-since")"
+
+# Regression: assert_install_request_unchanged overwrites $state before exit 0; on_exit must use the boot snapshot.
+guard_supersede_exit_trap() {
+  (
+    trap 'on_exit' EXIT
+    memory_bind_install_request_state
+    memory_mount_disk0
+    install_request_at=$(value REQUEST_AT)
+    superseded_fresh_show
+    assert_install_request_unchanged disk2
+  ) || true
+}
+
+completion_supersede_exit_trap() {
+  (
+    trap 'on_exit' EXIT
+    memory_bind_install_request_state
+    memory_mount_disk0
+    install_request_at=$(value REQUEST_AT)
+    install_completion_phase=yes
+    superseded_fresh_show
+    completion_s3 :
+  ) || true
+}
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state DISK2_INSTALL yes
+patch_state REQUEST_AT 'orig-at-guard'
+memory_bind_install_request_state
+memory_mount_disk0
+: >"$work/status-calls"
+guard_supersede_exit_trap
+expect_rc guard_disk2_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-completion'
+memory_bind_install_request_state
+memory_mount_disk0
+: >"$work/status-calls"
+completion_supersede_exit_trap
+expect_rc completion_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
