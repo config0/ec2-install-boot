@@ -59,6 +59,23 @@ func TestEvaluateWorkflowWatchDoneMemoryOS(t *testing.T) {
 	}
 }
 
+func TestEvaluateWorkflowWatchHandoverFailedStaysNotDone(t *testing.T) {
+	t.Parallel()
+	req := mustUTC(2026, 1, 2, 10, 0)
+	statusAt := mustUTC(2026, 1, 2, 10, 2)
+	ssm := mustUTC(2026, 1, 2, 10, 3)
+	files := map[string]time.Time{"boot/disk0": req, "status": statusAt}
+	body := statusBodyAt(statusAt, stays, "disk0", "img1", "") + statusLineHandoverFailed + "\n"
+	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
+	for i, prog := range []*workflowWatchProgress{nil, {}} {
+		m := watchMachine(t, body, files)
+		got := evaluateWorkflowWatch("i-1", m, ssm, ctx, prog, ssm)
+		if got.Verdict != workflowWatchFailed || got.Reason == "" {
+			t.Fatalf("case %d: handover failed stays must not finish as memory goal: %+v", i, got)
+		}
+	}
+}
+
 func TestEvaluateWorkflowWatchRepairDespiteInstall(t *testing.T) {
 	t.Parallel()
 	req := mustUTC(2026, 1, 2, 10, 0)

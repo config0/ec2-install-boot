@@ -111,6 +111,7 @@ ec2-install-boot() {
       rm -f "$bucket/$3" ;;
     "self boot")
       self_boot_calls=$((self_boot_calls + 1))
+      [ "${EIB_HANDOVER_FAILED:-}" = yes ] || die "final self boot without handover marker env"
       case ${EIB_SELF_BOOT_INSTALL_COMPLETE:-} in
         "$request_at" | absent) ;;
         *) die "self boot without install-complete guard" ;;
@@ -260,6 +261,18 @@ for case_name in new_disk0 hold other_os; do
   echo "PASS: self boot retry superseded on $case_name"
   pass=$((pass + 1))
 done
+
+# Install markers are gone but guarded self boot fails for good: handover env was set on the boot call.
+reset_bucket disk1 disk1
+fail_at="self boot disk1"
+fail_code=1
+begin_completion
+expect_rc handover_self_boot_failed 1 complete_install_request disk1
+boot_count=$(grep -c '^self boot' "$bucket/calls" || true)
+[ "$boot_count" = 1 ] || die "expected one failed final self boot, got $boot_count"
+has_marker instances/i-test/boot/disk0 || die "boot/disk0 should remain when final self boot fails early"
+echo "PASS: permanent final self boot failure after install cleanup"
+pass=$((pass + 1))
 
 # delete on an absent marker succeeds like S3.
 reset_bucket '' disk1

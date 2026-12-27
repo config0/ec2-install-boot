@@ -285,6 +285,7 @@ complete_install_request() {
 
 completion_self_boot() {
   local target=$1 state rc retry_after_75=no guard
+  export EIB_HANDOVER_FAILED=yes
   while :; do
     assert_completion_self_boot_unchanged "$target" "$retry_after_75"
     if [ "$retry_after_75" = yes ] && [ "$(value REQUEST_AT)" = absent ]; then
@@ -292,8 +293,12 @@ completion_self_boot() {
     else
       guard=$install_request_at
     fi
-    EIB_SELF_BOOT_INSTALL_COMPLETE=$guard ec2-install-boot self boot "$target" && return 0
+    EIB_SELF_BOOT_INSTALL_COMPLETE=$guard ec2-install-boot self boot "$target"
     rc=$?
+    if [ "$rc" = 0 ]; then
+      unset EIB_HANDOVER_FAILED
+      return 0
+    fi
     [ "$rc" = 75 ] || return "$rc"
     retry_after_75=yes
     say "cannot reach S3 for the install completion: trying again in 10 seconds"

@@ -26,6 +26,12 @@ const starts = "starts"
 // envRunsSince is set by the memory OS for the whole runs phase. Section 8.
 const envRunsSince = "EIB_RUNS_SINCE"
 
+// envHandoverFailed is set only while the memory OS writes boot/ after an install (section 7).
+const envHandoverFailed = "EIB_HANDOVER_FAILED"
+
+// statusLineHandoverFailed is the first status log line after a failed install-complete self boot.
+const statusLineHandoverFailed = "final boot selection failed"
+
 // statusTimestamp is the RFC3339 time for the first line of status. Runs may use envRunsSince; stays and starts use now.
 func statusTimestamp(word string, now time.Time) (time.Time, error) {
 	if word != runs {
@@ -147,6 +153,10 @@ func parseStatus(data []byte) status {
 	return s
 }
 
+func statusReportsHandoverFailed(s status) bool {
+	return len(s.lines) > 0 && s.lines[0] == statusLineHandoverFailed
+}
+
 func bootWordConsistent(word, boot string) bool {
 	switch word {
 	case runs, stays:
@@ -204,6 +214,9 @@ func selfStatus(ctx context.Context, word string, triple []string) error {
 	fmt.Fprintf(&body, "BOOT=%s\n", boot)
 	fmt.Fprintf(&body, "DISK1=%s\n", disk1)
 	fmt.Fprintf(&body, "DISK2=%s\n", disk2)
+	if word == stays && os.Getenv(envHandoverFailed) == "yes" {
+		fmt.Fprintln(&body, statusLineHandoverFailed)
+	}
 	body.Write(lines)
 	return t.bucket.put(ctx, instanceFile(t.id, "status"), []byte(body.String()), nil)
 }

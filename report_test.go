@@ -1,8 +1,16 @@
+//go:build !stage1
+
 package main
 
 import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 func TestParseStatus(t *testing.T) {
@@ -86,5 +94,40 @@ func TestStatusTimestamp(t *testing.T) {
 				t.Fatalf("got %v err %v", got, err)
 			}
 		})
+	}
+}
+
+func TestSelfStatusHandoverFailedMarker(t *testing.T) {
+	w := newWorld(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
+	w.write("instances/i-1/status", statusBody(stays, "disk0", "img1", "img2"))
+	old := journal
+	journal = func(context.Context) ([]byte, error) {
+		return nil, errors.New("journal unavailable")
+	}
+	t.Cleanup(func() { journal = old })
+	t.Setenv(envHandoverFailed, "yes")
+	if err := run([]string{"self", "status", "stays"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	st := parseStatus([]byte(w.bucket()["instances/i-1/status"]))
+	if !statusReportsHandoverFailed(st) {
+		t.Fatalf("status: %+v", st)
+	}
+	if len(st.lines) < 2 || st.lines[0] != statusLineHandoverFailed || !strings.Contains(st.lines[1], "journal") {
+		t.Fatalf("marker must come before journal text: %+v", st.lines)
+	}
+}
+
+func TestParseStatusHandoverFailedLine(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC).Format(time.RFC3339)
+	body := at + " abc stays\nBOOT=disk0\nDISK1=a\nDISK2=\n" + statusLineHandoverFailed + "\nmore\n"
+	st := parseStatus([]byte(body))
+	if !statusReportsHandoverFailed(st) || !slices.Equal(st.lines, []string{statusLineHandoverFailed, "more"}) {
+		t.Fatalf("parse: %+v", st)
 	}
 }

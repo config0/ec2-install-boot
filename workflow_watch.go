@@ -198,6 +198,9 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 	}
 	if statusAt.After(bootFloor) {
 		if m.status.word == stays {
+			if statusReportsHandoverFailed(m.status) {
+				return workflowWatchFail(id, m, "the memory OS stayed after the installed OS could not be booted")
+			}
 			if ctx.GoalDisk > 0 {
 				return workflowWatchFail(id, m, fmt.Sprintf("the memory OS stayed, but the goal was OS disk %d", ctx.GoalDisk))
 			}
