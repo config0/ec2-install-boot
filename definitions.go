@@ -174,20 +174,16 @@ func definitionCreate(ctx context.Context, c *call) error {
 	})
 }
 
-func definitionSetCLI(ctx context.Context, c *call) error {
-	if err := definitionSet(ctx, c); err != nil {
-		return err
-	}
-	return c.reportMachinesUsingDefinition(ctx, c.args[0])
-}
-
 func definitionSet(ctx context.Context, c *call) error {
-	return c.writeDefinition(ctx, func(there bool) error {
+	if err := c.writeDefinition(ctx, func(there bool) error {
 		if !there {
 			return fmt.Errorf("%s does not exist. To make it: ec2-install-boot definition create %s", definitionFile(c.args[0]), c.args[0])
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	return c.reportMachinesUsingDefinition(ctx, c.args[0])
 }
 
 func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) error) error {
@@ -365,15 +361,11 @@ func scriptSet(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	return uploadScript(ctx, c, c.args[0], data, c.args[1], true)
+	return scriptUpload(ctx, c, c.args[0], data, c.args[1])
 }
 
 // scriptUpload writes scripts/NAME from data. label is the name in mistakes about empty content or line ends.
 func scriptUpload(ctx context.Context, c *call, script string, data []byte, label string) error {
-	return uploadScript(ctx, c, script, data, label, false)
-}
-
-func uploadScript(ctx context.Context, c *call, script string, data []byte, label string, checkMachines bool) error {
 	key := scriptFile(script)
 	if len(bytes.TrimSpace(data)) == 0 {
 		return fmt.Errorf("%s is empty", label)
@@ -407,17 +399,7 @@ func uploadScript(ctx context.Context, c *call, script string, data []byte, labe
 	c.say("%s: written to %s. It is named by: %s", script, key, cmp.Or(strings.Join(users, ", "), "no file"))
 	c.say("%s: the memory OS uses the new script at the next install of each disk that names it", script)
 	c.say("%s: Stage 2 gets it only at the next install", script)
-	if checkMachines {
-		return c.reportMachinesUsingScript(ctx, script)
-	}
-	return nil
-}
-
-func scriptDeleteCLI(ctx context.Context, c *call) error {
-	if err := scriptDelete(ctx, c); err != nil {
-		return err
-	}
-	return c.reportMachinesUsingScript(ctx, c.args[0])
+	return c.reportMachinesUsingScript(ctx, script)
 }
 
 func scriptDelete(ctx context.Context, c *call) error {
@@ -441,5 +423,5 @@ func scriptDelete(ctx context.Context, c *call) error {
 		return err
 	}
 	c.say("%s: deleted", script)
-	return nil
+	return c.reportMachinesUsingScript(ctx, script)
 }

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,48 @@ func (u ui) want(r reply, status int, words ...string) reply {
 	return r
 }
 
+func (u ui) jsonList(path string) []map[string]any {
+	u.t.Helper()
+	r := u.want(u.call("GET", path, ""), http.StatusOK)
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(r.body), &rows); err != nil {
+		u.t.Fatalf("GET %s: %v\n%s", path, err, r.body)
+	}
+	return rows
+}
+
+func (u ui) jsonShow(path string) map[string]any {
+	u.t.Helper()
+	r := u.want(u.call("GET", path, ""), http.StatusOK)
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(r.body), &doc); err != nil {
+		u.t.Fatalf("GET %s: %v\n%s", path, err, r.body)
+	}
+	return doc
+}
+
+func uiWantShowFields(t *testing.T, doc map[string]any) {
+	t.Helper()
+	want := instanceShowJSONFieldNames()
+	got := slices.Collect(maps.Keys(doc))
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("instance show fields\ngot  %v\nwant %v", got, want)
+	}
+}
+
+func uiRow(t *testing.T, rows []map[string]any, id string) map[string]any {
+	t.Helper()
+	for _, row := range rows {
+		if row["INSTANCE_ID"] == id {
+			return row
+		}
+	}
+	t.Fatalf("no row for %s", id)
+	return nil
+}
+
 // needsYes checks that the API refuses and says that "yes": true goes on, and that it wrote and rebooted nothing.
 func (u ui) needsYes(path, body string, words ...string) {
 	u.t.Helper()
@@ -93,6 +136,22 @@ func (u ui) needsYes(path, body string, words ...string) {
 		u.t.Errorf("%s changed the bucket without yes", path)
 	}
 	u.rebooted(path)
+}
+
+// badRequestNoSideEffects checks HTTP 400 and that nothing was written or rebooted.
+func (u ui) badRequestNoSideEffects(method, path, body string, words ...string) {
+	u.t.Helper()
+	before := u.bucket()
+	u.Calls()
+	u.want(u.call(method, path, body), http.StatusBadRequest, words...)
+	if !maps.Equal(before, u.bucket()) {
+		u.t.Errorf("%s %s changed the bucket", method, path)
+	}
+	for _, call := range u.Calls() {
+		if strings.HasPrefix(call, "ec2:RebootInstances ") {
+			u.t.Fatalf("%s %s rebooted: %s", method, path, call)
+		}
+	}
 }
 
 // refuses checks that the API refuses and that "yes": true does not go on.
@@ -150,15 +209,86 @@ func TestUIReads(t *testing.T) {
 	u := newUI(t)
 	u.want(u.call("GET", "/api/bucket", ""), 200, fakeaws.Bucket, "eu-west-1")
 	u.want(u.call("GET", "/api/version", ""), 200, "commit")
-	u.want(u.call("GET", "/api/instances", ""), 200, `"INSTANCE_ID": "i-1"`)
-	u.want(u.call("GET", "/api/instances?definition=default", ""), 200, `"i-1"`)
-	u.want(u.call("GET", "/api/instances/i-1", ""), 200, `"NEXT_BOOT"`, `"STAGE1_IMAGE_FROM"`)
 	u.want(u.call("GET", "/api/definitions", ""), 200, "default")
 	u.want(u.call("GET", "/api/scripts", ""), 200, "[]")
 	r := u.want(u.call("GET", "/api/check", ""), 200, `"FINDINGS"`)
 	if r.json()["INSTANCES"] != float64(1) {
 		t.Errorf("check: %s", r.body)
 	}
+
+	list := u.jsonList("/api/instances")
+	i1 := uiRow(t, list, "i-1")
+	if i1["EC2_STATE"] != "running" || i1["DISK1_DEFINITION"] != "default" || i1["DISK1"] != diskImageUnknown ||
+		i1["DISK2_DEFINITION"] != nil || i1["HOLD"] != false || i1["REQUESTED_BOOT"] != "disk0" {
+		t.Errorf("list row i-1: %v", i1)
+	}
+	filter := u.jsonList("/api/instances?definition=default")
+	if len(filter) != 1 || filter[0]["INSTANCE_ID"] != "i-1" {
+		t.Errorf("definition=default list: %v", filter)
+	}
+
+	show := u.jsonShow("/api/instances/i-1")
+	uiWantShowFields(t, show)
+	if show["DISK1_DEFINITION"] != "default" || show["DISK1_STAGE2_IMAGE"] != u.two ||
+		show["DISK1_STAGE2_IMAGE_FROM"] != defaultFile || show["CURRENT_BOOT"] != diskImageUnknown ||
+		show["SYNC"] != "" || show["STATUS"] != "" {
+		t.Errorf("show i-1 defaults: %v", show)
+	}
+	if errs, _ := show["ERRORS"].([]any); len(errs) != 0 {
+		t.Errorf("show i-1 errors: %v", errs)
+	}
+
+	u.aged("instances/i-1/status", statusBody(stays, "disk0", u.two, ""), 10*time.Minute)
+	u.aged("instances/i-1/boot/disk0", "", 10*time.Minute)
+	u.aged("instances/i-1/disk1/install", "", 5*time.Minute)
+	u.write("instances/i-1/hold", "")
+
+	list = u.jsonList("/api/instances")
+	i1 = uiRow(t, list, "i-1")
+	if i1["DISK1"] != u.two || i1["SYNC"] != "needs a reboot" || i1["STATUS"] != stays ||
+		i1["DISK1_INSTALL"] != true || i1["CURRENT_BOOT"] != "disk0" {
+		t.Errorf("list row i-1 with status: %v", i1)
+	}
+	show = u.jsonShow("/api/instances/i-1")
+	if show["HOLD"] != true || show["REQUESTED_BOOT"] != "disk0" || show["STATE"].(float64) != 1 {
+		t.Errorf("show i-1 hold and state 1: %v", show)
+	}
+	if warns, _ := show["WARNINGS"].([]any); len(warns) != 0 {
+		t.Errorf("show i-1 warnings: %v", warns)
+	}
+
+	u.Instances["i-d2"] = fakeaws.New("web")
+	u.Instances["i-d2"].Volumes = append(u.Instances["i-d2"].Volumes, "/dev/sdc")
+	u.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	u.write("definitions/db/definition.env", "TRANSITION=kexec\n")
+	u.write("instances/i-d2/disk1/definition.env", "DEFINITION=db\nKERNEL_OPTIONS=on-disk1\n")
+	u.write("instances/i-d2/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-disk2\nSTAGE2_IMAGE="+u.two+"\n")
+	u.write("instances/i-d2/status", statusBody(runs, "disk0", "img1", "img2"))
+	d2 := u.jsonShow("/api/instances/i-d2")
+	if d2["DISK1_DEFINITION"] != "db" || d2["DISK2_DEFINITION"] != "web" ||
+		d2["DISK1_KERNEL_OPTIONS_FROM"] != "instances/i-d2/disk1/definition.env" ||
+		d2["DISK2_KERNEL_OPTIONS_FROM"] != "instances/i-d2/disk2/definition.env" ||
+		d2["DISK2_STAGE2_IMAGE_FROM"] != "instances/i-d2/disk2/definition.env" ||
+		d2["DISK1"] != "img1" || d2["DISK2"] != "img2" {
+		t.Errorf("show i-d2 per-disk: %v", d2)
+	}
+	d2row := uiRow(t, u.jsonList("/api/instances?definition=web"), "i-d2")
+	if d2row["DISK2_DEFINITION"] != "web" {
+		t.Errorf("list web keeps disk 2 definition: %v", d2row)
+	}
+
+	u.Instances["i-c0de"] = fakeaws.New("web")
+	u.write("instances/i-c0de/boot/disk1", "")
+	noStatus := u.jsonShow("/api/instances/i-c0de")
+	if noStatus["REQUESTED_BOOT"] != "disk1" || noStatus["DISK1"] != diskImageUnknown ||
+		noStatus["STATE"].(float64) != 3 {
+		t.Errorf("boot disk1 without status: %v", noStatus)
+	}
+	warns, _ := noStatus["WARNINGS"].([]any)
+	if len(warns) != 1 || warns[0] != e4NoStatusWarn {
+		t.Errorf("missing status warning: %v", warns)
+	}
+
 	u.want(u.call("GET", "/api/instances/i-99", ""), 400, "EC2 does not know i-99")
 	u.want(u.call("GET", "/api/instances/x", ""), 400, "not a valid instance id")
 	u.want(u.call("GET", "/api/definitions/nope", ""), 400, "does not exist")
@@ -176,27 +306,57 @@ func TestUIReadsAgain(t *testing.T) {
 
 func TestUIInstanceActions(t *testing.T) {
 	u := newUI(t)
+	u.write("instances/i-1/status", statusBody(runs, "disk0", u.two, ""))
+
 	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1"]}`), 200, "i-1: hold is set")
 	u.has("instances/i-1/hold", true)
 	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"]}`), 200, "hold is removed")
-	u.want(u.call("POST", "/api/instances/local", `{"ids":["i-1"]}`), 200, "local is set")
-	u.want(u.call("POST", "/api/instances/clear-local", `{"ids":["i-1"]}`), 200, "local is removed")
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"]}`), 200, "wipes disk 1, installs "+u.two)
-	u.has("instances/i-1/install", true)
-	u.want(u.call("POST", "/api/instances/clear-install", `{"ids":["i-1"]}`), 200, "install is removed")
-	u.Calls()
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"reboot":true}`), 200, "i-1: rebooted")
-	u.rebooted("install --reboot", "i-1")
-	u.want(u.call("POST", "/api/instances/clear-install", `{"ids":["i-1"]}`), 200)
+
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1"}`), 200, "disk 1 install is set", "Next boot: the memory OS installs")
+	u.has("instances/i-1/disk1/install", true)
+	u.has("instances/i-1/boot/disk0", true)
+	u.rebooted("install without reboot")
+
+	u.want(u.call("POST", "/api/instances/boot", `{"ids":["i-1"],"disk":"0"}`), 200, "boot/disk0 is set")
+	u.has("instances/i-1/disk1/install", false)
+
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","boot":"1","reboot":true,"yes":true}`), 200, "i-1: rebooted", "then boots disk1")
+	u.has("instances/i-1/disk1/nextboot", true)
+	u.rebooted("install with nextboot", "i-1")
+	u.ok("instance boot i-1 --disk 0")
+
 	u.want(u.call("POST", "/api/instances/reboot", `{"ids":["i-1"]}`), 200, "i-1: rebooted")
-	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"TRANSITION":"kexec"}}`), 200, "TRANSITION")
-	if got := u.bucket()["instances/i-1/definition.env"]; got != "TRANSITION=kexec\n" {
-		t.Errorf("the own file is %q", got)
+	u.rebooted("reboot", "i-1")
+
+	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"disk":"1","keys":{"KERNEL_OPTIONS":"ui-opts"}}`), 200, "KERNEL_OPTIONS")
+	if got := u.bucket()[ownDisk1]; !strings.Contains(got, "KERNEL_OPTIONS=ui-opts") {
+		t.Errorf("disk 1 settings are %q", got)
 	}
-	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"TRANSITION":""}}`), 200)
+	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"TRANSITION":"kexec"}}`), 200, "TRANSITION")
+	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"KERNEL_OPTIONS":""}}`), 200)
+	if strings.Contains(u.bucket()[ownDisk1], "KERNEL_OPTIONS=") {
+		t.Errorf("empty keys value should remove KERNEL_OPTIONS: %q", u.bucket()[ownDisk1])
+	}
+	if got := u.bucket()[ownDisk1]; !strings.Contains(got, "TRANSITION=kexec") {
+		t.Errorf("disk 1 settings are %q", got)
+	}
+
+	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
+	u.write("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"))
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"2","boot":"2","yes":true}`), 200, "disk 2 install is set")
+	u.has("instances/i-1/disk2/nextboot", true)
+
 	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1"]}`), 200)
-	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"]}`), 200)
+	u.needsYes("/api/instances/clear-hold", `{"ids":["i-1"]}`, "pending install", "instance boot i-1 --disk 0")
+	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"],"yes":true}`), 200, "hold is removed")
+
+	u.Instances["i-1"].State = "terminated"
 	u.want(u.call("POST", "/api/instances/forget", `{"ids":["i-1"]}`), 200, "deleted")
+	for k := range u.bucket() {
+		if strings.HasPrefix(k, "instances/i-1/") {
+			t.Fatalf("forget left %s", k)
+		}
+	}
 }
 
 // Each refusal of the CLI, once: the same sentence, a status, and nothing written.
@@ -206,64 +366,73 @@ func TestUIRefusals(t *testing.T) {
 	u.Instances["i-3"] = fakeaws.New("")
 	u.Instances["i-3"].State = "stopped"
 
+	for _, path := range []string{"/api/instances/local", "/api/instances/clear-local", "/api/instances/clear-install"} {
+		u.want(u.call("POST", path, `{"ids":["i-1"]}`), 400, "unknown action")
+	}
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"]}`), 400, "needs --disk")
+	u.want(u.call("POST", "/api/instances/boot", `{"ids":["i-1"]}`), 400, "needs --disk")
+	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1"],"disk":"1"}`), 400, "disk is only for install and boot")
+	u.want(u.call("POST", "/api/instances/reboot", `{"ids":["i-1"],"boot":"1"}`), 400, "boot is only for install")
+
 	// What "yes": true passes.
 	u.write("instances/i-1/hold", "")
-	u.needsYes("/api/instances/install", `{"ids":["i-1"]}`, "hold is set, so nothing will be installed", "instance install i-1 --yes")
-	u.needsYes("/api/instances/hold", `{"ids":["i-1"],"reboot":true}`, "was on hold already", "To reboot after a warning")
+	u.needsYes("/api/instances/install", `{"ids":["i-1"],"disk":"1"}`, "may run now", "instance install i-1 --disk 1 --yes")
+	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1"],"reboot":true}`), 200, "rebooted")
+	u.rebooted("hold --reboot on hold", "i-1")
 	u.needsYes("/api/instances/reboot", `{"ids":["i-1"]}`, "it is on hold since", "instance reboot i-1 --yes")
 	u.ok("instance clear-hold i-1")
-	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "INSTANCE_ID")
-	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances")
-	// The command that is suggested has the flags of the request: --reboot where the command takes it.
-	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"],"reboot":true}`, "instance install i-1 i-2 --reboot --yes")
-	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"],"reboot":true}`, "instance reboot i-1 i-2 --yes")
-	// hold writes first, and only the reboot waits for yes.
-	r := u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1","i-2"],"reboot":true}`), http.StatusConflict, "it would reboot 2 instances")
-	if r.json()["need_yes"] != true {
-		t.Errorf("no need_yes: %s", r.body)
-	}
-	u.rebooted("hold of 2 instances")
+	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"],"disk":"1"}`, "this is for 2 instances", "INSTANCE_ID")
+	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "instance reboot i-1 i-2 --yes")
+	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"],"disk":"1","reboot":true}`, "instance install i-1 i-2 --disk 1 --reboot --yes")
+	u.write("instances/i-1/status", statusBody(starts, "disk1", u.two, ""))
+	u.write("instances/i-1/boot/disk1", "")
+	u.needsYes("/api/instances/install", `{"ids":["i-1","i-1"],"disk":"1"}`, "may run now", "instance install i-1 --disk 1 --yes")
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1","i-1"],"disk":"1","yes":true}`), 200, "disk 1 install is set")
+	u.ok("instance boot i-1 --disk 0")
+
+	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1","i-2"],"reboot":true}`), 200, "rebooted")
+	u.rebooted("hold fleet reboot", "i-1", "i-2")
 	u.ok("instance clear-hold i-1 i-2")
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1","i-2"],"yes":true}`), 200, "i-2: install is set")
-	u.ok("instance clear-install i-1 i-2")
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1","i-2"],"disk":"1","yes":true}`), 200, "i-2: disk 1 install is set")
+	u.ok("instance boot i-1 --disk 0")
+	u.ok("instance boot i-2 --disk 0")
+
+	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "instance reboot i-1 i-2 --yes")
 
 	// What it does not pass.
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"]}`), 200)
-	for _, verb := range []string{"reboot", "clear-hold", "clear-local"} {
-		u.refuses("/api/instances/"+verb, `{"ids":["i-1"],"reboot":true,"yes":true}`, "pending install", "instance clear-install i-1")
-	}
-	u.ok("instance clear-install i-1")
-	u.refuses("/api/instances/install", `{"ids":["i-99"],"yes":true}`, "nothing was written", "EC2 does not know i-99")
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","yes":true}`), 200)
+	u.needsYes("/api/instances/reboot", `{"ids":["i-1"]}`, "a pending install", "instance boot i-1 --disk 0")
+	u.want(u.call("POST", "/api/instances/reboot", `{"ids":["i-1"],"yes":true}`), 200, "i-1: rebooted")
+	u.ok("instance boot i-1 --disk 0")
+	u.refuses("/api/instances/install", `{"ids":["i-99"],"disk":"1","yes":true}`, "nothing was written", "EC2 does not know i-99")
 	u.refuses("/api/instances/reboot", `{"ids":["i-3"],"yes":true}`, "i-3: it is stopped, so it cannot be rebooted")
 	u.Instances["i-2"].NoProfile = true
-	u.refuses("/api/instances/install", `{"ids":["i-2"],"yes":true}`, "i-2: it has no instance profile")
-	u.write("instances/i-1/definition.env", "STAGE2_IMAGE="+u.two+"x\n")
-	u.refuses("/api/instances/install", `{"ids":["i-1"],"yes":true}`, "the registry does not give the image")
-	u.write("instances/i-1/definition.env", "")
+	u.refuses("/api/instances/install", `{"ids":["i-2"],"disk":"1","yes":true}`, "i-2: it has no instance profile")
+	u.write(ownDisk1, "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"x\n")
+	u.refuses("/api/instances/install", `{"ids":["i-1"],"disk":"1","yes":true}`, "the registry does not give the image")
+	u.write(ownDisk1, "")
 	u.write("instances/i-1/hold", "")
-	u.refuses("/api/instances/forget", `{"ids":["i-1"]}`, "has hold or install")
-	r = u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-99"]}`), http.StatusConflict, "this has no effect on that machine")
+	u.write("instances/i-1/disk1/install", "")
+	u.refuses("/api/instances/forget", `{"ids":["i-1"]}`, "running in EC2")
+	r := u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-99"]}`), http.StatusConflict, "this has no effect on that machine")
 	if r.json()["need_yes"] == true {
 		t.Errorf("need_yes for a machine that EC2 does not know: %s", r.body)
 	}
 
-	// A machine that is not running cannot be rebooted, with yes or without.
-	u.ok("instance clear-hold i-1")
+	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"],"yes":true}`), 200, "hold is removed")
+	u.ok("instance boot i-1 --disk 0")
 	r = u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-3"],"reboot":true,"yes":true}`), http.StatusConflict, "i-3 is stopped")
 	if r.json()["need_yes"] == true {
 		t.Errorf("need_yes for a machine that is stopped: %s", r.body)
 	}
-	u.ok("instance clear-hold i-3")
 
-	// A pending install and no reboot: clear-hold is a warning, which yes passes.
 	u.ok("instance hold i-1")
-	u.ok("instance install i-1 --yes")
-	u.needsYes("/api/instances/clear-hold", `{"ids":["i-1"]}`, "a pending install", "would wipe disk 1")
+	u.ok("instance install i-1 --disk 1 --yes")
+	u.needsYes("/api/instances/clear-hold", `{"ids":["i-1"]}`, "a pending install", "instance boot i-1 --disk 0")
 	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"],"yes":true}`), 200, "hold is removed")
-	u.ok("instance clear-install i-1")
+	u.ok("instance boot i-1 --disk 0")
 	u.write("instances/i-1/hold", "")
 
-	// The definition and the scripts.
 	u.refusesOther("DELETE", "/api/definitions/default", "in use by", "i-1")
 	u.write("scripts/fix.sh", "#!/bin/sh\n")
 	u.write(defaultFile, "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\nSTAGE0_SCRIPTS=fix.sh\n")
@@ -299,6 +468,11 @@ func TestUIBadRequests(t *testing.T) {
 	// A key that no command knows is refused, and nothing is written.
 	before := u.bucket()
 	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"STAGE0_SCRIPT":"x.sh"}}`), 400, "STAGE0_SCRIPT", "is not a key of this file")
+	u.badRequestNoSideEffects("PUT", "/api/instances", `{"ids":["i-1"],"disk":"","keys":{"KERNEL_OPTIONS":"x"}}`, "disk cannot be empty")
+	u.badRequestNoSideEffects("PUT", "/api/instances", `{"ids":["i-1"],"disk":null,"keys":{"KERNEL_OPTIONS":"x"}}`, "disk cannot be null")
+	u.badRequestNoSideEffects("POST", "/api/instances/install", `{"ids":["i-1"],"disk":""}`, "disk cannot be empty")
+	u.badRequestNoSideEffects("POST", "/api/instances/boot", `{"ids":["i-1"],"disk":null}`, "disk cannot be null")
+	u.badRequestNoSideEffects("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","boot":""}`, "boot cannot be empty")
 	u.want(u.call("POST", "/api/definitions/new", `{"keys":{"STAGE0_SCRIPT":"x.sh"}}`), 400, "STAGE0_SCRIPT", "is not a key of this file")
 	u.want(u.call("POST", "/api/definitions/new", `{"keys":{"DEFINITION":"default"}}`), 400, "DEFINITION", "is not a key of this file")
 	etag, _ := u.want(u.call("GET", "/api/definitions/default", ""), 200).json()["ETAG"].(string)
@@ -327,7 +501,7 @@ func TestUIAWSError(t *testing.T) {
 	}
 	u.want(u.call("GET", "/api/instances", ""), http.StatusBadGateway, "ec2:DescribeInstances")
 	u.want(u.call("GET", "/api/instances/i-1", ""), http.StatusBadGateway, "ec2:DescribeInstances")
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"]}`), http.StatusBadGateway, "ec2:DescribeInstances")
+	u.want(u.call("POST", "/api/instances/reboot", `{"ids":["i-1"]}`), http.StatusBadGateway, "ec2:DescribeInstances")
 	u.Fail = func(call string) (int, string) { return 403, "AccessDenied" }
 	u.want(u.call("GET", "/api/definitions", ""), http.StatusBadGateway, "AccessDenied", "s3:ListBucket")
 }
@@ -370,8 +544,21 @@ func TestUICheckFindings(t *testing.T) {
 	}
 }
 
-func TestUIReport(t *testing.T) {
+func TestUIStatus(t *testing.T) {
 	u := newUI(t)
-	u.aged("instances/i-1/report", time.Now().UTC().Format(time.RFC3339)+" "+strings.Repeat("a", 40)+" stays\nline\n", time.Minute)
-	u.want(u.call("GET", "/api/instances/i-1", ""), 200, `"NOW": "stage 0 stays"`, "line")
+	body := statusBody(stays, "disk0", u.two, "") + "ok line\nvisible\x00gone\xff\n"
+	u.write("instances/i-1/status", body)
+	show := u.jsonShow("/api/instances/i-1")
+	if show["STATUS"] != stays || show["CURRENT_BOOT"] != "disk0" || show["STATUS_COMMIT"] != "abc" ||
+		show["DISK1"] != u.two || show["DISK2"] != "" {
+		t.Errorf("status fields: %v", show)
+	}
+	log, ok := show["STATUS_LOG"].([]any)
+	if !ok || len(log) != 2 || log[0] != "ok line" {
+		t.Errorf("STATUS_LOG: %v", show["STATUS_LOG"])
+	}
+	dirty, _ := log[1].(string)
+	if strings.ContainsAny(dirty, "\x00\xff") || !strings.HasPrefix(dirty, "visible") {
+		t.Errorf("STATUS_LOG control characters: %q", dirty)
+	}
 }

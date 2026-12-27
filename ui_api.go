@@ -102,7 +102,22 @@ func decodeBody(r *http.Request, v any) error {
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
 	}
-	if err := json.Unmarshal(data, v); err != nil {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("bad JSON: null body")
+	}
+	return decodeStrictJSON(data, v)
+}
+
+func decodeStrictJSON(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("bad JSON: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return errors.New("bad JSON: only one value allowed")
+		}
 		return fmt.Errorf("bad JSON: %w", err)
 	}
 	return nil
@@ -142,26 +157,68 @@ func validDefinition(name string) error {
 	return nil
 }
 
+// jsonDisk, jsonBoot and jsonDefinition are optional string fields in an API body.
+// Omitted means CLI defaults apply. Explicit null or "" is invalid.
+
+type jsonDisk string
+
+func (d *jsonDisk) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "disk", (*string)(d))
+}
+
+type jsonBoot string
+
+func (b *jsonBoot) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "boot", (*string)(b))
+}
+
+type jsonDefinition string
+
+func (d *jsonDefinition) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "definition", (*string)(d))
+}
+
+func decodeNamedJSONField(data []byte, field string, dst *string) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return fmt.Errorf("%s cannot be null", field)
+	}
+	var v string
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v == "" {
+		return fmt.Errorf("%s cannot be empty", field)
+	}
+	*dst = v
+	return nil
+}
+
 type instanceBody struct {
 	IDs    []string `json:"ids"`
 	Reboot bool     `json:"reboot"`
 	Yes    bool     `json:"yes"`
+	Disk   jsonDisk `json:"disk"`
+	Boot   jsonBoot `json:"boot"`
 }
 
 // instanceVerbs are the actions of an instance, with the command that does each.
 var instanceVerbs = map[string]func(context.Context, *call) error{
-	"install":       riskier("install", true),
-	"hold":          safer("hold", true),
-	"local":         safer("local", true),
-	"clear-install": safer("install", false),
-	"clear-hold":    riskier("hold", false),
-	"clear-local":   riskier("local", false),
-	"reboot":        riskier("", false),
-	"forget":        instanceForget,
+	"install":    instanceInstall,
+	"boot":       instanceBoot,
+	"hold":       instanceHold,
+	"clear-hold": instanceClearHold,
+	"reboot":     instanceReboot,
+	"forget":     instanceForgetCLI,
 }
 
 // takesReboot are the actions whose command has the flag --reboot.
-var takesReboot = map[string]bool{"install": true, "clear-install": true, "hold": true, "clear-hold": true, "local": true, "clear-local": true}
+var takesReboot = map[string]bool{"install": true, "boot": true, "hold": true, "clear-hold": true}
+
+// instanceTakesYes are the actions whose command has the flag --yes.
+var instanceTakesYes = map[string]bool{"install": true, "boot": true, "hold": true, "clear-hold": true, "reboot": true}
+
+// instanceNeedsDisk are the actions that require a disk in the JSON body.
+var instanceNeedsDisk = map[string]bool{"install": true, "boot": true}
 
 // validKeys refuses a key that the commands do not know. DEFINITION is only for an instance.
 func validKeys(given map[string]string, instance bool) error {
@@ -176,41 +233,131 @@ func validKeys(given map[string]string, instance bool) error {
 	return nil
 }
 
+func normalizeInstanceIDs(ids []string) ([]string, error) {
+	if err := validIDs(ids); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, id := range ids {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func instanceActionTyped(verb string, ids []string, body instanceBody) string {
+	s := fmt.Sprintf("ec2-install-boot instance %s %s", verb, strings.Join(ids, " "))
+	if body.Disk != "" {
+		s += " --disk " + string(body.Disk)
+	}
+	if body.Boot != "" {
+		s += " --boot " + string(body.Boot)
+	}
+	if body.Reboot && takesReboot[verb] {
+		s += " --reboot"
+	}
+	return s
+}
+
+func validateInstanceAction(verb string, body instanceBody) error {
+	if body.Boot != "" && verb != "install" {
+		return errors.New("boot is only for install")
+	}
+	if body.Disk != "" && !instanceNeedsDisk[verb] {
+		return errors.New("disk is only for install and boot")
+	}
+	if body.Reboot && !takesReboot[verb] && verb != "reboot" {
+		return errors.New("reboot is not allowed for this action")
+	}
+	if body.Yes && !instanceTakesYes[verb] {
+		return errors.New("yes is not allowed for this action")
+	}
+	if instanceNeedsDisk[verb] && body.Disk == "" {
+		switch verb {
+		case "install":
+			return fmt.Errorf("instance install needs --disk 1, 2 or 1,2")
+		case "boot":
+			return fmt.Errorf("instance boot needs --disk 0, 1 or 2")
+		}
+	}
+	return nil
+}
+
+func applyInstanceActionSetters(c *call, verb string, body instanceBody) error {
+	switch verb {
+	case "install":
+		if err := c.setInstallDisk(string(body.Disk)); err != nil {
+			return err
+		}
+		if body.Boot != "" {
+			if err := c.setInstallBootTarget(string(body.Boot)); err != nil {
+				return err
+			}
+		}
+	case "boot":
+		if err := c.setOperatorBootDisk(string(body.Disk)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func runInstanceVerb(ctx context.Context, a *account, verb string, body instanceBody) (string, error) {
 	fn, ok := instanceVerbs[verb]
 	if !ok {
 		return "", fmt.Errorf("unknown action %q", verb)
 	}
-	if err := validIDs(body.IDs); err != nil {
+	ids, err := normalizeInstanceIDs(body.IDs)
+	if err != nil {
 		return "", err
 	}
-	return commandRun(ctx, a, fn, func(c *call) {
-		c.args = body.IDs
+	if err := validateInstanceAction(verb, body); err != nil {
+		return "", err
+	}
+	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
+		if err := applyInstanceActionSetters(c, verb, body); err != nil {
+			return err
+		}
+		return fn(ctx, c)
+	}, func(c *call) {
+		c.args = ids
 		c.reboot = body.Reboot
 		c.yes = body.Yes
-		c.typed = fmt.Sprintf("ec2-install-boot instance %s %s", verb, strings.Join(body.IDs, " "))
-		if body.Reboot && takesReboot[verb] {
-			c.typed += " --reboot"
-		}
+		c.typed = instanceActionTyped(verb, ids, body)
 	})
 }
 
 type instanceSetBody struct {
 	IDs  []string          `json:"ids"`
 	Keys map[string]string `json:"keys"`
+	Disk jsonDisk          `json:"disk"`
 }
 
 func runInstanceSet(ctx context.Context, a *account, body instanceSetBody) (string, error) {
-	if err := validIDs(body.IDs); err != nil {
+	ids, err := normalizeInstanceIDs(body.IDs)
+	if err != nil {
 		return "", err
 	}
 	if err := validKeys(body.Keys, true); err != nil {
 		return "", err
 	}
-	return commandRun(ctx, a, instanceSet, func(c *call) {
-		c.args = body.IDs
+	disk := "1"
+	if body.Disk != "" {
+		disk = string(body.Disk)
+	}
+	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
+		if err := c.setSettingsDisk(disk); err != nil {
+			return err
+		}
+		return instanceSet(ctx, c)
+	}, func(c *call) {
+		c.args = ids
 		c.given = body.Keys
-		c.typed = "ec2-install-boot instance set " + strings.Join(body.IDs, " ")
+		c.typed = "ec2-install-boot instance set " + strings.Join(ids, " ")
+		if body.Disk != "" {
+			c.typed += " --disk " + disk
+		}
 	})
 }
 

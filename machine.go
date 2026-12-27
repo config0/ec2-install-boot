@@ -94,12 +94,11 @@ func present(all ...string) []string {
 type machine struct {
 	id string
 	instance
-	known                bool                 // EC2 knows the instance
-	files                map[string]time.Time // the files in instances/<id>/, and when each was written
-	hold, local, install bool
+	known bool                 // EC2 knows the instance
+	files map[string]time.Time // the files in instances/<id>/, and when each was written
+	hold  bool
 	answer
 	definition string // the definition it uses. Empty: its own file is broken
-	report     report
 	status     status // instances/<id>/status when it is listed
 }
 
@@ -115,8 +114,6 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	}
 	m := machine{id: id, instance: i, known: known, files: files}
 	_, m.hold = files["hold"]
-	_, m.local = files["local"]
-	_, m.install = files["install"]
 	own := instanceDiskDefinitionFile(id, disk)
 	ownName := fmt.Sprintf("disk%d/definition.env", disk)
 	if _, ok := files[ownName]; !ok {
@@ -135,20 +132,6 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	}
 	m.definition, err = a.definitionOf(ctx, own, i.group)
 	return m, err
-}
-
-// loadReportIfListed reads instances/<id>/report when the listing shows it. Operator show, workflow,
-// and check use machineOf without this; safer and riskier handlers call it before m.next().
-func (a *account) loadReportIfListed(ctx context.Context, m machine) (machine, error) {
-	if _, ok := m.files["report"]; !ok {
-		return m, nil
-	}
-	data, _, err := a.get(ctx, instanceFile(m.id, "report"))
-	if err != nil {
-		return m, err
-	}
-	m.report = parseReport(data)
-	return m, nil
 }
 
 // disk2DeviceNames are how EC2 can attach disk 2 (section 4). Data disks use other names.
@@ -327,84 +310,6 @@ func (a *account) blind(m machine) string {
 	return ""
 }
 
-// What now says about an instance.
-const (
-	nowUnknown = "unknown: no report"
-	nowRuns    = "stage 0 runs"
-	nowStays   = "stage 0 stays"
-	nowLeft    = "left stage 0"
-	nowNotYet  = "has not reached stage 0 yet"
-)
-
-// now says where the instance is, as far as its report tells, and since when. S3 gives all the times,
-// so the clock of the instance does not matter. A hold or an install that is newer than the last
-// "left" has not been seen by stage 0: without this an old "left" would look like a success.
-func (m machine) now() (string, time.Time) {
-	reported := m.files["report"]
-	switch m.report.word {
-	case runs:
-		return nowRuns, reported
-	case stays:
-		return nowStays, reported
-	case left:
-		for _, file := range []string{"hold", "install"} {
-			if m.files[file].After(reported) {
-				return nowNotYet, m.files[file]
-			}
-		}
-		return nowLeft, reported
-	}
-	return nowUnknown, time.Time{}
-}
-
-// The words for what the next boot does.
-const (
-	nextHold    = "hold"         // stage 0 stays and touches no disk
-	nextInstall = "install"      // stage 0 wipes disk 1 and installs
-	nextScripts = "scripts"      // stage 0 runs STAGE0_SCRIPTS. The bucket cannot tell if one of them calls the built-in flow
-	nextStage2  = "stage2"       // stage 2 boots. The bucket cannot tell when stage 0 stays for what is on disk 0
-	nextFails   = "stage0-fails" // stage 0 stays and says why
-)
-
-// next says what the next boot does: one of the words, and a sentence. The decisions are those of
-// stage0.sh and stage1.sh. test/boot.sh compares the word with what the machine then does.
-func (m machine) next() (word, sentence string) {
-	installs := m.install && !m.local
-	stage2 := "stage 2 boots by " + m.found["TRANSITION"].value
-	if m.local {
-		stage2 += " (local)"
-	}
-	if m.local && m.install {
-		stage2 += ". install is left in S3"
-	}
-	now, _ := m.now()
-	switch {
-	case m.hold:
-		return nextHold, "stage 0 stays in memory and touches no disk (hold)"
-	case m.broken != "":
-		return nextFails, "stage 0 stays and says why: " + m.broken
-	case !installs && (now == nowLeft || now == nowNotYet):
-		return nextStage2, stage2 // stage 0 does not run
-	case len(m.noStage0) > 0:
-		return nextFails, "stage 0 stays and writes nothing: " + strings.Join(m.noStage0, "; ")
-	}
-	// What the built-in flow of stage 0 does.
-	switch {
-	case installs && len(m.noInstall) > 0:
-		word, sentence = nextFails, "stays and writes nothing: "+strings.Join(m.noInstall, "; ")
-	case installs:
-		word, sentence = nextInstall, "wipes disk 1, installs "+m.found["STAGE2_IMAGE"].value+" with stage 1 "+
-			m.found["STAGE1_IMAGE"].value+", and "+stage2
-	default:
-		word, sentence = nextStage2, "boots stage 1, and "+stage2+
-			". Stage 0 stays when disk 0 has no stage 1, and once to say why stage 1 failed"
-	}
-	if names, _ := m.found["STAGE0_SCRIPTS"].scripts(""); names != nil {
-		return nextScripts, "stage 0 runs " + strings.Join(names, ", ") + ", and stays when none of them calls the built-in flow. The flow " + sentence
-	}
-	return word, "stage 0 " + sentence
-}
-
 func operatorInstallPending(m machine) bool {
 	_, a := m.files["disk1/install"]
 	_, b := m.files["disk2/install"]
@@ -444,41 +349,6 @@ func operatorCurrentNextSentence(m machine) string {
 	default:
 		return "stays in the memory OS"
 	}
-}
-
-// pendingInstallReboot says why reboot, clear-hold --reboot and clear-local --reboot must stop.
-// hold --reboot and local --reboot may still reboot: they do not install.
-func pendingInstallReboot(m machine) string {
-	word, _ := m.next()
-	goOn := "To go on with the install: ec2-install-boot instance install " + m.id + " --reboot. To cancel it: ec2-install-boot instance clear-install " + m.id
-	if m.wipes() {
-		return "a pending install, set " + age(m.files["install"]) + " ago, would wipe disk 1 at the next boot. " + goOn
-	}
-	if word == nextFails {
-		if p := strings.Join(m.mistakes(), "; "); p != "" {
-			return "install is set, but stage 0 cannot install yet: " + p + ". " + goOn
-		}
-	}
-	return "install is set in S3. Only instance install --reboot goes on with it; instance hold --reboot and instance local --reboot reboot without installing. " + goOn
-}
-
-// wipes says if the next boot can wipe disk 1. With STAGE0_SCRIPTS that is up to the scripts.
-func (m machine) wipes() bool {
-	word, _ := m.next()
-	return word == nextInstall || word == nextScripts && m.install && !m.local && len(m.noInstall) == 0
-}
-
-// with is the machine after a file is set or removed.
-func (m machine) with(file string, set bool) machine {
-	switch file {
-	case "hold":
-		m.hold = set
-	case "local":
-		m.local = set
-	case "install":
-		m.install = set
-	}
-	return m
 }
 
 // problems is everything that keeps the instance from doing what the files ask for.
@@ -525,6 +395,7 @@ type operatorView struct {
 	disk1Settings     answer
 	disk2Settings     answer
 	disk2Active       bool
+	disk2Attached     bool
 }
 
 func requestedBoot(m machine) string {
@@ -691,6 +562,7 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 		return operatorView{}, err
 	}
 	v.disk1Settings = m.answer
+	v.disk2Attached = disk2Attached(m.instance)
 	v.disk2Active = disk2Counts(m.instance, m.files)
 	if v.disk2Active {
 		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.instance.group)
@@ -735,6 +607,8 @@ func (v operatorView) operatorFields(detail bool) record {
 		{"REQUESTED_BOOT", v.requestedBoot},
 		{"DISK1", v.disk1},
 		{"DISK2", v.disk2},
+		{"DISK2_ATTACHED", v.disk2Attached},
+		{"DISK2_SETTINGS_ACTIVE", v.disk2Active},
 		{"HOLD", v.hold},
 		{"DISK1_INSTALL", v.disk1Install},
 		{"DISK2_INSTALL", v.disk2Install},

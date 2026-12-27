@@ -12,16 +12,13 @@ import (
 	"unicode"
 )
 
-// Stage 0 says what it does in instances/<id>/report, so that nobody needs the serial console. The first
-// line is "<time> <commit> <word>". The last lines that the boot service logged follow. The words:
+// The memory OS and stage 1 write instances/<id>/status. The first line is "<time> <commit> <word>".
+// The words for status:
 const (
-	runs  = "runs"  // stage 0 has started, or tries again
-	stays = "stays" // it does nothing more and waits for the operator
-	left  = "left"  // it reboots into stage 1
+	runs   = "runs"   // stage 0 has started, or tries again
+	stays  = "stays"  // it does nothing more and waits for the operator
+	starts = "starts" // stage 1 boots its OS
 )
-
-// starts is the status word when stage 1 boots its OS. It lives in instances/<id>/status with runs and stays.
-const starts = "starts"
 
 // envRunsSince is set by the memory OS for the whole runs phase. Section 8.
 const envRunsSince = "EIB_RUNS_SINCE"
@@ -65,27 +62,6 @@ func sanitizeLogText(data []byte) string {
 		}
 		return r
 	}, string(bytes.ToValidUTF8(data, []byte("?"))))
-}
-
-// report is a report as the operator reads it. The zero value means that there is none.
-type report struct {
-	word, time, commit string
-	lines              []string
-}
-
-// parseReport takes nothing for granted: every system on the instance can write this file. Control
-// characters go, because the lines end up on the terminal of the operator.
-func parseReport(data []byte) report {
-	text := sanitizeLogText(data)
-	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	if len(lines) == 0 || lines[0] == "" {
-		return report{}
-	}
-	first := strings.Fields(lines[0])
-	if len(first) != 3 || first[2] != runs && first[2] != stays && first[2] != left {
-		return report{}
-	}
-	return report{word: first[2], time: first[0], commit: first[1], lines: lines[1:]}
 }
 
 // status is a status as the operator reads it. The zero value means that there is none or it is not valid.

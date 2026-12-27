@@ -4,9 +4,6 @@ Install a new OS on the spare disk of an EC2 instance, boot it, and keep the old
 The Go CLI writes boot requests to S3 and asks EC2 to reboot. Each boot reads the request before starting
 an installed OS. You can also [write the S3 files yourself](#use-your-own-tool).
 
-**Use the CLI for the two-disk layout.** The UI and HTTP API still expect the previous layout.
-Use a matching boot volume and stage 1 images built with the two-disk installer.
-
 ## Deploy and roll back
 
 Start with a running x86 Nitro instance from this project's AMI, at least 2 GB of RAM, and
@@ -502,7 +499,7 @@ Run `workflow watch` afterward to follow the same request.
 
 > [!WARNING]
 > The UI and its API are experimental. We provide them as a starter. They are tested in a browser against a fake AWS, not on
-> real machines, and are not fully vetted. Try them in a test account first. An install wipes disk 1.
+> real machines, and are not fully vetted. Try them in a test account first. An install wipes the OS disk you pick.
 
 `ec2-install-boot ui --bucket BUCKET` serves a web page and a JSON API for what the commands do. It listens on
 `127.0.0.1:8484` and nowhere else, and uses your AWS credentials for the bucket. There is no login.
@@ -515,15 +512,49 @@ The pictures show made-up machines of `task ui-demo`.
 
 ![Machines](docs/images/machines.png)
 
-The operator sees every machine with its state, its definition and its pending file. A machine that needs attention is first.
+The list shows every machine with its stage, definitions and images on each OS disk, running boot, requested boot, sync
+and pending request files. Rows that need you come first.
+
+**Status on the list and on one machine.** Running boot comes from `BOOT=` in the newest status. Requested boot comes
+from the request files. Sync is `in sync` when they match and nothing newer is waiting, else `needs a reboot`. The lamp
+and row labels use only S3 and the status file. They do not use SSM. The page treats an OS as up only when status is
+`starts`, running boot is `disk1` or `disk2`, and sync is `in sync`.
+
+**Choose the disk before you wipe.** Install always asks which OS disk to wipe (`1`, `2`, or `1,2`) and whether to boot
+afterward. Deploy in Workflows refuses to run until the Disk menu is `1` or `2`. The CLI may pick the inactive disk when
+it is sure which disk runs. The UI never does.
+
+**Overwrite and rollback.** Install and Deploy replace the whole request: any hold, install and nextboot already set,
+including a queued install on the other disk. Boot with disk `0` cancels pending installs and selects the memory OS.
+Boot with disk `1` or `2` starts that OS without reinstalling. That is the rollback when the other disk still has the
+old version.
+
+**One machine: instance actions and workflows.** Hold, Clear hold, Boot and Install write S3. Boot opens disk `0`, `1`
+or `2`. Install opens disk and after-install choices. Reboot writes no S3 file. It asks EC2 to reboot with the request
+that is already there. Workflows write S3, reboot once through EC2 when the instance runs, then poll
+`GET /api/workflows/ID/watch` every three seconds until done or failed. Advice runs `workflow ID` without writing. Repair
+asks once like the other workflows. It never opens the second dialog for `--yes`.
+
+Example: disk 1 runs `web-v41`, disk 2 is attached and empty. Pick Disk `2`, definition `web-v42`, leave After deploy at
+boot the new OS, and press Deploy. Confirm the wipe. Workflow watch ends when status is newer than the request, says
+`starts` with `BOOT=disk2`, and SSM has pinged after that upload.
+
+Example: roll back without reinstalling. Pick Disk `1`, Boot now, confirm. Pending installs on both disks are cleared.
+
+Example: both disks need a new baseline. Setup wipes every attached OS disk, installs each, and boots disk 1. Use only on
+a new machine or when you accept losing both installed OS.
 
 ![One machine](docs/images/machine.png)
 
-On a machine the operator reads what it did and what its next boot does, and holds, boots local, reboots or installs it.
-
 ![The install question](docs/images/install-confirm.png)
 
-An install asks first, names the machine and says that disk 1 is wiped. Cancel changes nothing.
+The confirm dialog names the machine, says which disk or disks are wiped, and offers Reboot now when EC2 shows running.
+Cancel sends nothing. A second dialog appears when the API answers with `need_yes`, the same warnings as `--yes` on the CLI.
+
+**Fleet.** On the list, select several running machines and press Install. One question covers every name. Each selected
+machine gets the same disk and after-install choice. The API processes them one at a time. If one write fails, earlier
+machines keep their new request. Open `#/machines?def=NAME` to find machines that use a definition on either
+OS disk, then try one machine before a batch.
 
 ![A definition](docs/images/definition.png)
 
@@ -534,6 +565,73 @@ The operator edits the images, the transition and the scripts of a definition. A
 The operator uploads, reads and deletes scripts, and sees which definition uses each one.
 
 The user stories that `task ui-test` runs are in [docs/user-stories.md](docs/user-stories.md).
+
+### HTTP API
+
+The API lives under `/api` on the same loopback server. Reads return JSON from the matching `ec2-install-boot ... --json`
+command. Writes return `{"output":"..."}` with the CLI lines. Failures return `{"error":"...","output":"..."}` when the
+CLI printed lines. When the command would continue with `--yes`, the status is `409` and `"need_yes": true` is set. A
+definition or script changed since your read is `412`. Bad input is `400`. AWS errors are `502`. Invalid JSON is `400`.
+Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACTION` or
+`POST /api/workflows/ID/ACTION` is `400`. The UI refuses another website and a Host other than `localhost` or
+`127.0.0.1` with `403`.
+
+**Reads**
+
+| Method and path | What it returns |
+|---|---|
+| `GET /api/bucket` | Bucket name and region |
+| `GET /api/version` | Build commit |
+| `GET /api/check` | Findings JSON |
+| `GET /api/instances` | All machines. `?definition=NAME` filters |
+| `GET /api/instances/ID` | One machine, same fields as `instance show --json` |
+| `GET /api/definitions` | Definition names |
+| `GET /api/definitions/NAME` | Keys, sources and `ETAG` for edits |
+| `GET /api/scripts` | Script names |
+| `GET /api/scripts/NAME` | Body, `etag`, and `used_by` |
+| `GET /api/workflows/ID` | Advice text from `workflow ID` |
+| `GET /api/workflows/ID/watch` | One `workflow watch --once`. Body `{"code":N,"output":"..."}` where `0` done, `1` failed, `2` could not read, `3` not yet |
+
+Use `DISK2_ATTACHED` to tell whether EC2 sees disk 2. `DISK2_SETTINGS_ACTIVE` tells you whether the Go utility
+looks up settings for disk 2. Settings can remain in S3 after the operator detaches
+the volume. A broken definition can also leave `DISK2_DEFINITION` empty while the volume is attached.
+
+**Instance settings and actions**
+
+`PUT /api/instances` body: `{"ids":["i-0abc123"],"disk":"1","keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. Omit
+`disk` for disk 1. `DEFINITION` is allowed here only.
+
+`POST /api/instances/ACTION` body fields: `ids` (required), `disk` (`install` and `boot` only), `boot` (`install` only,
+`1` or `2`), `reboot` (install, boot, hold, clear-hold), `yes`.
+
+| Action | CLI equivalent |
+|---|---|
+| `install` | `instance install`. `disk` is `1`, `2`, or `1,2` |
+| `boot` | `instance boot`. `disk` is `0`, `1`, or `2` |
+| `hold` | `instance hold` |
+| `clear-hold` | `instance clear-hold` |
+| `reboot` | `instance reboot`. No S3 write |
+| `forget` | `instance forget` |
+
+After install, boot, hold or clear-hold with `reboot` in the body, the UI polls `GET /api/instances/ID` until the
+status fields settle. That read is not workflow watch and does not check SSM.
+
+**Definitions and scripts**
+
+`POST /api/definitions/NAME` creates with `{"keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. `PUT` needs header
+`If-Match` from the last `GET` field `ETAG`.
+`DELETE` removes an unused definition. `PUT /api/scripts/NAME` takes the script as the raw body. `?yes=true` replaces
+different content. Optional `If-Match` on put. `DELETE` removes an unused script.
+
+**Workflows on one machine**
+
+`POST /api/workflows/ID/ACTION` where `ACTION` is `setup`, `deploy`, `boot`, `repair`, or `resume`. Body may include
+`yes`, `disk` (`boot` and `deploy`), `boot` (`deploy` only, boot disk after install), `definition` (`setup` and `deploy`).
+Each POST is `workflow … --no-wait`. The output tells you to run `workflow watch`. The UI then calls watch once every
+three seconds until code is not `3`. `repair` does not take `yes`. `boot` requires `disk`.
+
+Omit optional `disk`, `boot` and `definition` fields to use the command defaults. The API rejects an empty string
+or JSON `null` for these fields. An empty string inside `keys` still removes a setting.
 
 ## The UI for a team
 
@@ -610,7 +708,7 @@ check the document too, so that no shell can be started with this policy:
 ```
 
 - AWS permissions decide who gets in.
-- Everyone who gets in has the rights of the server: to install, to wipe disk 1, to reboot, and to write scripts that run as root on the machines.
+- Everyone who gets in has the rights of the server: to install, to wipe an OS disk, to reboot, and to write scripts that run as root on the machines.
 - It has to be a server. A Lambda function cannot be the target of the tunnel.
 
 ### With your own login
@@ -620,12 +718,10 @@ company's OAuth 2 server. Each action has its own path, so the authorizer can al
 
 | Method and path | What it does |
 |---|---|
-| `GET /api/...` | Reads: the bucket, the check, machines, definitions, scripts |
-| `POST /api/instances/hold`, `/local`, `/clear-install` | Set `hold` or `local`, or clear `install`. The body can ask for a reboot. |
-| `POST /api/instances/clear-hold`, `/clear-local`, `/reboot` | Clear `hold` or `local`, or reboot. This can let an `install` run. |
-| `POST /api/instances/install` | Install. This wipes disk 1. |
-| `POST /api/instances/forget` | Delete the folder of a machine that is gone |
-| `PUT /api/instances` | Own values of machines |
+| `GET /api/...` | Reads: the bucket, check, machines, definitions, scripts, workflow advice, one workflow watch |
+| `POST /api/instances/install`, `/boot`, `/hold`, `/clear-hold`, `/reboot`, `/forget` | Instance writes. `install` and `boot` take `disk`. `reboot` changes no S3 object. `yes` and `reboot` are in the JSON body. |
+| `POST /api/workflows/ID/setup`, `/deploy`, `/boot`, `/repair`, `/resume` | One workflow on one machine. Each is `--no-wait`. `deploy` and `boot` take `disk`. |
+| `PUT /api/instances` | Per-disk settings on machines |
 | `POST /api/definitions/NAME`, `PUT`, `DELETE` | Create, change and delete a definition |
 | `PUT /api/scripts/NAME`, `DELETE` | Upload, replace and delete a script |
 

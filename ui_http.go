@@ -102,6 +102,9 @@ func (s *uiServer) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/scripts/{name}", s.handleScriptShow)
 	mux.HandleFunc("PUT /api/scripts/{name}", s.handleScriptPut)
 	mux.HandleFunc("DELETE /api/scripts/{name}", s.handleScriptDelete)
+	mux.HandleFunc("GET /api/workflows/{id}", s.handleWorkflowAdvice)
+	mux.HandleFunc("GET /api/workflows/{id}/watch", s.handleWorkflowWatch)
+	mux.HandleFunc("POST /api/workflows/{id}/{action}", s.handleWorkflowAction)
 }
 
 // readJSON answers with the JSON of a command that only reads.
@@ -300,4 +303,34 @@ func (s *uiServer) handleScriptDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeCommand(w, r, scriptDelete, func(c *call) { c.args = []string{name} })
+}
+
+func (s *uiServer) handleWorkflowAdvice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := validIDs([]string{id}); err != nil {
+		writeAPIFail(w, err, "")
+		return
+	}
+	out, err := runWorkflowAdvice(r.Context(), s.account.fresh(), id)
+	s.answerWrite(w, out, err)
+}
+
+func (s *uiServer) handleWorkflowWatch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	code, out, err := runWorkflowWatch(r.Context(), s.account.fresh(), id)
+	if err != nil {
+		writeAPIFail(w, err, out)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, apiWorkflowWatch{Code: code, Output: out})
+}
+
+func (s *uiServer) handleWorkflowAction(w http.ResponseWriter, r *http.Request) {
+	var body workflowBody
+	if err := decodeBody(r, &body); err != nil {
+		writeAPIFail(w, err, "")
+		return
+	}
+	out, err := runWorkflowVerb(r.Context(), s.account.fresh(), r.PathValue("id"), r.PathValue("action"), body)
+	s.answerWrite(w, out, err)
 }

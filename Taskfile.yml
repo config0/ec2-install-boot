@@ -44,7 +44,7 @@ tasks:
   ui-bin:
     desc: Write out/ec2-install-boot from the cli build stage
     cmds:
-      - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
+      - docker build --build-arg COMMIT={{.COMMIT}} --target cli-bin --output type=local,dest=out .
 
   # The demo forwards port 8485 to the UI on its loopback address, and publishes the fake of AWS on 8486, for the AWS CLI
   # with --endpoint-url. Port 443 stays in the container.
@@ -60,7 +60,7 @@ tasks:
   ui-test:
     desc: Click through the UI in Chromium, in Docker, against the demo. Writes the pictures to out/ui. TESTS picks the files
     vars:
-      TESTS: '{{.TESTS | default "ui.test.js stories.test.js"}}'
+      TESTS: '{{.TESTS | default "ui.test.js stories.test.js workflows.test.js"}}'
     deps: [ui-bin]
     cmds:
       - docker rm -f ec2-install-boot-demo > /dev/null 2>&1; mkdir -p out/ui
