@@ -101,9 +101,11 @@ func TestBootRequestFromNamesIgnoresUnrelatedKeys(t *testing.T) {
 func TestBootDisk0RequestAt(t *testing.T) {
 	const id = "i-1"
 	when := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
-	entries := []entry{{key: instanceFile(id, bootDisk0), modified: when}}
-	if got := bootDisk0RequestAt(id, entries); got != when.Format(time.RFC3339Nano) {
-		t.Fatalf("got %q", got)
+	const tag = `"deadbeef"`
+	entries := []entry{{key: instanceFile(id, bootDisk0), modified: when, etag: tag}}
+	want := when.Format(time.RFC3339Nano) + " " + tag
+	if got := bootDisk0RequestAt(id, entries); got != want {
+		t.Fatalf("got %q want %q", got, want)
 	}
 	if bootDisk0RequestAt(id, nil) != "absent" {
 		t.Fatal("no entries")
@@ -113,6 +115,9 @@ func TestBootDisk0RequestAt(t *testing.T) {
 	}
 	if bootDisk0RequestAt(id, []entry{{key: instanceFile(id, bootDisk0)}}) != "absent" {
 		t.Fatal("zero time")
+	}
+	if bootDisk0RequestAt(id, []entry{{key: instanceFile(id, bootDisk0), modified: when}}) != "absent" {
+		t.Fatal("missing ETag")
 	}
 }
 

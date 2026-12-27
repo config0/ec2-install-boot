@@ -67,18 +67,26 @@ func (t thisInstance) listRequestEntries(ctx context.Context) ([]entry, error) {
 	return t.bucket.list(ctx, instanceFile(t.id, ""))
 }
 
-// bootDisk0RequestAt is the S3 LastModified of boot/disk0 in UTC RFC3339Nano, or absent when there is no boot/disk0.
-func bootDisk0RequestAt(id string, entries []entry) string {
+// bootDisk0Entry is boot/disk0 in a listing, if it is there.
+func bootDisk0Entry(id string, entries []entry) (e entry, ok bool) {
 	key := instanceFile(id, bootDisk0)
-	for _, e := range entries {
-		if e.key == key {
-			if e.modified.IsZero() {
-				return "absent"
-			}
-			return e.modified.UTC().Format(time.RFC3339Nano)
+	for _, ent := range entries {
+		if ent.key == key {
+			return ent, true
 		}
 	}
-	return "absent"
+	return entry{}, false
+}
+
+// bootDisk0RequestAt is the identity of boot/disk0 from a listing: LastModified in UTC RFC3339Nano,
+// a space, and the quoted ETag from LIST unchanged. It is absent when boot/disk0 is not listed,
+// or when LastModified or ETag is missing.
+func bootDisk0RequestAt(id string, entries []entry) string {
+	e, ok := bootDisk0Entry(id, entries)
+	if !ok || e.modified.IsZero() || e.etag == "" {
+		return "absent"
+	}
+	return e.modified.UTC().Format(time.RFC3339Nano) + " " + e.etag
 }
 
 // Only pass actionable markers to the boot scripts for a valid unheld request.

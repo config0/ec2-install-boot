@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -192,23 +193,70 @@ func TestSelfBootInstallCompleteRequestAtMismatch(t *testing.T) {
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	t.Setenv(envSelfBootInstallComplete, "1")
-	w.fails("self boot disk2", "request time")
+	w.fails("self boot disk2", "request identity")
 	if len(w.Calls()) != 0 {
-		t.Fatalf("must not touch S3 on request time mismatch, got %v", w.Calls())
+		t.Fatalf("must not touch S3 on request identity mismatch, got %v", w.Calls())
 	}
 }
 
 func TestSelfBootInstallCompleteStaleRequestAt(t *testing.T) {
 	w := newWorld(t)
 	withInstanceRole(t)
-	w.aged("instances/i-1/boot/disk0", "", time.Hour)
+	w.aged("instances/i-1/boot/disk0", "first-id", time.Hour)
 	saved := guardedInstallCompleteEnv(t)
 	time.Sleep(10 * time.Millisecond)
-	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/boot/disk0", "second-id")
 	t.Setenv(envSelfBootInstallComplete, saved)
-	w.fails("self boot disk2", "request time")
+	w.fails("self boot disk2", "request identity")
 	if len(w.Calls()) != 0 {
 		t.Fatalf("must not touch S3 when boot/disk0 was replaced, got %v", w.Calls())
+	}
+}
+
+func TestSelfBootInstallCompleteStaleRequestAtSameTimestamp(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	const key = "instances/i-1/boot/disk0"
+	w.write(key, "first-id")
+	path := w.Dir + "/" + key
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := guardedInstallCompleteEnv(t)
+	if err := os.WriteFile(path, []byte("second-id"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envSelfBootInstallComplete, saved)
+	w.fails("self boot disk2", "request identity")
+	if len(w.Calls()) != 0 {
+		t.Fatalf("must not touch S3 when boot/disk0 id changed at the same time, got %v", w.Calls())
+	}
+	w.has(key, true)
+}
+
+func TestSelfBootInstallCompleteDisk0DeleteRace(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	const key = "instances/i-1/boot/disk0"
+	w.write(key, "first-id")
+	t.Setenv(envSelfBootInstallComplete, guardedInstallCompleteEnv(t))
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:DeleteObject "+key {
+			w.write(key, "replaced-during-delete")
+		}
+		return 0, ""
+	}
+	w.fails("self boot disk2", "changed during delete")
+	if slices.Contains(w.Calls(), "s3:PutObject instances/i-1/boot/disk2") {
+		t.Fatalf("must not write boot target on delete race, got %v", w.Calls())
+	}
+	w.has(key, true)
+	if w.bucket()[key] != "replaced-during-delete" {
+		t.Fatalf("replacement must stay, got %q", w.bucket()[key])
 	}
 }
 

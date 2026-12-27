@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -63,9 +64,13 @@ func selfBoot(ctx context.Context, disk string) error {
 		return err
 	}
 	guarded := os.Getenv(envSelfBootInstallComplete) != ""
+	var checkedEntries []entry
 	var checkedNames []string
+	var disk0DeleteEtag string
+	var toDelete []string
 	if guarded {
-		checkedEntries, listErr := t.listRequestEntries(ctx)
+		var listErr error
+		checkedEntries, listErr = t.listRequestEntries(ctx)
 		if listErr != nil {
 			return fmt.Errorf("install-complete self boot: %w", listErr)
 		}
@@ -75,16 +80,21 @@ func selfBoot(ctx context.Context, disk string) error {
 		}
 		savedAt := os.Getenv(envSelfBootInstallComplete)
 		if at := bootDisk0RequestAt(t.id, checkedEntries); at != savedAt {
-			return fmt.Errorf("install-complete self boot: boot/disk0 request time is %s, not %s", at, savedAt)
+			return fmt.Errorf("install-complete self boot: boot/disk0 request identity is %s, not %s", at, savedAt)
+		}
+		if e, ok := bootDisk0Entry(t.id, checkedEntries); ok {
+			if e.etag == "" {
+				return fmt.Errorf("install-complete self boot: boot/disk0 has no ETag")
+			}
+			disk0DeleteEtag = e.etag
 		}
 	}
 	prefix := instanceFile(t.id, "boot/")
 	want := prefix + disk
 	targetWasPresent := guarded && slices.Contains(checkedNames, "boot/"+disk)
 
-	var toDelete []string
 	if guarded {
-		if slices.Contains(checkedNames, "boot/disk0") {
+		if disk0DeleteEtag != "" {
 			toDelete = append(toDelete, prefix+"disk0")
 		}
 	} else {
@@ -101,6 +111,17 @@ func selfBoot(ctx context.Context, disk string) error {
 		}
 	}
 	for _, k := range toDelete {
+		if disk0DeleteEtag != "" && k == prefix+"disk0" {
+			err := t.bucket.deleteIfMatch(ctx, k, disk0DeleteEtag)
+			var changed changedError
+			if errors.As(err, &changed) {
+				return fmt.Errorf("install-complete self boot: boot/disk0 changed during delete: %w", err)
+			}
+			if err != nil {
+				return fmt.Errorf("could not clear %s before setting %s: %w", k, want, err)
+			}
+			continue
+		}
 		if err := t.bucket.delete(ctx, k); err != nil {
 			return fmt.Errorf("could not clear %s before setting %s: %w", k, want, err)
 		}
