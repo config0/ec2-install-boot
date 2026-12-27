@@ -164,11 +164,10 @@ func disk2Counts(i instance, files map[string]time.Time) bool {
 	return ok
 }
 
-// diskDefinition is the lookup of one OS disk: the name it uses, if it participates, and if a
-// participating disk has a broken own file so the name is not known.
+// diskDefinition is the lookup of one OS disk: the name it uses, and if a participating disk has a
+// broken own file so the name is not known.
 type diskDefinition struct {
 	name    string
-	counts  bool
 	unknown bool
 }
 
@@ -178,7 +177,6 @@ func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, f
 	if disk == 2 && !disk2Counts(i, files) {
 		return d, nil
 	}
-	d.counts = true
 	ownKey := instanceDiskDefinitionFile(id, disk)
 	own, _, err := readFile(ctx, a, ownKey)
 	if errors.As(err, new(mistake)) {
@@ -578,17 +576,21 @@ func operatorRunningOS(m machine) runningOSEvidence {
 	}
 	for _, marker := range []struct {
 		key, disk string
+		boot      bool
 	}{
-		{bootDisk0, "disk0"},
-		{bootDisk1, "disk1"},
-		{bootDisk2, "disk2"},
-		{"hold", "disk0"},
+		{bootDisk0, "disk0", true},
+		{bootDisk1, "disk1", true},
+		{bootDisk2, "disk2", true},
+		{"hold", "disk0", false},
 	} {
 		mt, ok := m.files[marker.key]
 		if !ok {
 			continue
 		}
 		if w == "" {
+			return runningOSEvidence{}
+		}
+		if w == starts && marker.boot && !statusAt.IsZero() && !mt.Before(statusAt) {
 			return runningOSEvidence{}
 		}
 		if marker.disk != actualBoot && !statusAt.IsZero() && !mt.Before(statusAt) {

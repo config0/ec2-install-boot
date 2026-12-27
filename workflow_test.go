@@ -832,6 +832,33 @@ func TestPlanWorkflowDeployExplicitInactiveStaysDisk0OlderConflictingBoot(t *tes
 	}
 }
 
+func TestOperatorRunningOSNewerMatchingBootStarts(t *testing.T) {
+	t.Parallel()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk1: statusAt.Add(time.Hour)}
+
+	run := operatorRunningOS(m)
+	if run.Certain {
+		t.Fatalf("newer boot marker matching status must be ambiguous: %+v", run)
+	}
+}
+
+func TestPlanWorkflowDeployImplicitNewerMatchingBootRefusedEvenWithYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk1: statusAt.Add(time.Hour)}
+
+	for _, yes := range []bool{false, true} {
+		plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Yes: yes}, workflowTestAccount().evaluateOperator)
+		if plan.Refusal == "" || !strings.Contains(plan.Refusal, "--disk 1") || !strings.Contains(plan.Refusal, "--disk 2") {
+			t.Fatalf("yes=%v: want implicit refusal, got %q", yes, plan.Refusal)
+		}
+	}
+}
+
 func TestOperatorRunningOSSameSecondBootDisagreement(t *testing.T) {
 	t.Parallel()
 	statusAt := mustUTC(2026, 1, 2, 10, 0)

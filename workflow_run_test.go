@@ -58,6 +58,7 @@ func TestStartWorkflowImplicitDeployOutOfSyncMarkerNoWriteEvenWithYes(t *testing
 		key  string
 	}{
 		{"queued boot disk0", "instances/i-1/boot/disk0"},
+		{"newer matching boot disk1", "instances/i-1/boot/disk1"},
 		{"newer hold sole marker", "instances/i-1/hold"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +78,28 @@ func TestStartWorkflowImplicitDeployOutOfSyncMarkerNoWriteEvenWithYes(t *testing
 				}
 			}
 		})
+	}
+}
+
+func TestStartWorkflowDeployExplicitDisk2UncertainRunNoWriteWithoutYes(t *testing.T) {
+	w := newWorld(t)
+	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
+	w.write("instances/i-1/boot/disk1", "")
+
+	_, _, _, err := startWorkflowCall(t, w, "deploy", func(c *call) {
+		c.disk = 2
+		c.diskGiven = true
+	})
+	var r refusal
+	if !errors.As(err, &r) || !r.yes {
+		t.Fatalf("want --yes refusal, got %v", err)
+	}
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "s3:DeleteObject") || strings.HasPrefix(c, "ec2:RebootInstances") {
+			t.Fatalf("uncertain deploy must not write or reboot without --yes: %v", w.Calls())
+		}
 	}
 }
 
