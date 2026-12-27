@@ -139,6 +139,66 @@ complete_install_request() {
   fi
 }
 
+# A child of a custom script needs the same settings and device the parent checked.
+write_install_context() {
+  local target=$1
+  printf '%s' "$state" > "$work/$target/request.state" &&
+    printf '%s' "${install_device[$target]}" > "$work/$target/device" ||
+    die "cannot save the checked settings for $target"
+}
+
+# boot.sh --built-in runs as a separate process. Only the parent changes S3.
+run_script_builtin() {
+  local target
+  [[ ${EIB_DISK:-} = [12] ]] || die "EIB_DISK must be 1 or 2"
+  target=disk$EIB_DISK
+  [ -f "$work/active-disk" ] && [ "$(< "$work/active-disk")" = "$target" ] ||
+    die "built-in install is not active for $target"
+  state=$(< "$work/$target/request.state") || die "missing install state for $target"
+  install_device[$target]=$(< "$work/$target/device") || die "missing install device for $target"
+  [ "$(value HOLD)" = no ] || die "hold is in S3: nothing is installed"
+  [ -z "$(value PROBLEM)" ] || die "there is $(value PROBLEM): nothing is installed"
+  install_builtin "$target"
+}
+
+run_one_disk_install() {
+  local target=$1 name rc list
+  check_install_disk "$target"
+  [ -n "${install_device[$target]:-}" ] || die "install on $target has no device from preflight"
+  memory_status runs
+  begin_install "$target"
+  list=$(disk_setting "$target" STAGE0_SCRIPTS)
+  if [ -z "$list" ]; then
+    install_builtin "$target"
+  else
+    write_install_context "$target"
+    for name in ${list//,/ }; do
+      say "running scripts/$name for $target"
+      # One active marker for both disks, only while the script runs.
+      printf '%s' "$target" > "$work/active-disk" || die "cannot mark $target active"
+      rc=0
+      EIB_DISK=${target#disk} "$work/$target/stage0.d/$name" || rc=$?
+      rm -f "$work/active-disk" || die "cannot clear the active disk"
+      if stopping; then exit 0; fi
+      if [ "$rc" != 0 ]; then
+        [ "$rc" = 75 ] && exit 75
+        die "scripts/$name for $target ended with status $rc"
+      fi
+    done
+  fi
+  complete_os "$target" || die "install on $target did not finish: the completion marker is missing"
+  complete_install_request "$target"
+}
+
+# run_installs: disk 1, then disk 2. Stops on the first failure without touching later disks.
+run_installs() {
+  local target
+  for target in disk1 disk2; do
+    disk_install_requested "$target" || continue
+    run_one_disk_install "$target"
+  done
+}
+
 # install_builtin <diskN>: one disk through write_disk_stage1, install_os and finish_install.
 # The caller runs begin_install first. No S3 writes and no reboot.
 install_builtin() {

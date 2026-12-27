@@ -1,0 +1,259 @@
+#!/bin/bash
+# Unit tests for run_installs and run_script_builtin. Temp fixtures only; no QEMU, no real disks.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+lib=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot
+boot_disk_sh=$repo/rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh
+install_disk_sh=$lib/install-disk.sh
+disk0=$(mktemp -d)
+pass=0
+failures=0
+
+cleanup() {
+  chmod -R u+rwx "$disk0" "$work" 2>/dev/null || true
+  rm -rf "$disk0" "$work"
+}
+trap cleanup EXIT
+
+say() { :; }
+die() { echo "die: $*" >&2; exit 1; }
+value() { sed -n "s/^$1=//p" <<< "$state"; }
+
+calls=()
+s3_calls=()
+
+write_invoke_lib() {
+  cat > "$work/invoke-lib.sh" <<EOF
+set -euo pipefail
+disk0='$disk0'
+work='$work'
+say() { :; }
+die() { echo "die: \$*" >&2; exit 1; }
+value() { sed -n "s/^\$1=//p" <<< "\$state"; }
+memory_status() { :; }
+stopping() { [ -f "\$work/stopping" ]; }
+ec2-install-boot() { die "unexpected ec2-install-boot: \$*"; }
+# shellcheck source=/dev/null
+. '$boot_disk_sh'
+# shellcheck source=/dev/null
+. '$install_disk_sh'
+install_builtin() {
+  [ "\${install_device[\$1]}" = "$work/device-\${1#disk}" ] || die "wrong device"
+  echo install_builtin "\$1" >> "$work/child-calls"
+  printf 'from-script\n' > "\$disk0/\$1/image"
+}
+EOF
+}
+
+# shellcheck source=/dev/null
+. "$lib/stage0.sh"
+work=$(mktemp -d)
+# shellcheck source=/dev/null
+. "$boot_disk_sh"
+# shellcheck source=/dev/null
+. "$install_disk_sh"
+. "$repo/test/disk-assertions.sh"
+
+stopping() { [ -f "$work/stopping" ]; }
+
+log_call() { echo "$*" >> "$work/calls-log"; calls+=("$*"); }
+memory_status() { log_call "memory_status $*"; }
+begin_install() { log_call "begin_install $1"; rm -f "$disk0/$1/image"; }
+complete_os() {
+  [ -s "$disk0/$1/image" ]
+}
+complete_install_request() {
+  log_call "complete_install_request $1"
+  s3_calls+=("complete_install_request $1")
+  echo "complete_install_request $1" >> "$work/s3-log"
+}
+install_builtin() {
+  log_call "install_builtin $1"
+  printf 'img-%s\n' "$1" > "$disk0/$1/image"
+}
+ec2-install-boot() { die "unexpected ec2-install-boot: $*"; }
+
+base_state() {
+  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
+  state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
+  state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
+  state+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
+}
+
+patch_state() {
+  state=$(sed "s/^${1}=.*/${1}=${2}/" <<< "$state")
+}
+
+reset_fixture() {
+  base_state
+  calls=()
+  s3_calls=()
+  install_device=()
+  rm -rf "${disk0:?}"/* "${work:?}"/*
+  mkdir -p "$disk0/disk1" "$disk0/disk2"
+}
+
+set_requested() {
+  local diskN=$1 n
+  n=${diskN#disk}
+  patch_state "DISK${n}_INSTALL" yes
+  install_device[$diskN]=$work/device-$n
+  mkdir -p "$work/$diskN/stage0.d"
+}
+
+write_script() {
+  local diskN=$1 name=$2 body=$3
+  printf '#!/bin/bash\n%s\n' "$body" > "$work/$diskN/stage0.d/$name"
+  chmod 755 "$work/$diskN/stage0.d/$name"
+}
+
+write_builtin_script() {
+  local diskN=$1 name=$2 eib_disk=${3:-}
+  write_invoke_lib
+  write_script "$diskN" "$name" "${eib_disk:+EIB_DISK=$eib_disk}
+# shellcheck source=/dev/null
+. '$work/invoke-lib.sh'
+run_script_builtin"
+}
+
+# built-in only: disk1 then disk2, memory_status before each, S3 only after each success
+reset_fixture
+set_requested disk1
+set_requested disk2
+run_installs
+if [ "${calls[*]}" = "memory_status runs begin_install disk1 install_builtin disk1 complete_install_request disk1 memory_status runs begin_install disk2 install_builtin disk2 complete_install_request disk2" ] &&
+  [ "${s3_calls[*]}" = "complete_install_request disk1 complete_install_request disk2" ] &&
+  [ -s "$disk0/disk1/image" ] && [ -s "$disk0/disk2/image" ]; then
+  echo "PASS: run_installs order builtin both disks"
+  pass=$((pass + 1))
+else
+  echo "FAIL: run_installs order builtin both disks"
+  echo "calls: ${calls[*]}"
+  echo "s3: ${s3_calls[*]}"
+  failures=$((failures + 1))
+fi
+
+# first custom script fails: disk2 never starts
+reset_fixture
+set_requested disk1
+set_requested disk2
+patch_state DISK1_STAGE0_SCRIPTS 'a.sh,b.sh'
+write_script disk1 a.sh 'exit 1'
+write_script disk1 b.sh ':'
+expect_die first_script_fails "ended with status 1" run_installs
+if [ "$(wc -l < "$work/calls-log")" = 2 ] &&
+  [ "$(sed -n '1p' "$work/calls-log")" = "memory_status runs" ] &&
+  [ "$(sed -n '2p' "$work/calls-log")" = "begin_install disk1" ] &&
+  [ ! -s "$work/s3-log" ] && ! [ -e "$disk0/disk2/image" ]; then
+  echo "PASS: run_installs fails first script"
+  pass=$((pass + 1))
+else
+  echo "FAIL: run_installs fails first script"
+  echo "calls: ${calls[*]}"
+  failures=$((failures + 1))
+fi
+
+# second script fails
+reset_fixture
+set_requested disk1
+patch_state DISK1_STAGE0_SCRIPTS 'a.sh,b.sh'
+write_script disk1 a.sh ':'
+write_script disk1 b.sh 'exit 2'
+expect_die second_script_fails "ended with status 2" run_installs
+
+# script succeeds but no completion marker
+reset_fixture
+set_requested disk1
+patch_state DISK1_STAGE0_SCRIPTS noop.sh
+write_script disk1 noop.sh ':'
+expect_die missing_completion "completion marker" run_installs
+
+# EIB_DISK scoping: wrong disk in run_script_builtin
+reset_fixture
+set_requested disk1
+patch_state DISK1_STAGE0_SCRIPTS call.sh
+write_builtin_script disk1 call.sh 2
+expect_die eib_disk_scope "not active for disk2" run_installs
+
+# built-in child installs with context files
+reset_fixture
+set_requested disk1
+patch_state DISK1_STAGE0_SCRIPTS builtin.sh
+write_builtin_script disk1 builtin.sh
+run_installs
+if [ ! -e "$work/active-disk" ] &&
+  [ "${s3_calls[*]}" = "complete_install_request disk1" ] &&
+  [ "$(cat "$disk0/disk1/image")" = from-script ] &&
+  [ -f "$work/disk1/request.state" ] && [ -f "$work/disk1/device" ]; then
+  echo "PASS: run_script_builtin via stage0 script"
+  pass=$((pass + 1))
+else
+  echo "FAIL: run_script_builtin via stage0 script"
+  failures=$((failures + 1))
+fi
+
+# A disk 2 script cannot replay the context of a completed disk 1.
+reset_fixture
+set_requested disk1
+set_requested disk2
+patch_state DISK1_STAGE0_SCRIPTS builtin.sh
+patch_state DISK2_STAGE0_SCRIPTS wrong.sh
+write_builtin_script disk1 builtin.sh
+write_builtin_script disk2 wrong.sh 1
+expect_die stale_disk_context "not active for disk1" run_installs
+expect_out only_disk1_installed "install_builtin disk1" cat "$work/child-calls"
+expect_out only_disk1_completed "complete_install_request disk1" cat "$work/s3-log"
+expect_rc no_active_after_error 1 test -e "$work/active-disk"
+
+reset_fixture
+set_requested disk2
+patch_state DISK2_STAGE0_SCRIPTS 'first.sh,builtin.sh'
+write_script disk2 first.sh 'test "$EIB_DISK" = 2'
+write_builtin_script disk2 builtin.sh
+run_installs
+expect_out disk2_inherited "install_builtin disk2" cat "$work/child-calls"
+expect_rc no_active_after_success 1 test -e "$work/active-disk"
+
+# shutdown during script: exit 0, no later disk, no S3
+reset_fixture
+set_requested disk1
+set_requested disk2
+patch_state DISK1_STAGE0_SCRIPTS halt.sh
+write_script disk1 halt.sh "touch '$work/stopping'"
+expect_rc shutdown_exit 0 run_installs
+if [ ! -s "$work/s3-log" ] && ! grep -Fq 'begin_install disk2' "$work/calls-log" && [ ! -e "$work/active-disk" ]; then
+  echo "PASS: run_installs shutdown"
+  pass=$((pass + 1))
+else
+  echo "FAIL: run_installs shutdown"
+  failures=$((failures + 1))
+fi
+
+# exit 75 preserved from script
+reset_fixture
+set_requested disk1
+patch_state DISK1_STAGE0_SCRIPTS net.sh
+write_script disk1 net.sh 'exit 75'
+expect_rc script_retry 75 run_installs
+
+# direct run_script_builtin: no S3
+reset_fixture
+set_requested disk1
+write_install_context disk1
+printf disk1 > "$work/active-disk"
+EIB_DISK=1 run_script_builtin
+if [ "${calls[*]}" = "install_builtin disk1" ] && [ "${#s3_calls[@]}" = 0 ]; then
+  echo "PASS: run_script_builtin no S3"
+  pass=$((pass + 1))
+else
+  echo "FAIL: run_script_builtin no S3"
+  failures=$((failures + 1))
+fi
+
+bad_builtin() { EIB_DISK=3 run_script_builtin; }
+expect_die builtin_bad_disk "EIB_DISK must be" bad_builtin
+
+echo "run-installs.sh: $pass passed, $failures failed"
+[ "$failures" = 0 ]
