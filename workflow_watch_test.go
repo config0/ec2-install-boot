@@ -27,52 +27,6 @@ func watchMachine(t *testing.T, body string, files map[string]time.Time) machine
 	return m
 }
 
-// watchStep is one poll in a continuous workflow watch test.
-type watchStep struct {
-	when time.Time
-	m    machine
-	ssm  time.Time
-}
-
-func runWatchContinuous(id string, ctx workflowWatchContext, steps []watchStep) workflowWatchResult {
-	prog := &workflowWatchProgress{}
-	var got workflowWatchResult
-	for _, step := range steps {
-		got = evaluateWorkflowWatch(id, step.m, step.ssm, ctx, prog, step.when)
-		if got.Verdict != workflowWatchPending {
-			return got
-		}
-	}
-	return got
-}
-
-func watchStepsEveryMinute(from, through time.Time, m machine) []watchStep {
-	var steps []watchStep
-	for tick := from; !tick.After(through); tick = tick.Add(time.Minute) {
-		steps = append(steps, watchStep{when: tick, m: m, ssm: tick})
-	}
-	return steps
-}
-
-func assertWatchOnceAndContinuous(t *testing.T, id string, steps []watchStep, ctx workflowWatchContext, want workflowWatchVerdict) {
-	t.Helper()
-	if len(steps) == 0 {
-		t.Fatal("no watch steps")
-	}
-	end := steps[len(steps)-1]
-	once := evaluateWorkflowWatch(id, end.m, end.ssm, ctx, nil, end.when)
-	cont := runWatchContinuous(id, ctx, steps)
-	if once.Verdict != want {
-		t.Fatalf("watch --once at %v: %+v want %v", end.when, once, want)
-	}
-	if cont.Verdict != want {
-		t.Fatalf("continuous watch at %v: %+v want %v", end.when, cont, want)
-	}
-	if once.Verdict != cont.Verdict {
-		t.Fatalf("once %v != continuous %v at %v", once.Verdict, cont.Verdict, end.when)
-	}
-}
-
 func TestEvaluateWorkflowWatchDoneOS(t *testing.T) {
 	t.Parallel()
 	req := mustUTC(2026, 1, 2, 10, 0)
@@ -345,163 +299,78 @@ func TestWatchOnceDisk1OverdueAfterRestart(t *testing.T) {
 	}
 }
 
-func TestWatchInstallDeadlineDisk1OnceAndContinuous(t *testing.T) {
-	t.Parallel()
+func TestWatchInstallDeadlineOnceAndContinuous(t *testing.T) {
+	cases := []struct {
+		name string
+		disk int
+		dual bool
+	}{
+		{"disk1", 1, false},
+		{"disk2", 2, false},
+		{"dual", 2, true},
+	}
 	req := mustUTC(2026, 1, 2, 10, 0)
 	runsAt := req.Add(4 * time.Minute)
-	files := map[string]time.Time{
-		"boot/disk0":    req,
-		"disk1/install": req,
-		"status":        runsAt,
-	}
-	mEarly := watchMachine(t, statusBodyAt(runsAt, runs, "disk0", "", ""), files)
 	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
-	assertWatchOnceAndContinuous(t, "i-1", watchStepsEveryMinute(req, runsAt, mEarly), ctx, workflowWatchPending)
-	mLate := mEarly
-	assertWatchOnceAndContinuous(t, "i-1", watchStepsEveryMinute(req, req.Add(16*time.Minute), mLate), ctx, workflowWatchFailed)
-}
-
-func TestWatchInstallDeadlineDisk2OnceAndContinuous(t *testing.T) {
-	t.Parallel()
-	req := mustUTC(2026, 1, 2, 10, 0)
-	runsAt := req.Add(4 * time.Minute)
-	base := map[string]time.Time{
-		"boot/disk0":    req,
-		"disk2/install": req,
-		"status":        runsAt,
-	}
-	m := watchMachine(t, statusBodyAt(runsAt, runs, "disk0", "", ""), base)
-	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
-	assertWatchOnceAndContinuous(t, "i-1", watchStepsEveryMinute(runsAt, runsAt, m), ctx, workflowWatchPending)
-	assertWatchOnceAndContinuous(t, "i-1", watchStepsEveryMinute(runsAt, req.Add(18*time.Minute), m), ctx, workflowWatchPending)
-	assertWatchOnceAndContinuous(t, "i-1", watchStepsEveryMinute(runsAt, req.Add(20*time.Minute), m), ctx, workflowWatchFailed)
-}
-
-func TestWatchInstallDeadlineDisk2RetryS3PreservesBodyTime(t *testing.T) {
-	t.Parallel()
-	req := mustUTC(2026, 1, 2, 10, 0)
-	phaseStart := req.Add(4 * time.Minute)
-	retryAt := req.Add(14 * time.Minute)
-	endPending := phaseStart.Add(lateInstall - time.Minute)
-	endFail := phaseStart.Add(lateInstall + time.Minute)
-	body := statusBodyAt(phaseStart, runs, "disk0", "", "") + "retry log\n"
-
-	baseFiles := map[string]time.Time{
-		"boot/disk0":    req,
-		"disk2/install": req,
-	}
-	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
-
-	var steps []watchStep
-	for tick := phaseStart; tick.Before(retryAt); tick = tick.Add(time.Minute) {
-		f := maps.Clone(baseFiles)
-		f["status"] = phaseStart
-		steps = append(steps, watchStep{
-			when: tick,
-			m:    watchMachine(t, body, f),
-			ssm:  tick,
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			phase, origin, start := runsAt, req, runsAt
+			if tc.disk == 2 {
+				origin = runsAt
+			}
+			if tc.dual {
+				phase = req.Add(10 * time.Minute)
+				origin = phase
+				start = runsAt
+			}
+			end, retryAt := origin.Add(16*time.Minute), origin.Add(14*time.Minute)
+			wantReason := "disk 1"
+			if tc.disk == 2 {
+				wantReason = "disk 2"
+			}
+			prog := &workflowWatchProgress{}
+			for tick := start; !tick.After(end); tick = tick.Add(time.Minute) {
+				files := map[string]time.Time{"boot/disk0": req}
+				bodyPhase := runsAt
+				if tc.dual && tick.Before(phase) {
+					files["disk1/install"], files["disk2/install"] = req, req
+				} else if tc.dual {
+					files["disk2/install"] = req
+					bodyPhase = phase
+				} else if tc.disk == 1 {
+					files["disk1/install"] = req
+				} else {
+					files["disk2/install"] = req
+				}
+				if tick.Before(retryAt) {
+					files["status"] = bodyPhase
+				} else {
+					files["status"] = tick
+				}
+				body := statusBodyAt(bodyPhase, runs, "disk0", "", "")
+				m := watchMachine(t, body, files)
+				want := workflowWatchPending
+				if tick.Equal(end) {
+					want = workflowWatchFailed
+				}
+				for _, got := range []workflowWatchResult{
+					evaluateWorkflowWatch("i-1", m, tick, ctx, prog, tick),
+					evaluateWorkflowWatch("i-1", m, tick, ctx, nil, tick),
+				} {
+					switch want {
+					case workflowWatchPending:
+						if got.Verdict != workflowWatchPending {
+							t.Fatalf("%s %v: %+v want pending", tc.name, tick, got)
+						}
+					case workflowWatchFailed:
+						if got.Verdict != workflowWatchFailed || !strings.Contains(got.Reason, wantReason) {
+							t.Fatalf("%s %v: %+v want failed %s", tc.name, tick, got, wantReason)
+						}
+					}
+				}
+			}
 		})
-	}
-	for tick := retryAt; !tick.After(endFail); tick = tick.Add(time.Minute) {
-		f := maps.Clone(baseFiles)
-		f["status"] = tick
-		steps = append(steps, watchStep{
-			when: tick,
-			m:    watchMachine(t, body, f),
-			ssm:  tick,
-		})
-	}
-
-	pendingSteps := steps[:0]
-	for _, s := range steps {
-		if !s.when.After(endPending) {
-			pendingSteps = append(pendingSteps, s)
-		}
-	}
-	assertWatchOnceAndContinuous(t, "i-1", pendingSteps, ctx, workflowWatchPending)
-	assertWatchOnceAndContinuous(t, "i-1", steps, ctx, workflowWatchFailed)
-}
-
-func TestWatchInstallDeadlineDualDiskRetryPreservesDisk2Phase(t *testing.T) {
-	t.Parallel()
-	req := mustUTC(2026, 1, 2, 10, 0)
-	disk1Runs := req.Add(time.Minute)
-	disk2Phase := req.Add(10 * time.Minute)
-	retryAt := req.Add(14 * time.Minute)
-	endPending := disk2Phase.Add(lateInstall - time.Minute)
-	endFail := disk2Phase.Add(lateInstall + time.Minute)
-
-	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
-	var steps []watchStep
-
-	disk1Files := map[string]time.Time{
-		"boot/disk0":    req,
-		"disk1/install": req,
-		"disk2/install": req,
-		"status":        disk1Runs,
-	}
-	disk1Body := statusBodyAt(disk1Runs, runs, "disk0", "", "")
-	for tick := disk1Runs; tick.Before(disk2Phase); tick = tick.Add(time.Minute) {
-		steps = append(steps, watchStep{when: tick, m: watchMachine(t, disk1Body, disk1Files), ssm: tick})
-	}
-
-	disk2Files := map[string]time.Time{
-		"boot/disk0":    req,
-		"disk2/install": req,
-	}
-	disk2Body := statusBodyAt(disk2Phase, runs, "disk0", "", "") + "installing disk2\n"
-	for tick := disk2Phase; tick.Before(retryAt); tick = tick.Add(time.Minute) {
-		f := maps.Clone(disk2Files)
-		f["status"] = disk2Phase
-		steps = append(steps, watchStep{when: tick, m: watchMachine(t, disk2Body, f), ssm: tick})
-	}
-	for tick := retryAt; !tick.After(endFail); tick = tick.Add(time.Minute) {
-		f := maps.Clone(disk2Files)
-		f["status"] = tick
-		steps = append(steps, watchStep{when: tick, m: watchMachine(t, disk2Body, f), ssm: tick})
-	}
-
-	var pending []watchStep
-	for _, s := range steps {
-		if !s.when.After(endPending) {
-			pending = append(pending, s)
-		}
-	}
-	assertWatchOnceAndContinuous(t, "i-1", pending, ctx, workflowWatchPending)
-	assertWatchOnceAndContinuous(t, "i-1", steps, ctx, workflowWatchFailed)
-}
-
-func TestWatchInstallDeadlineDisk1RetryS3PreservesRequestOrigin(t *testing.T) {
-	t.Parallel()
-	req := mustUTC(2026, 1, 2, 10, 0)
-	runsAt := req.Add(4 * time.Minute)
-	retryAt := req.Add(14 * time.Minute)
-	endFail := req.Add(lateInstall + time.Minute)
-	body := statusBodyAt(runsAt, runs, "disk0", "", "") + "retry\n"
-
-	baseFiles := map[string]time.Time{
-		"boot/disk0":    req,
-		"disk1/install": req,
-	}
-	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 0}
-
-	var steps []watchStep
-	for tick := runsAt; !tick.After(endFail); tick = tick.Add(time.Minute) {
-		f := maps.Clone(baseFiles)
-		if tick.Before(retryAt) {
-			f["status"] = runsAt
-		} else {
-			f["status"] = tick
-		}
-		steps = append(steps, watchStep{
-			when: tick,
-			m:    watchMachine(t, body, f),
-			ssm:  tick,
-		})
-	}
-	assertWatchOnceAndContinuous(t, "i-1", steps, ctx, workflowWatchFailed)
-	if origin := workflowWatchInstallOrigin(watchMachine(t, body, baseFiles), ctx, 1); !origin.Equal(req) {
-		t.Fatalf("disk 1 origin must stay request time: got %v", origin)
 	}
 }
 
