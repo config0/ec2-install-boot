@@ -7,30 +7,45 @@ stopping() { [ "$(systemctl is-system-running)" = stopping ]; }
 
 # self show at the start of an install request. assert_install_request_unchanged and completion rechecks refresh $state.
 memory_install_request_state=
+# Same text as failClosedAfterInstallChange in self_request.go (section 9 seam).
+EIB_INSTALL_REQUEST_CHANGED_PROBLEM='the install request changed while settings were read'
 
 memory_bind_install_request_state() {
   disk_install_requested disk1 || disk_install_requested disk2 || return 0
   memory_install_request_state=$state
 }
 
+# True when exit should not publish stays: superseded install or section 9 fail-closed PROBLEM at boot.
+memory_suppress_exit_stays() {
+  [ "$(value PROBLEM)" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ] && return 0
+  memory_install_request_superseded_at_exit
+}
+
 # True when the install snapshot at boot is stale: S3 moved to hold, another boot, or a new request.
 memory_install_request_superseded_at_exit() {
-  local snap hold d1 d2 original_at
-  snap=${memory_install_request_state:-${state:-}}
+  local snap hold d1 d2 original_at saved_state fresh
+  saved_state=$state
+  snap=${memory_install_request_state:-}
   [ -n "$snap" ] || return 1
   state=$snap
   hold=$(value HOLD)
   d1=$(value DISK1_INSTALL)
   d2=$(value DISK2_INSTALL)
-  [ "$hold" = yes ] && return 1
-  [ "$d1" != yes ] && [ "$d2" != yes ] && return 1
+  if [ "$hold" = yes ] || { [ "$d1" != yes ] && [ "$d2" != yes ]; }; then
+    state=$saved_state
+    return 1
+  fi
   original_at=$(value REQUEST_AT)
-  state=$(ec2-install-boot self show) || return 1
+  fresh=$(ec2-install-boot self show) || { state=$saved_state; return 1; }
+  state=$fresh
   if [ "$(value HOLD)" = yes ] ||
      [ "$(value BOOT)" != disk0 ] ||
-     [ "$(value REQUEST_AT)" != "$original_at" ]; then
+     [ "$(value REQUEST_AT)" != "$original_at" ] ||
+     [ "$(value PROBLEM)" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ]; then
+    state=$saved_state
     return 0
   fi
+  state=$saved_state
   return 1
 }
 
@@ -40,13 +55,13 @@ on_exit() {
     umount -q "$root" 2>/dev/null || true
   fi
   if [ "$rc" != 75 ] && ! stopping; then
-    if ! memory_install_request_superseded_at_exit; then
+    if ! memory_suppress_exit_stays; then
       [ "$rc" = 0 ] || say "FAILED, staying in the memory OS. The reason is above."
       memory_status stays
     fi
   fi
   if [ "$rc" = 75 ] && [ "$memory_disk0_mounted" = yes ] && [ ! -f "$work/runs-retry-published" ]; then
-    if ! memory_install_request_superseded_at_exit; then
+    if ! memory_suppress_exit_stays; then
       memory_ensure_runs_since
       memory_export_runs_since
       boot_status runs disk0 "$work/runs-retry-published"
@@ -239,6 +254,11 @@ memory_action() {
     say "hold is in S3: staying in the memory OS without touching any disk"
     return 0
   fi
+  problem=$(value PROBLEM)
+  if [ "$problem" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ]; then
+    say "$problem: stopping without touching disks"
+    return 0
+  fi
   memory_mount_disk0
   memory_status runs
 
@@ -248,7 +268,6 @@ memory_action() {
     say "stage 1 could not start its OS: ${note:-no reason given}. Staying in the memory OS once"
     return 0
   fi
-  problem=$(value PROBLEM)
   [ -z "$problem" ] || die "refusing the request: $problem"
 
   boot=$(value BOOT)

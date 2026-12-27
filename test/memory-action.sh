@@ -62,6 +62,7 @@ base_state() {
   state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
   state+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
+  state+=$'REQUEST_AT=test-at-default\n'
 }
 
 patch_state() {
@@ -116,7 +117,7 @@ superseded_fresh_show() {
   fresh_show+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
   fresh_show+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
   fresh_show+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
-  fresh_show+=$'REQUEST_AT=absent\n'
+  fresh_show+=$'REQUEST_AT=2026-01-01T00:00:00Z "superseded-etag"\n'
 }
 
 retry_status_calls() { wc -l < "$work/status-calls"; }
@@ -127,6 +128,24 @@ act() {
   memory_action
   if [ -z "$memory_reboot_target" ]; then memory_status stays; fi
 }
+
+reset_run
+patch_state PROBLEM "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM"
+memory_action
+expect_rc failclosed_no_mount 0 test "$mount_calls" = 0
+expect_rc failclosed_no_install 0 test -z "$steps"
+: >"$work/status-calls"
+exit_trap 0
+expect_rc failclosed_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc failclosed_logged 0 grep -Fq "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" "$work/log"
+
+reset_run
+patch_state PROBLEM boot/disk9
+expect_rc failclosed_invalid 1 memory_action
+memory_mount_disk0
+: >"$work/status-calls"
+exit_trap 1
+expect_rc failclosed_invalid_stays 0 grep -q '^stays ' "$work/status-calls"
 
 reset_run
 patch_state HOLD yes
@@ -352,7 +371,7 @@ guard_supersede_exit_trap() {
     install_request_at=$(value REQUEST_AT)
     superseded_fresh_show
     assert_install_request_unchanged disk2
-  ) || true
+  )
 }
 
 completion_supersede_exit_trap() {
@@ -364,7 +383,7 @@ completion_supersede_exit_trap() {
     install_completion_phase=yes
     superseded_fresh_show
     completion_s3 :
-  ) || true
+  )
 }
 
 reset_run
@@ -374,7 +393,7 @@ patch_state REQUEST_AT 'orig-at-guard'
 memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
-guard_supersede_exit_trap
+expect_rc guard_supersede_exits_clean 0 guard_supersede_exit_trap
 expect_rc guard_disk2_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 
 reset_run
@@ -383,12 +402,13 @@ patch_state REQUEST_AT 'orig-at-completion'
 memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
-completion_supersede_exit_trap
+expect_rc completion_supersede_exits_clean 0 completion_supersede_exit_trap
 expect_rc completion_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
 patch_state REQUEST_AT 'orig-at-1'
+memory_bind_install_request_state
 superseded_fresh_show
 memory_mount_disk0
 : >"$work/status-calls"
@@ -398,6 +418,7 @@ expect_rc supersede_exit0_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 reset_run
 patch_state DISK1_INSTALL yes
 patch_state REQUEST_AT 'orig-at-2'
+memory_bind_install_request_state
 superseded_fresh_show
 memory_mount_disk0
 : >"$work/status-calls"

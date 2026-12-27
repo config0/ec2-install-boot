@@ -277,15 +277,21 @@ func TestTwoDiskSelfShowInstallRollbackDuringDefinitionRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	wantProblem := failClosedAfterInstallChange().problem
-	if !strings.Contains(out, "PROBLEM="+wantProblem+"\n") {
-		t.Fatalf("want fail-closed problem, got:\n%s", out)
+	const prefix = "INSTANCE_ID=i-1\n"
+	if !strings.HasPrefix(out, prefix) {
+		t.Fatalf("want INSTANCE_ID=i-1 header, got:\n%s", out)
 	}
-	if strings.Contains(out, "DISK1_INSTALL=yes\n") || strings.Contains(out, "KERNEL_OPTIONS=was-read\n") {
-		t.Fatalf("must not act on settings read before the rollback:\n%s", out)
+	body := strings.TrimPrefix(out, prefix)
+	requestAt := ""
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "REQUEST_AT=") {
+			requestAt = strings.TrimPrefix(line, "REQUEST_AT=")
+			break
+		}
 	}
-	if !strings.Contains(out, "BOOT=disk0\n") {
-		t.Fatalf("want disk0 boot target:\n%s", out)
+	wantBody := formatTwoDiskSelfShow(failClosedAfterInstallChange(), bootSettings{}, requestAt)
+	if body != wantBody {
+		t.Fatalf("got body\n%s\nwant\n%s", body, wantBody)
 	}
 }
 
