@@ -91,12 +91,12 @@ func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bo
 	switch {
 	case strings.Contains(auth, "Credential="+RoleKey+"/"):
 		allowed = action == "s3:ListBucket" ||
-			action == "s3:GetObject" && match(object, "definitions/*/*", "scripts/*", "instances/*/*") ||
+			action == "s3:GetObject" && match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/disk1/*", "instances/*/disk2/*") ||
 			action == "s3:PutObject" && match(object, "instances/*/report") ||
 			action == "s3:DeleteObject" && match(object, "instances/*/install")
 	case strings.Contains(auth, "Credential="+OperatorKey+"/"):
 		allowed = !strings.HasPrefix(action, "s3:") || action == "s3:ListBucket" ||
-			match(object, "definitions/*/*", "scripts/*", "instances/*/*")
+			match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/disk1/*", "instances/*/disk2/*")
 	}
 	status, code := http.StatusForbidden, "AccessDenied"
 	if allowed {

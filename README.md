@@ -598,7 +598,7 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       --definition: only those that use NAME. --ids: only the IDs of those that run.
   instance show ID [--json]
       What is set, where each key comes from, where the instance is and what its next boot does.
-  instance set ID... [--definition NAME] [--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec] [--kernel-options LINE]
+  instance set ID... [--disk 1|2] [--definition NAME] [--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec] [--kernel-options LINE]
       Change the keys given for these instances only. An empty value removes a key.
   instance install ID... [--reboot] [--yes]
       The next boot wipes disk 1 and installs stage 1 and stage 2.

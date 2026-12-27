@@ -410,6 +410,13 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 }
 
 func instanceSet(ctx context.Context, c *call) error {
+	disk := c.disk
+	if disk == 0 {
+		disk = 1
+	}
+	if disk != 1 && disk != 2 {
+		return errors.New("nothing was written: --disk must be 1 or 2")
+	}
 	machines, err := c.look(ctx, c.args)
 	if err != nil {
 		return fmt.Errorf("nothing was written: %w", err)
@@ -423,10 +430,11 @@ func instanceSet(ctx context.Context, c *call) error {
 		if !m.known {
 			return errors.New("nothing was written: " + unknownInstance(m.id))
 		}
-		if edits[i], err = c.edit(ctx, instanceFile(m.id, "definition.env")); err != nil {
+		if edits[i], err = c.edit(ctx, instanceDiskDefinitionFile(m.id, disk)); err != nil {
 			return fmt.Errorf("nothing was written: %w", err)
 		}
 	}
+	ownName := fmt.Sprintf("disk%d/definition.env", disk)
 	for i, m := range machines {
 		if err := c.put(ctx, edits[i].key, []byte(edits[i].d.String()), &edits[i].old); err != nil {
 			if rest := c.args[i+1:]; len(rest) > 0 {
@@ -434,8 +442,8 @@ func instanceSet(ctx context.Context, c *call) error {
 			}
 			return err
 		}
-		m.files["definition.env"] = time.Now()
-		if m, err = c.machineOf(ctx, m.id, m.instance, true, m.files); err != nil {
+		m.files[ownName] = time.Now()
+		if m, err = c.machineOfDisk(ctx, m.id, m.instance, true, m.files, disk); err != nil {
 			return err
 		}
 		for _, change := range edits[i].changes {

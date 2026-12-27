@@ -29,6 +29,10 @@ type world struct {
 
 const defaultFile = "definitions/default/definition.env"
 
+const ownDisk1 = "instances/i-1/disk1/definition.env"
+const ownDisk2 = "instances/i-1/disk2/definition.env"
+const ownRoot = "instances/i-1/definition.env"
+
 // newWorld has the definition default, and the running instance i-1 with the group web.
 func newWorld(t *testing.T) *world {
 	w := &world{Server: &fakeaws.Server{Dir: t.TempDir(), Instances: map[string]*fakeaws.Instance{"i-1": fakeaws.New("web")}}, t: t}
@@ -266,7 +270,7 @@ func TestDefinition(t *testing.T) {
 func TestKernelOptions(t *testing.T) {
 	w := newWorld(t)
 	const web = "definitions/web/definition.env"
-	const own = "instances/i-1/definition.env"
+	const own = ownDisk1
 	opts := "isolcpus=2-7 nohz_full=2-7"
 	runArgv := func(want string, args ...string) string {
 		w.t.Helper()
@@ -364,7 +368,7 @@ func TestScript(t *testing.T) {
 	w.refused("script delete fix.sh", "is named by "+defaultFile+" (STAGE0_SCRIPTS)")
 
 	// An instance's list takes the place of the definition's list.
-	const own = "instances/i-1/definition.env"
+	const own = ownDisk1
 	w.ok("definition set default --stage2-scripts fix.sh,10-disk.sh", "the next install")
 	w.ok("instance set i-1 --stage2-scripts 10-disk.sh", "stage 0 runs 10-disk.sh, fix.sh, and stays when none of them calls the built-in flow. The flow boots stage 1")
 	show := w.ok("instance show i-1",
@@ -514,23 +518,23 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance set i-1 --stage2-image " + always(t, 429) + "/x:1")
 	w.ok("instance install i-1", "not checked: ", "429")
 	w.ok("instance clear-install i-1")
-	w.write("instances/i-1/definition.env", "STAGE2_IMAGE=\"quoted\"\n")
+	w.write(ownDisk1, "STAGE2_IMAGE=\"quoted\"\n")
 	w.refused("instance install i-1", "could not parse reference")
 	w.write(defaultFile, "STAGE2_IMAGE="+w.two+"\n")
-	w.write("instances/i-1/definition.env", "")
-	w.refused("instance install i-1 --yes", "no STAGE1_IMAGE in instances/i-1/definition.env, "+defaultFile)
+	w.write(ownDisk1, "")
+	w.refused("instance install i-1 --yes", "no STAGE1_IMAGE in "+ownDisk1+", "+defaultFile)
 	for _, list := range []string{"STAGE0_SCRIPTS=gone.sh", "STAGE2_SCRIPTS=gone.sh"} {
-		w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\n"+list+"\n")
-		w.refused("instance install i-1 --yes", "instances/i-1/definition.env has "+list+", but scripts/gone.sh does not exist")
+		w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n"+list+"\n")
+		w.refused("instance install i-1 --yes", ownDisk1+" has "+list+", but scripts/gone.sh does not exist")
 	}
-	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=a.sh b.sh\n")
+	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=a.sh b.sh\n")
 	w.refused("instance install i-1 --yes", `STAGE2_SCRIPTS is "a.sh b.sh": "a.sh b.sh" is not the name of a script`)
-	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\n")
-	w.ok("instance install i-1", "warning: STAGE1_IMAGE comes from instances/i-1/definition.env and STAGE2_IMAGE from "+defaultFile)
+	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n")
+	w.ok("instance install i-1", "warning: STAGE1_IMAGE comes from "+ownDisk1+" and STAGE2_IMAGE from "+defaultFile)
 
 	w.ok("instance install i-1 --reboot", "rebooted")
 	w.refused("instance reboot i-1 --yes", "pending install")
-	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=gone.sh\n")
+	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=gone.sh\n")
 	w.refused("instance reboot i-1", "stage 0 cannot install yet", "scripts/gone.sh does not exist", "instance clear-install i-1")
 	w.refused("instance clear-hold i-1 --reboot", "install is set")
 }
@@ -588,16 +592,46 @@ func TestFailureInTheMiddle(t *testing.T) {
 
 func TestInstanceSet(t *testing.T) {
 	w := newWorld(t)
-	const own = "instances/i-1/definition.env"
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
 	w.ok("instance set i-1 --definition db --stage2-image "+w.two, "i-1: DEFINITION (not set) -> db", "stage 2 boots by kexec")
 	w.ok("instance set i-1 --stage2-image=", "STAGE2_IMAGE "+w.two+" -> (not set)")
-	if got := w.bucket()[own]; got != "DEFINITION=db\n" {
-		t.Errorf("%s is %q", own, got)
+	if got := w.bucket()[ownDisk1]; got != "DEFINITION=db\n" {
+		t.Errorf("%s is %q", ownDisk1, got)
 	}
-	w.write(own, "what\n")
-	w.refused("instance set i-1 --transition kexec", own+" line 1 is not KEY=value", "Fix the file by hand first")
+	w.write(ownDisk1, "what\n")
+	w.refused("instance set i-1 --transition kexec", ownDisk1+" line 1 is not KEY=value", "Fix the file by hand first")
 	w.refused("instance set i-99 --transition kexec", "EC2 does not know i-99")
+
+	w.write(ownDisk1, "DEFINITION=db\nSTAGE2_IMAGE="+w.two+"\n")
+	w.write(ownDisk2, "")
+	before := w.bucket()
+	w.ok("instance set i-1 --disk 2 --stage2-image "+w.one, "STAGE2_IMAGE (not set) -> "+w.one)
+	if got := w.bucket()[ownDisk2]; got != "STAGE2_IMAGE="+w.one+"\n" {
+		t.Errorf("%s is %q", ownDisk2, got)
+	}
+	if got := w.bucket()[ownDisk1]; got != before[ownDisk1] {
+		t.Errorf("disk 1 changed: %q", got)
+	}
+	w.ok("instance set i-1 --disk 1 --kernel-options=on-disk1")
+	if !strings.Contains(w.bucket()[ownDisk1], "KERNEL_OPTIONS=on-disk1") {
+		t.Errorf("disk 1: %s", w.bucket()[ownDisk1])
+	}
+	if strings.Contains(w.bucket()[ownDisk2], "KERNEL_OPTIONS") {
+		t.Errorf("disk 2 should be unchanged except stage2 image: %s", w.bucket()[ownDisk2])
+	}
+
+	for _, line := range []string{
+		"instance set i-1 --disk 0 --definition db",
+		"instance set i-1 --disk 3 --definition db",
+		"instance set i-1 --disk 1,2 --definition db",
+	} {
+		b := w.bucket()
+		w.refused(line, "--disk must be 1 or 2")
+		if !maps.Equal(b, w.bucket()) {
+			t.Errorf("%s wrote to the bucket", line)
+		}
+	}
+	w.has(ownRoot, false)
 }
 
 // The rows and the fields that automation reads.
@@ -605,7 +639,7 @@ func TestInstanceListAndShow(t *testing.T) {
 	w := newWorld(t)
 	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
-	w.write("instances/i-2/definition.env", "DEFINITION=db\n")
+	w.write("instances/i-2/disk1/definition.env", "DEFINITION=db\n")
 	w.write("instances/i-3/hold", "") // gone
 	w.write("instances/note.txt", "")
 	w.Instances["i-2"] = fakeaws.New("web")
@@ -708,7 +742,7 @@ func TestCheck(t *testing.T) {
 	}
 	// An instance whose own file names the definition does not use its tag, so there is nothing to warn about.
 	w.write("definitions/blue/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
-	w.write("instances/i-1/definition.env", "DEFINITION=blue\n")
+	w.write(ownDisk1, "DEFINITION=blue\n")
 	if w.json("check", &r); len(r.Findings) != 0 {
 		t.Errorf("check of an instance with DEFINITION says %v", r.Findings)
 	}
@@ -717,7 +751,7 @@ func TestCheck(t *testing.T) {
 	w.write("definitions/web/definiton.env", "")
 	w.write("scripts/fix.sh", "")
 	w.write("instances/i-99/hold", "")
-	w.write("instances/i-1/definition.env", "STAGE0_SCRIPTS=fix.sh,gone.sh\nSTAGE2_SCRIPTS=fix.sh fix.sh\n")
+	w.write(ownDisk1, "STAGE0_SCRIPTS=fix.sh,gone.sh\nSTAGE2_SCRIPTS=fix.sh fix.sh\n")
 	w.aged("instances/i-1/install", "", time.Hour)
 	w.Instances["i-2"] = fakeaws.New("web")
 	w.Instances["i-2"].NoMetaTags = true
@@ -726,8 +760,8 @@ func TestCheck(t *testing.T) {
 		`WARNING definitions/web/definition.env: line 2: the unknown key "COLOR" is ignored`,
 		"WARNING definitions/web/definiton.env: nothing reads an object with this name",
 		"WARNING instance i-99: it is gone, and its folder is still there",
-		"ERROR instance i-1: instances/i-1/definition.env has STAGE0_SCRIPTS=fix.sh,gone.sh, but scripts/gone.sh does not exist",
-		`ERROR instance i-1: instances/i-1/definition.env: STAGE2_SCRIPTS is "fix.sh fix.sh": "fix.sh fix.sh" is not the name of a script`,
+		"ERROR instance i-1: "+ownDisk1+" has STAGE0_SCRIPTS=fix.sh,gone.sh, but scripts/gone.sh does not exist",
+		`ERROR instance i-1: `+ownDisk1+`: STAGE2_SCRIPTS is "fix.sh fix.sh": "fix.sh fix.sh" is not the name of a script`,
 		"WARNING instance i-1: install was set 60m ago and is still there",
 		"ERROR instance i-2: tags are not allowed in its metadata",
 		"4 errors in the bucket my-bucket")
@@ -761,7 +795,7 @@ func TestCheck(t *testing.T) {
 	w.Fail = nil
 	w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
 	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nTRANSITION=kexec\n")
-	w.write("instances/i-1/definition.env", "")
+	w.write(ownDisk1, "")
 
 	// Missing images fail only an install, so check warns and exits 0.
 	delete(w.Instances, "i-2")
@@ -772,9 +806,9 @@ func TestCheck(t *testing.T) {
 	w.ok("check", "WARNING instance i-4", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
 
 	// One image without the other, and a missing script, are errors with exit 1, as on main.
-	w.write("instances/i-1/definition.env", "STAGE2_IMAGE="+w.two+"\n")
+	w.write(ownDisk1, "STAGE2_IMAGE="+w.two+"\n")
 	w.refused("check", "ERROR instance i-1", "no STAGE1_IMAGE")
-	w.write("instances/i-1/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=gone.sh\n")
+	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=gone.sh\n")
 	w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
 }
 

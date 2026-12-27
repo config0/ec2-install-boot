@@ -79,8 +79,13 @@ type machine struct {
 	report     report
 }
 
-// machineOf reads what the bucket says about one instance.
+// machineOf reads what the bucket says about one instance. Settings come from disk 1.
 func (a *account) machineOf(ctx context.Context, id string, i instance, known bool, files map[string]time.Time) (machine, error) {
+	return a.machineOfDisk(ctx, id, i, known, files, 1)
+}
+
+// machineOfDisk is machineOf for one OS disk's definition.env.
+func (a *account) machineOfDisk(ctx context.Context, id string, i instance, known bool, files map[string]time.Time, disk int) (machine, error) {
 	if files == nil {
 		files = map[string]time.Time{} // it has no folder yet
 	}
@@ -88,8 +93,9 @@ func (a *account) machineOf(ctx context.Context, id string, i instance, known bo
 	_, m.hold = files["hold"]
 	_, m.local = files["local"]
 	_, m.install = files["install"]
-	own := instanceFile(id, "definition.env")
-	if _, ok := files["definition.env"]; !ok {
+	own := instanceDiskDefinitionFile(id, disk)
+	ownName := fmt.Sprintf("disk%d/definition.env", disk)
+	if _, ok := files[ownName]; !ok {
 		a.objects[own] = object{} // the listing says so already
 	}
 	if _, ok := files["report"]; ok {

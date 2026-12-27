@@ -51,7 +51,7 @@ func init() {
 		{"script delete", "NAME", "Refused while a definition or an instance names it.", "", scriptDelete, nil},
 		{"instance list", "[--definition NAME] [--ids] [--json]", "The instances of this bucket, where each one is, and what is wrong with it.\n--definition: only those that use NAME. --ids: only the IDs of those that run.", "json definition-filter ids", instanceList, nil},
 		{"instance show", "ID [--json]", "What is set, where each key comes from, where the instance is and what its next boot does.", "json", instanceShow, nil},
-		{"instance set", "ID... [--definition NAME] " + keyArgs, "Change the keys given for these instances only. An empty value removes a key.", "keys definition", instanceSet, nil},
+		{"instance set", "ID... [--disk 1|2] [--definition NAME] " + keyArgs, "Change the keys given for these instances only. An empty value removes a key.", "keys definition disk", instanceSet, nil},
 		{"instance install", "ID... [--reboot] [--yes]", "The next boot wipes disk 1 and installs stage 1 and stage 2.", "reboot yes", riskier("install", true), nil},
 		{"instance clear-install", "ID... [--reboot] [--yes]", "", "reboot yes", safer("install", false), nil},
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", safer("hold", true), nil},
@@ -170,6 +170,7 @@ type call struct {
 	ids               bool
 	definition        string            // only the instances that use it
 	given             map[string]string // the keys to set
+	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1)
 }
 
 var (
@@ -231,6 +232,20 @@ func dispatch(args []string, out io.Writer) error {
 			for _, key := range keys[1:] {
 				flags.Func(flagOf(key), "", func(v string) error { o.given[key] = v; return nil })
 			}
+		case "disk":
+			flags.Func("disk", "", func(v string) error {
+				switch v {
+				case "1":
+					o.disk = 1
+				case "2":
+					o.disk = 2
+				case "":
+					return errors.New("--disk needs 1 or 2")
+				default:
+					return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+				}
+				return nil
+			})
 		}
 	}
 	// The flag package stops at the first argument that is not a flag. Go on after it.
