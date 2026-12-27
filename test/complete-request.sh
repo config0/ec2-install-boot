@@ -5,7 +5,10 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 lib=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot
 install_disk_sh=$lib/install-disk.sh
-bucket=$(mktemp -d)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+bucket=$tmp/bucket
+mkdir -p "$bucket" "$tmp/work"
 pass=0
 failures=0
 request_at=2026-12-26T12:00:00.123456789Z
@@ -15,7 +18,6 @@ cancel_on_completion_retry=
 partial_self_boot=
 self_boot_calls=0
 supersede_on_self_boot_retry=
-trap 'rm -rf "$bucket" "$work"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
 sleep() { :; }
@@ -35,7 +37,7 @@ value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 # shellcheck source=/dev/null
 . "$lib/stage0.sh"
-work=$(mktemp -d)
+work=$tmp/work
 # shellcheck source=/dev/null
 . "$install_disk_sh"
 
