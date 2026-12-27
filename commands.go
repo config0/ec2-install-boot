@@ -58,6 +58,12 @@ func init() {
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
 		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
+		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes workflow-definition no-wait", workflowCLI("setup"), nil},
+		{"workflow boot", "ID --disk 0|1|2 [--yes] [--no-wait]", "Boot the selected disk and cancel any pending install.", "yes disk no-wait", workflowCLI("boot"), nil},
+		{"workflow deploy", "ID [--disk 1|2] [--definition NAME] [--boot 1|2] [--yes] [--no-wait]",
+			"Install on the selected disk. By default use the inactive disk, or disk 1 if it is the only OS disk.\nBoot the newly installed OS unless --boot specifies a different disk.", "yes workflow-definition disk boot no-wait", workflowCLI("deploy"), nil},
+		{"workflow repair", "ID [--no-wait]", "Set hold and reboot into the memory OS without touching either OS disk.", "no-wait", workflowCLI("repair"), nil},
+		{"workflow resume", "ID [--yes] [--no-wait]", "Clear hold and follow the request in S3. Use this to retry a failed install.", "yes no-wait", workflowCLI("resume"), nil},
 		{"workflow watch", "ID [--once]", "Follow a machine that is on its way.\nWith --once, exit 0 done, 1 failed, 2 could not look, 3 not yet.", "once", workflowWatchCLI, nil},
 		{"version", "", "The commit this program was built from.", "", nil,
 			func(_ []string, out io.Writer) error { _, err := fmt.Fprintln(out, version); return err }},
@@ -172,6 +178,7 @@ type call struct {
 	listen            string
 	json, yes, reboot bool
 	workflowOnce      bool
+	workflowNoWait    bool
 	ids               bool
 	definition        string            // only the instances that use it
 	given             map[string]string // the keys to set
@@ -232,6 +239,22 @@ func dispatch(args []string, out io.Writer) error {
 			flags.BoolVar(&o.reboot, "reboot", false, "")
 		case "once":
 			flags.BoolVar(&o.workflowOnce, "once", false, "")
+		case "no-wait":
+			flags.BoolVar(&o.workflowNoWait, "no-wait", false, "")
+		case "workflow-definition":
+			flags.Func("definition", "", func(v string) error {
+				if o.definition != "" {
+					return errors.New("give --definition only once")
+				}
+				if v == "" {
+					return errors.New("--definition needs a name")
+				}
+				if !validName.MatchString(v) {
+					return fmt.Errorf("%q is not a valid definition name", v)
+				}
+				o.definition = v
+				return nil
+			})
 		case "ids":
 			flags.BoolVar(&o.ids, "ids", false, "")
 		case "definition-filter":
@@ -257,14 +280,14 @@ func dispatch(args []string, out io.Writer) error {
 					default:
 						return fmt.Errorf("--disk must be 1, 2 or 1,2, not %q", v)
 					}
+				case "workflow boot", "instance boot":
+					if v != "0" && v != "1" && v != "2" {
+						return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
+					}
+					o.disk = int(v[0] - '0')
 				default:
 					if v != "1" && v != "2" {
-						if c.name != "instance boot" {
-							return fmt.Errorf("--disk must be 1 or 2, not %q", v)
-						}
-						if v != "0" {
-							return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
-						}
+						return fmt.Errorf("--disk must be 1 or 2, not %q", v)
 					}
 					o.disk = int(v[0] - '0')
 				}
@@ -332,7 +355,7 @@ func dispatch(args []string, out io.Writer) error {
 	if strings.Contains(c.flags, "keys") && len(o.given) == 0 {
 		return fmt.Errorf("%s needs a key to set. The usage:\n%s", c.name, c.usage())
 	}
-	if c.name == "instance boot" && !o.diskGiven {
+	if (c.name == "instance boot" || c.name == "workflow boot") && !o.diskGiven {
 		return fmt.Errorf("%s needs --disk 0, 1 or 2. The usage:\n%s", c.name, c.usage())
 	}
 	if c.name == "instance install" && !o.diskGiven {
