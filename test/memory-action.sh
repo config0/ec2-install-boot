@@ -32,7 +32,13 @@ runs_since_calls=()
 fresh_show=
 fresh_show_fail_after_first=
 self_show_calls=0
+self_boot_rc=1
 ec2-install-boot() {
+  if [[ $1 = self && $2 = boot ]]; then
+    [ "${EIB_HANDOVER_FAILED:-}" = yes ] || die "unexpected self boot without handover marker"
+    fresh_show=$(sed 's/^REQUEST_AT=.*/REQUEST_AT=absent/' <<< "$fresh_show")
+    return "$self_boot_rc"
+  fi
   if [[ $1 = self && $2 = show ]]; then
     [ -n "$fresh_show" ] || die "unexpected self show without fresh_show stub"
     if [ -n "$fresh_show_fail_after_first" ]; then
@@ -53,6 +59,7 @@ ec2-install-boot() {
   printf '%s\n' "$*" >> "$work/status-calls"
   if [ "$1" = stays ]; then
     tail -n 1 "$work/log" > "$work/reason"
+    printf '%s\n' "${EIB_HANDOVER_FAILED:-}" >>"$work/handover-at-stays"
   fi
   return "$status_rc"
 }
@@ -99,7 +106,8 @@ reset_run() {
   fresh_show=
   fresh_show_fail_after_first=
   self_show_calls=0
-  rm -f "$work/install-cancel-observed"
+  self_boot_rc=1
+  rm -f "$work/install-cancel-observed" "$work/handover-at-stays"
   : >"$work/self-show-calls"
   base_state
 }
@@ -520,6 +528,116 @@ memory_mark_install_cancel_observed
 ) || true
 expect_rc marked_exit_read75_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 expect_rc marked_exit_read75_one_show 0 test "$(<"$work/self-show-calls")" = 1
+
+# Regression: completion_self_boot clears boot/disk0 then fails; absent REQUEST_AT is not supersession.
+handover_post_install_show() {
+  local out=$state
+  out=${out//DISK1_INSTALL=yes/DISK1_INSTALL=no}
+  out=${out//DISK2_INSTALL=yes/DISK2_INSTALL=no}
+  out=${out//NEXTBOOT=disk2/NEXTBOOT=}
+  out=${out//NEXTBOOT=disk1/NEXTBOOT=}
+  printf '%s' "${out%$'\n'}"
+}
+
+handover_fail_exit_trap() {
+  (
+    trap 'on_exit' EXIT
+    memory_bind_install_request_state
+    memory_mount_disk0
+    install_request_at=$(value REQUEST_AT)
+    install_completion_phase=yes
+    fresh_show=$(handover_post_install_show)
+    completion_self_boot disk2
+  )
+}
+
+reset_run
+patch_state DISK2_INSTALL yes
+patch_state REQUEST_AT 'orig-at-handover-fail'
+memory_bind_install_request_state
+memory_mount_disk0
+: >"$work/status-calls"
+expect_rc handover_fail_exits_one 1 handover_fail_exit_trap
+expect_rc handover_fail_publishes_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_fail_stays_once 0 test "$(wc -l <"$work/status-calls")" = 1
+expect_rc handover_fail_marker_at_stays 0 test "$(<"$work/handover-at-stays")" = yes
+
+handover_exit_read_absent_trap() {
+  local rc=$1
+  export EIB_HANDOVER_FAILED=yes
+  if [ -z "$fresh_show" ]; then
+    fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+    fresh_show+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
+    fresh_show+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
+    fresh_show+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
+    fresh_show+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
+    fresh_show+=$'REQUEST_AT=absent\n'
+  fi
+  (
+    trap 'on_exit' EXIT
+    memory_bind_install_request_state
+    memory_mount_disk0
+    exit "$rc"
+  ) || [ $? = "$rc" ]
+}
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-handover-exit'
+memory_bind_install_request_state
+memory_mount_disk0
+: >"$work/status-calls"
+handover_exit_read_absent_trap 1
+expect_rc handover_absent_exit_stays 0 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-handover-cancel'
+memory_bind_install_request_state
+memory_mount_disk0
+memory_mark_install_cancel_observed
+export EIB_HANDOVER_FAILED=yes
+fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=absent\n'
+: >"$work/status-calls"
+handover_exit_read_absent_trap 0
+expect_rc handover_cancel_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-handover-hold'
+memory_bind_install_request_state
+memory_mount_disk0
+export EIB_HANDOVER_FAILED=yes
+fresh_show=$'INSTANCE_ID=i-test\nHOLD=yes\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=absent\n'
+: >"$work/status-calls"
+handover_exit_read_absent_trap 0
+expect_rc handover_hold_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-handover-boot'
+memory_bind_install_request_state
+memory_mount_disk0
+export EIB_HANDOVER_FAILED=yes
+fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk2\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=absent\n'
+: >"$work/status-calls"
+handover_exit_read_absent_trap 0
+expect_rc handover_other_boot_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-handover-newer'
+memory_bind_install_request_state
+memory_mount_disk0
+export EIB_HANDOVER_FAILED=yes
+fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=2026-12-27T12:00:00Z "newer-etag"\n'
+: >"$work/status-calls"
+handover_exit_read_absent_trap 0
+expect_rc handover_newer_request_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

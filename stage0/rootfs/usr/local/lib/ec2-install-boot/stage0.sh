@@ -37,10 +37,22 @@ memory_suppress_exit_stays() {
 # True when the install snapshot at boot is stale: S3 moved to hold, another boot, or a new request.
 memory_install_request_superseded_at_exit() {
   memory_install_cancel_observed && return 0
-  local snap=${memory_install_request_state:-} original_at state
+  local snap=${memory_install_request_state:-}
   [ -n "$snap" ] || return 1
-  original_at=$(sed -n "s/^REQUEST_AT=//p" <<< "$snap")
+  local state original_at
+  state=$snap
+  original_at=$(value REQUEST_AT)
   state=$(ec2-install-boot self show) || return 1
+  if [ "${EIB_HANDOVER_FAILED:-}" = yes ] &&
+     [ "$(value REQUEST_AT)" = absent ] &&
+     [ "$(value HOLD)" = no ] &&
+     [ -z "$(value PROBLEM)" ] &&
+     [ "$(value BOOT)" = disk0 ] &&
+     [ "$(value DISK1_INSTALL)" != yes ] &&
+     [ "$(value DISK2_INSTALL)" != yes ] &&
+     [ -z "$(value NEXTBOOT)" ]; then
+    return 1
+  fi
   if [ "$(value HOLD)" = yes ] ||
      [ "$(value BOOT)" != disk0 ] ||
      [ "$(value REQUEST_AT)" != "$original_at" ] ||
