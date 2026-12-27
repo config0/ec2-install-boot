@@ -9,14 +9,17 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
 )
 
 // answer is what the definition files give, and the mistakes in them.
 type answer struct {
-	found     map[string]setting
-	broken    string   // the mistake that makes the lookup fail. Then each boot without hold ends in stage 0
-	noStage0  []string // a list of scripts is not valid, or one of STAGE0_SCRIPTS is missing: stage 0 stays. Stage 1 does not look
-	noInstall []string // an image or one of STAGE2_SCRIPTS is missing: an install stops before the first write
+	found        map[string]setting
+	broken       string   // the mistake that makes the lookup fail. Then each boot without hold ends in stage 0
+	noStage0     []string // a list of scripts is not valid, or one of STAGE0_SCRIPTS is missing: stage 0 stays. Stage 1 does not look
+	noInstall    []string // an image or one of STAGE2_SCRIPTS is missing: an install stops before the first write
+	invalidImage bool     // a set STAGE1_IMAGE or STAGE2_IMAGE is a flag or not a valid OCI reference
 }
 
 // lookupKeysAt is the definition lookup through a reader only. The operator and the memory OS share it.
@@ -53,6 +56,21 @@ func lookupKeysAt(ctx context.Context, s reader, ownKey, group string) (answer, 
 			} else {
 				w.noInstall = append(w.noInstall, missing)
 			}
+		}
+	}
+	for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
+		s := w.found[key]
+		if s.value == "" {
+			continue
+		}
+		if strings.HasPrefix(s.value, "-") {
+			w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: looks like a command-line flag", s.from, key, s.value))
+			w.invalidImage = true
+			continue
+		}
+		if _, err := name.ParseReference(s.value); err != nil {
+			w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: %v", s.from, key, s.value, err))
+			w.invalidImage = true
 		}
 	}
 	return w, nil

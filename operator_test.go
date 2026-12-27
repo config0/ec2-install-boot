@@ -116,6 +116,70 @@ func TestEvaluateOperatorE5(t *testing.T) {
 	}
 }
 
+func TestEvaluateOperatorE5MalformedInstallImage(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const own = "instances/i-1/disk1/definition.env"
+	a := accountFromStore(fakeS3{
+		"definitions/default/definition.env": "STAGE1_IMAGE=registry.example/one:1\nSTAGE2_IMAGE=registry.example/two:1\n",
+		"definitions/web/definition.env":     "",
+		own:                                  "STAGE2_IMAGE=--help\n",
+	})
+	install := machine{
+		id: "i-1", instance: instance{group: "web"}, known: true,
+		files: map[string]time.Time{
+			"boot/disk0":    time.Now(),
+			"disk1/install": time.Now(),
+		},
+		status: parseStatus([]byte(statusBody(runs, "disk0", "img1", ""))),
+	}
+	state, errs, _, err := a.evaluateOperator(ctx, install)
+	if err != nil || state != 0 || len(errs) != 1 {
+		t.Fatalf("unheld install: state=%d errs=%v err=%v", state, errs, err)
+	}
+	for _, sub := range []string{own, "STAGE2_IMAGE", "--help", "command-line flag"} {
+		if !strings.Contains(errs[0], sub) {
+			t.Fatalf("errs[0]=%q want %q", errs[0], sub)
+		}
+	}
+
+	held := install
+	held.hold = true
+	held.files = map[string]time.Time{
+		"hold":          time.Now(),
+		"boot/disk0":    time.Now(),
+		"disk1/install": time.Now(),
+	}
+	state, errs, _, err = a.evaluateOperator(ctx, held)
+	if err != nil || state != 1 || len(errs) != 1 {
+		t.Fatalf("held install: state=%d errs=%v err=%v", state, errs, err)
+	}
+	if !strings.Contains(errs[0], own) || !strings.Contains(errs[0], "STAGE2_IMAGE") {
+		t.Fatalf("held errs=%v", errs)
+	}
+}
+
+func TestOperatorClearHoldMalformedInstallImage(t *testing.T) {
+	w := newWorld(t)
+	const own = "instances/i-1/disk1/definition.env"
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/hold", "")
+	w.write(own, "STAGE1_IMAGE=registry.example/one:1\nSTAGE2_IMAGE=--help\n")
+	before := w.bucket()
+	w.Calls()
+	w.refused("instance clear-hold i-1 --reboot --yes", own, "STAGE2_IMAGE", "command-line flag", "nothing was written")
+	if !maps.Equal(w.bucket(), before) {
+		t.Fatal("bucket changed on refusal")
+	}
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "ec2:RebootInstances") || strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "s3:DeleteObject") {
+			t.Fatalf("wrote or rebooted on refusal: %v", w.Calls())
+		}
+	}
+}
+
 func TestEvaluateOperatorE5ReadError(t *testing.T) {
 	ctx := context.Background()
 	w := newWorld(t)
