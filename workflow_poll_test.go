@@ -347,6 +347,64 @@ func TestPollWorkflowWatchSameOSBootSuccess(t *testing.T) {
 	}
 }
 
+func TestPollWorkflowWatchPingSameSecondBeforeStatus(t *testing.T) {
+	w := newWorld(t)
+	req := time.Now().UTC().Add(-30 * time.Minute).Truncate(time.Second)
+	w.aged("instances/i-1/boot/disk1", "", time.Since(req))
+	statusAt := req.Add(20*time.Minute + 800*time.Millisecond)
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	path := filepath.Join(w.Dir, "instances/i-1/status")
+	if err := os.Chtimes(path, statusAt, statusAt); err != nil {
+		t.Fatal(err)
+	}
+	ssm := statusAt.Add(-300 * time.Millisecond)
+	w.Instances["i-1"].Ping = ssm
+	ctx := context.Background()
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := a.list(ctx, instanceFile("i-1", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := folders(entries)["i-1"]
+	files["status"] = statusAt
+	m, deferPending, err := workflowWatchMachine(ctx, a, "i-1", files)
+	if err != nil || deferPending {
+		t.Fatalf("read=%v defer=%v", err, deferPending)
+	}
+	watchCtx := workflowWatchContext{RequestAt: req, GoalDisk: 1}
+	r := evaluateWorkflowWatch("i-1", m, ssm, watchCtx, &workflowWatchProgress{}, time.Now())
+	if r.Verdict == workflowWatchDone {
+		t.Fatalf("SSM ping in the same second but before list status time must stay pending: %+v", r)
+	}
+}
+
+func TestPollWorkflowStatusRelistNewerThanGetDefers(t *testing.T) {
+	w := newWorld(t)
+	w.aged("instances/i-1/boot/disk1", "", 8*time.Minute)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "", ""), 7*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	listN := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listN++
+			if listN == 2 {
+				w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), 2*time.Second)
+			}
+		}
+		if call == "s3:GetObject instances/i-1/status" {
+			w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), 5*time.Second)
+		}
+		return 0, ""
+	}
+	r, err, _ := pollCall(t, w, nil, true)
+	if err != nil || r.Verdict != workflowWatchPending {
+		t.Fatalf("relist newer than get must defer: %v %+v", err, r)
+	}
+}
+
 func TestPollWorkflowStatusReplacedBetweenListAndGet(t *testing.T) {
 	w := newWorld(t)
 	w.aged("instances/i-1/boot/disk1", "", 6*time.Minute)

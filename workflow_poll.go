@@ -36,6 +36,10 @@ type workflowWatchSeen struct {
 	ready         bool
 }
 
+func s3WholeSecond(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Second)
+}
+
 // workflowWatchMachine reads instances/<id>/ from a listing. It loads status when present and does not
 // use EC2, definitions, or reports. Broken settings under hold are ignored. deferPending is true when
 // S3 is still changing between list and read and this poll must not decide yet.
@@ -56,19 +60,16 @@ func workflowWatchMachine(ctx context.Context, a *account, id string, files map[
 		return m, false, nil
 	}
 	m.status = parseStatus(obj.data)
-	files["status"] = obj.modified
-	if obj.modified.After(listedAt) {
+	if s3WholeSecond(obj.modified) != s3WholeSecond(listedAt) {
 		entries, err := a.list(ctx, instanceFile(id, ""))
 		if err != nil {
 			return machine{}, false, err
 		}
-		fresh := folders(entries)[id]
-		clear(files)
-		maps.Copy(files, fresh)
-		if files["status"].Before(obj.modified) {
+		m.files = folders(entries)[id]
+		relistedAt, ok := m.files["status"]
+		if !ok || s3WholeSecond(relistedAt) != s3WholeSecond(obj.modified) {
 			return m, true, nil
 		}
-		files["status"] = obj.modified
 	}
 	return m, false, nil
 }
@@ -173,7 +174,7 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 	if deferPending {
 		return workflowWatchResult{Verdict: workflowWatchPending}, nil
 	}
-	watchCtx, err := workflowWatchResolveContext(id, files, fixed, seen, m, now)
+	watchCtx, err := workflowWatchResolveContext(id, m.files, fixed, seen, m, now)
 	if err != nil {
 		return workflowWatchResult{}, err
 	}
