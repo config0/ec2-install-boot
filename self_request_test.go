@@ -9,8 +9,8 @@ import (
 
 func TestSelfRequestOutputSingleLine(t *testing.T) {
 	r := bootRequestFromNames([]string{"boot/typo\nDISK1_INSTALL=yes\r\x00\x1b", "disk1/install"})
-	got := r.String()
-	if strings.Count(got, "\n") != 6 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
+	got := formatTwoDiskSelfShow(r, bootSettings{})
+	if strings.Count(got, "\n") != 20 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
 		t.Fatalf("a malformed S3 key changed the request fields: %q", got)
 	}
 }
@@ -60,9 +60,8 @@ func TestBootRequestFromNamesInvalidMarkers(t *testing.T) {
 func TestBootRequestFromNamesBothInstallsNextboot(t *testing.T) {
 	names := []string{bootDisk0, "disk1/install", "disk2/install", "disk1/nextboot"}
 	r := bootRequestFromNames(names)
-	want := "HOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=disk1\nDISK1_INSTALL=yes\nDISK2_INSTALL=yes\n"
-	if r.String() != want {
-		t.Fatalf("got\n%s want\n%s", r, want)
+	if r != (bootRequest{boot: "disk0", nextboot: "disk1", disk1Install: true, disk2Install: true}) {
+		t.Fatalf("got %+v", r)
 	}
 }
 
@@ -85,9 +84,8 @@ func TestBootRequestFromNamesHoldOverridesInvalid(t *testing.T) {
 
 func TestBootRequestFromNamesDefaultBoot(t *testing.T) {
 	r := bootRequestFromNames(nil)
-	want := "HOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\nDISK1_INSTALL=no\nDISK2_INSTALL=no\n"
-	if r.String() != want {
-		t.Fatalf("got\n%s want\n%s", r, want)
+	if r != (bootRequest{boot: "disk0"}) {
+		t.Fatalf("got %+v", r)
 	}
 }
 

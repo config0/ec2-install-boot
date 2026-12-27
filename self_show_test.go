@@ -1,0 +1,161 @@
+//go:build !stage1
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func emptyDiskBlock(n int, install bool) string {
+	prefix := fmt.Sprintf("DISK%d_", n)
+	s := prefix + "INSTALL=" + yesNo(install) + "\n" + prefix + "BROKEN=\n"
+	for _, key := range []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION", "KERNEL_OPTIONS"} {
+		s += prefix + key + "=\n"
+	}
+	return s
+}
+
+func TestFormatTwoDiskSelfShowHold(t *testing.T) {
+	req := bootRequestFromNames([]string{"hold", bootDisk1, "disk1/install"})
+	want := req.twoDiskHeader() + emptyDiskBlock(1, false) + emptyDiskBlock(2, false)
+	if got := formatTwoDiskSelfShow(req, bootSettings{}); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestFormatTwoDiskSelfShowInvalidRequest(t *testing.T) {
+	req := bootRequestFromNames([]string{bootDisk1, "disk1/install"})
+	if req.problem == "" {
+		t.Fatal("want E2")
+	}
+	want := req.twoDiskHeader() + emptyDiskBlock(1, false) + emptyDiskBlock(2, false)
+	if got := formatTwoDiskSelfShow(req, bootSettings{}); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestTwoDiskSelfShowFullInstallAndNextbootDisk(t *testing.T) {
+	const id = "i-1"
+	store := fakeS3{
+		"definitions/default/definition.env": "STAGE1_IMAGE=def-1\nSTAGE2_IMAGE=def-2\nKERNEL_OPTIONS=from-def\n",
+		"instances/i-1/disk1/definition.env": "STAGE2_IMAGE=d1-2\nKERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7\n",
+		"instances/i-1/disk2/definition.env": "KERNEL_OPTIONS=on-d2\n",
+		"scripts/10-a.sh":                    "#",
+	}
+	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/nextboot"})
+	set, err := bootSettingsForRequest(t.Context(), store, id, "", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `HOLD=no
+BOOT=disk0
+PROBLEM=
+NEXTBOOT=disk2
+DISK1_INSTALL=yes
+DISK1_BROKEN=
+DISK1_STAGE0_SCRIPTS=
+DISK1_STAGE2_SCRIPTS=
+DISK1_STAGE1_IMAGE=def-1
+DISK1_STAGE2_IMAGE=d1-2
+DISK1_TRANSITION=switchroot
+DISK1_KERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7
+DISK2_INSTALL=no
+DISK2_BROKEN=
+DISK2_STAGE0_SCRIPTS=
+DISK2_STAGE2_SCRIPTS=
+DISK2_STAGE1_IMAGE=
+DISK2_STAGE2_IMAGE=
+DISK2_TRANSITION=
+DISK2_KERNEL_OPTIONS=on-d2
+`
+	if got := formatTwoDiskSelfShow(req, set); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
+	store := fakeS3{
+		"definitions/default/definition.env": "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two",
+		"instances/i-1/disk1/definition.env": "STAGE0_SCRIPTS=wrong name",
+	}
+	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
+	set, err := bootSettingsForRequest(t.Context(), store, "i-1", "", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := formatTwoDiskSelfShow(req, set)
+	if !strings.Contains(body, "DISK1_BROKEN=instances/i-1/disk1/definition.env: STAGE0_SCRIPTS") {
+		t.Fatalf("disk1 broken: %s", body)
+	}
+	if !strings.Contains(body, "DISK2_STAGE2_IMAGE=two\n") {
+		t.Fatalf("disk2 install ok: %s", body)
+	}
+	if !strings.Contains(body, "DISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=") {
+		t.Fatalf("disk2 broken must be empty: %s", body)
+	}
+}
+
+func TestTwoDiskSelfShowViaInstance(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\nKERNEL_OPTIONS=a=b c d\n")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "DISK1_KERNEL_OPTIONS=a=b c d\n") {
+		t.Fatalf("kernel options preserved: %s", buf.String())
+	}
+}
+
+func TestTwoDiskSelfShowSettingsFailureNoPartial(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject definitions/default/definition.env" {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	var buf bytes.Buffer
+	err = self.twoDiskSelfShow(t.Context(), &buf)
+	if err == nil {
+		t.Fatal("want error when definition read fails")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("must not write partial output: %q", buf.Bytes())
+	}
+}
+
+func TestTwoDiskSelfShowListFailureNoPartial(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Fail = func(string) (int, string) { return 403, "AccessDenied" }
+	var buf bytes.Buffer
+	err = self.twoDiskSelfShow(t.Context(), &buf)
+	if err == nil {
+		t.Fatal("want list error")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("must not write on list failure: %q", buf.Bytes())
+	}
+}

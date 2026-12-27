@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"unicode"
@@ -18,20 +20,22 @@ type bootRequest struct {
 	disk2Install bool
 }
 
+// diskBootSettings is the settings for one OS disk that section 9 prints. A broken definition can leave found empty.
+type diskBootSettings struct {
+	found  map[string]setting
+	broken string // install mistakes, or why kernel options could not be read
+}
+
+// bootSettings is the per-disk outcome of reading S3 for one bootRequest (section 9).
+type bootSettings struct {
+	Disk1, Disk2 diskBootSettings
+}
+
 func yesNo(b bool) string {
 	if b {
 		return "yes"
 	}
 	return "no"
-}
-
-func (r bootRequest) String() string {
-	return "HOLD=" + yesNo(r.hold) + "\n" +
-		"BOOT=" + r.boot + "\n" +
-		"PROBLEM=" + r.problem + "\n" +
-		"NEXTBOOT=" + r.nextboot + "\n" +
-		"DISK1_INSTALL=" + yesNo(r.disk1Install) + "\n" +
-		"DISK2_INSTALL=" + yesNo(r.disk2Install) + "\n"
 }
 
 // sanitizeSelfOutput makes one line of self show safe for shell scripts.
@@ -88,4 +92,44 @@ func bootRequestFromNames(names []string) bootRequest {
 		r.nextboot = "disk2"
 	}
 	return r
+}
+
+func (r bootRequest) twoDiskHeader() string {
+	return "HOLD=" + yesNo(r.hold) + "\n" +
+		"BOOT=" + r.boot + "\n" +
+		"PROBLEM=" + r.problem + "\n" +
+		"NEXTBOOT=" + r.nextboot + "\n"
+}
+
+func diskSelfShowLines(n int, install bool, d diskBootSettings) string {
+	prefix := fmt.Sprintf("DISK%d_", n)
+	s := prefix + "INSTALL=" + yesNo(install) + "\n" +
+		prefix + "BROKEN=" + d.broken + "\n"
+	for _, key := range keys[1:] { // DEFINITION is only for lookup
+		s += prefix + key + "=" + d.found[key].value + "\n"
+	}
+	return s
+}
+
+// formatTwoDiskSelfShow is the section 9 self show output, without INSTANCE_ID. Tests and the boot
+// scripts compare whole lines, so the order and keys stay fixed.
+func formatTwoDiskSelfShow(req bootRequest, set bootSettings) string {
+	return req.twoDiskHeader() +
+		diskSelfShowLines(1, req.disk1Install, set.Disk1) +
+		diskSelfShowLines(2, req.disk2Install, set.Disk2)
+}
+
+// twoDiskSelfShow collects the whole request before writing any lines to the boot script.
+func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error {
+	names, err := t.listRequestNames(ctx)
+	if err != nil {
+		return err
+	}
+	req := bootRequestFromNames(names)
+	set, err := bootSettingsForRequest(ctx, t.bucket, t.id, t.group, req)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, set))
+	return err
 }

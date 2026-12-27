@@ -8,17 +8,6 @@ import (
 	"strings"
 )
 
-// diskBootSettings is the settings for one OS disk that section 9 prints. A broken definition can leave found empty.
-type diskBootSettings struct {
-	found  map[string]setting
-	broken string // install mistakes, or why kernel options could not be read
-}
-
-// bootSettings is the per-disk outcome of reading S3 for one bootRequest (section 9).
-type bootSettings struct {
-	Disk1, Disk2 diskBootSettings
-}
-
 func lookupInstallDisk(ctx context.Context, s reader, id, group string, disk int) (diskBootSettings, error) {
 	w, err := lookupKeysAt(ctx, s, instanceDiskDefinitionFile(id, disk), group)
 	if err != nil {
