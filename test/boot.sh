@@ -108,6 +108,21 @@ check_fields() {
   done
 }
 
+# boot_disk0_body: the nonempty request id in boot/disk0. Other boot markers stay empty objects.
+boot_disk0_body() {
+  local body f="$s3/instances/$id/boot/disk0"
+  [ -e "$f" ] || fail "boot/disk0 is not in S3"
+  body=$(tr -d '\n' < "$f")
+  [ -n "$body" ] || fail "boot/disk0 is empty in S3"
+  printf '%s' "$body"
+}
+
+# write_boot_disk0_request: hand-written S3 that asks for the memory OS, with a fresh request id.
+write_boot_disk0_request() {
+  mkdir -p "$s3/instances/$id/boot"
+  printf '%s\n' "test-$name-$RANDOM-$(date +%s%N)" > "$s3/instances/$id/boot/disk0"
+}
+
 predicts() {
   local shown
   shown=$(show)
@@ -332,6 +347,7 @@ request_dual_setup() {
   [ -e "$s3/instances/$id/disk1/install" ] && [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] ||
     fail "workflow setup did not write both install markers and disk1/nextboot"
   [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3 after workflow setup"
+  boot_disk0_body > /dev/null
   [ ! -e "$s3/instances/$id/disk2/nextboot" ] || fail "disk2/nextboot must not be set for setup"
 }
 
@@ -710,8 +726,8 @@ case $1 in
     # The operator refuses both requests. Simulate an install marker written by hand.
     cli instance set "$id" --disk 1 --stage2-image "$registry/nokernel"
     refuses "no STAGE1_IMAGE in $own_disk1" instance install "$id" --disk 1 --boot 1
-    mkdir -p "$s3/instances/$id/boot"
-    touch "$s3/instances/$id/boot/disk0" "$s3/instances/$id/disk1/install"
+    write_boot_disk0_request
+    touch "$s3/instances/$id/disk1/install"
     keep_install_disks
     check_fields "$(show)" STATE=0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes
     boot
@@ -1047,8 +1063,8 @@ $built_in"
     rebooted "$stage0" "rebooting into stage 1 of disk1"
     refuse "FAILED"
     echo "PASS: S3 answers 503 in the memory OS for longer than the limit: it keeps trying, then boots stage 1 of disk 1 when S3 answers"
-    # The registry cannot be reached during an install. Nothing listens on port 9. boot/disk1 is newer than
-    # status, so the CLI treats the running OS as uncertain and needs --yes before it wipes disk 1.
+    # The registry cannot be reached during an install. Nothing listens on port 9. The runs status is newer
+    # than boot/disk1, so the CLI cannot confirm an OS start and needs --yes before it wipes disk 1.
     cli instance set "$id" --stage1-image 10.0.2.2:9/nothing --stage2-image 10.0.2.2:9/nothing
     refuses "disk 1 may run now, and the install wipes it" instance install "$id" --disk 1 --boot 1 --reboot
     orders install --yes
@@ -1089,7 +1105,8 @@ $built_in"
     echo "PASS: a broken definition does not stop stage 1 from booting the OS already on disk 1"
     keep_install_disks
     rm -f "$s3/instances/$id/boot/disk1"
-    touch "$s3/instances/$id/boot/disk0" "$s3/instances/$id/disk1/install" "$s3/instances/$id/disk1/nextboot"
+    write_boot_disk0_request
+    touch "$s3/instances/$id/disk1/install" "$s3/instances/$id/disk1/nextboot"
     hands_over
     boot
     stays "disk 1 cannot be installed: $broken"
@@ -1216,12 +1233,15 @@ $built_in"
       "DISK1=$stage2_image" DISK2=
 
     sum_disk1=$(sha256sum < "$dir/disk1")
+    disk0_id_before=$(boot_disk0_body)
     cli instance set "$id" --disk 2 --stage2-image "$stage2_image"
     rm -f "$switches/$id/rebooted"
     cli workflow resume "$id" --yes --no-wait
     [ -e "$switches/$id/rebooted" ] || fail "workflow resume did not ask EC2 for a reboot"
     [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] && [ -e "$s3/instances/$id/boot/disk0" ] ||
       fail "workflow resume did not keep the partial install request in S3"
+    disk0_id_after=$(boot_disk0_body)
+    [ "$disk0_id_after" != "$disk0_id_before" ] || fail "workflow resume did not write a new boot/disk0 request id"
     [ ! -e "$s3/instances/$id/disk1/install" ] || fail "workflow resume wrote disk1/install"
 
     boot
