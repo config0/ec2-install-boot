@@ -15,6 +15,19 @@ memory_bind_install_request_state() {
   memory_install_request_state=$state
 }
 
+# Parent-only reset in main(). Survives subshells, built-in child, and unpack pipelines.
+memory_reset_install_cancel_observed() {
+  rm -f "$work/install-cancel-observed"
+}
+
+memory_mark_install_cancel_observed() {
+  : >"$work/install-cancel-observed"
+}
+
+memory_install_cancel_observed() {
+  [ -f "$work/install-cancel-observed" ]
+}
+
 # True when exit should not publish stays: superseded install or section 9 fail-closed PROBLEM at boot.
 memory_suppress_exit_stays() {
   [ "$(value PROBLEM)" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ] && return 0
@@ -23,9 +36,10 @@ memory_suppress_exit_stays() {
 
 # True when the install snapshot at boot is stale: S3 moved to hold, another boot, or a new request.
 memory_install_request_superseded_at_exit() {
-  local state=${memory_install_request_state:-} original_at
-  [ -n "$state" ] || return 1
-  original_at=$(value REQUEST_AT)
+  memory_install_cancel_observed && return 0
+  local snap=${memory_install_request_state:-} original_at state
+  [ -n "$snap" ] || return 1
+  original_at=$(sed -n "s/^REQUEST_AT=//p" <<< "$snap")
   state=$(ec2-install-boot self show) || return 1
   if [ "$(value HOLD)" = yes ] ||
      [ "$(value BOOT)" != disk0 ] ||
@@ -293,6 +307,7 @@ main() {
 
   trap on_exit EXIT
   mkdir -p "$work"
+  memory_reset_install_cancel_observed
   state=$(ec2-install-boot self show)
   memory_action
   if [ -n "$memory_reboot_target" ]; then

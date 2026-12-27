@@ -129,6 +129,7 @@ completion_s3() {
 # diskN names the disk being installed. Expected install markers come from preflight
 # state before the read. before_wipe=yes stops with a failure instead of exit 0.
 stop_install_on_supersession() {
+  memory_mark_install_cancel_observed
   if [ -n "${EIB_SCRIPT_BUILTIN:-}" ]; then
     die "a newer request is in S3: stopping the built-in install"
   fi
@@ -137,6 +138,7 @@ stop_install_on_supersession() {
 }
 
 stop_install_before_wipe() {
+  memory_mark_install_cancel_observed
   die "a newer request is in S3: stopping before wipe"
 }
 

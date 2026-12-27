@@ -30,9 +30,18 @@ mount() {
 
 runs_since_calls=()
 fresh_show=
+fresh_show_fail_after_first=
+self_show_calls=0
 ec2-install-boot() {
   if [[ $1 = self && $2 = show ]]; then
     [ -n "$fresh_show" ] || die "unexpected self show without fresh_show stub"
+    if [ -n "$fresh_show_fail_after_first" ]; then
+      self_show_calls=$(($(cat "$work/self-show-calls" 2>/dev/null || echo 0) + 1))
+      printf '%s\n' "$self_show_calls" >"$work/self-show-calls"
+      if [ "$self_show_calls" -gt 1 ]; then
+        return 75
+      fi
+    fi
     printf '%s\n' "$fresh_show"
     return 0
   fi
@@ -88,6 +97,10 @@ reset_run() {
   : > "$work/log"
   rm -f "$work/runs-published" "$work/runs-retry-published" "$work/runs-since" "$work/disk2-since" "$work/runs-since-log" "$work/status-calls"
   fresh_show=
+  fresh_show_fail_after_first=
+  self_show_calls=0
+  rm -f "$work/install-cancel-observed"
+  : >"$work/self-show-calls"
   base_state
 }
 
@@ -446,6 +459,67 @@ memory_mount_disk0
 exit_trap 0
 expect_rc request_at_only_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
 expect_rc request_at_only_supersede_keeps_snapshot 0 test "$memory_install_request_state" = "$snapshot_at_bind"
+
+# Regression: first fresh read sees supersession; on_exit must not read again (exit 75 would wrongly publish stays).
+supersede_exit_read75_trap() {
+  (
+    trap 'on_exit' EXIT
+    memory_bind_install_request_state
+    memory_mount_disk0
+    install_request_at=$(value REQUEST_AT)
+    superseded_fresh_show
+    fresh_show_fail_after_first=yes
+    assert_install_request_unchanged disk2
+  )
+}
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state DISK2_INSTALL yes
+patch_state REQUEST_AT 'orig-at-exit-read75'
+memory_bind_install_request_state
+memory_mount_disk0
+: >"$work/status-calls"
+expect_rc supersede_exit_read75_clean 0 supersede_exit_read75_trap
+expect_rc supersede_exit_read75_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc supersede_exit_read75_marker 0 test -f "$work/install-cancel-observed"
+expect_rc supersede_exit_read75_one_show 0 test "$(<"$work/self-show-calls")" = 1
+
+# Without the marker, exit re-read failing with 75 wrongly publishes stays.
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-wrong-stays'
+memory_bind_install_request_state
+memory_mount_disk0
+superseded_fresh_show
+fresh_show_fail_after_first=yes
+self_show_calls=0
+state=$(ec2-install-boot self show)
+: >"$work/status-calls"
+(
+  trap 'on_exit' EXIT
+  exit 0
+) || true
+expect_rc unmarked_exit_read75_publishes_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc unmarked_exit_read75_two_shows 0 test "$(<"$work/self-show-calls")" = 2
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-marker-stays'
+memory_bind_install_request_state
+memory_mount_disk0
+superseded_fresh_show
+fresh_show_fail_after_first=yes
+self_show_calls=0
+state=$(ec2-install-boot self show)
+memory_mark_install_cancel_observed
+: >"$work/status-calls"
+(
+  trap 'on_exit' EXIT
+  exit 0
+) || true
+expect_rc marked_exit_read75_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc marked_exit_read75_one_show 0 test "$(<"$work/self-show-calls")" = 1
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]
