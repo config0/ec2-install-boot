@@ -1,0 +1,113 @@
+package main
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"unicode"
+)
+
+func TestSelfRequestOutputSingleLine(t *testing.T) {
+	r := bootRequestFromNames([]string{"boot/typo\nDISK1_INSTALL=yes\r\x00\x1b", "disk1/install"})
+	got := r.String()
+	if strings.Count(got, "\n") != 6 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
+		t.Fatalf("a malformed S3 key changed the request fields: %q", got)
+	}
+}
+
+func TestBootRequestFromNamesMalformedBootKey(t *testing.T) {
+	key := "boot/disk1\n"
+	r := bootRequestFromNames([]string{key})
+	if r.disk1Install || r.disk2Install || r.nextboot != "" {
+		t.Fatalf("invalid request must not install or nextboot: %+v", r)
+	}
+	if r.boot != "disk0" {
+		t.Fatalf("boot=%q want disk0", r.boot)
+	}
+	if r.problem == "" {
+		t.Fatal("want PROBLEM")
+	}
+	for _, ch := range r.problem {
+		if unicode.IsControl(ch) {
+			t.Fatalf("PROBLEM has control: %q", r.problem)
+		}
+	}
+	if !strings.Contains(r.problem, "disk1") {
+		t.Fatalf("problem=%q", r.problem)
+	}
+}
+
+func TestBootRequestFromNamesInvalidMarkers(t *testing.T) {
+	r := bootRequestFromNames([]string{bootDisk1, "disk1/install"})
+	if r.hold || r.disk1Install || r.disk2Install {
+		t.Fatalf("E2 must be safe: %+v", r)
+	}
+	if r.boot != "disk0" || r.problem == "" {
+		t.Fatalf("got %+v", r)
+	}
+
+	r = bootRequestFromNames([]string{bootDisk0, "disk1/nextboot"})
+	if r.disk1Install || r.nextboot != "" || r.problem == "" {
+		t.Fatalf("nextboot without install: %+v", r)
+	}
+
+	r = bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk1/nextboot", "disk2/nextboot"})
+	if r.disk1Install || r.disk2Install || r.nextboot != "" || r.problem == "" {
+		t.Fatalf("both nextboot markers: %+v", r)
+	}
+}
+
+func TestBootRequestFromNamesBothInstallsNextboot(t *testing.T) {
+	names := []string{bootDisk0, "disk1/install", "disk2/install", "disk1/nextboot"}
+	r := bootRequestFromNames(names)
+	want := "HOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=disk1\nDISK1_INSTALL=yes\nDISK2_INSTALL=yes\n"
+	if r.String() != want {
+		t.Fatalf("got\n%s want\n%s", r, want)
+	}
+}
+
+func TestBootRequestFromNamesHoldOverridesInvalid(t *testing.T) {
+	names := []string{"hold", bootDisk1, "disk1/install"}
+	r := bootRequestFromNames(names)
+	if !r.hold {
+		t.Fatal("want hold")
+	}
+	if r.disk1Install || r.disk2Install || r.nextboot != "" {
+		t.Fatalf("hold must not allow installs: %+v", r)
+	}
+	if r.boot != "disk0" {
+		t.Fatalf("boot=%q want disk0 on hold", r.boot)
+	}
+	if r.problem == "" {
+		t.Fatal("hold still reports E1–E3")
+	}
+}
+
+func TestBootRequestFromNamesDefaultBoot(t *testing.T) {
+	r := bootRequestFromNames(nil)
+	want := "HOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\nDISK1_INSTALL=no\nDISK2_INSTALL=no\n"
+	if r.String() != want {
+		t.Fatalf("got\n%s want\n%s", r, want)
+	}
+}
+
+func TestBootRequestFromNamesIgnoresUnrelatedKeys(t *testing.T) {
+	names := []string{"status", "disk1/definition.env", "stray-file", bootDisk2}
+	r := bootRequestFromNames(names)
+	if r.boot != "disk2" || r.problem != "" {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestNamesFromListing(t *testing.T) {
+	entries := []entry{
+		{key: "instances/i-1/hold"},
+		{key: "instances/i-1/boot/disk1"},
+		{key: "instances/i-2/hold"},
+	}
+	got := namesFromListing("i-1", entries)
+	want := []string{"hold", "boot/disk1"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}

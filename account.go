@@ -27,35 +27,6 @@ func (b bucket) delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// entry is one object in a listing.
-type entry struct {
-	key      string
-	modified time.Time
-}
-
-func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
-	return b.listObjects(ctx, prefix, false)
-}
-
-// Only forget includes the empty folder markers created by the S3 console.
-func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders bool) ([]entry, error) {
-	var entries []entry
-	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix})
-	for pages.HasMorePages() {
-		page, err := pages.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list s3://%s/%s: %w", b.name, prefix, err)
-		}
-		for _, o := range page.Contents {
-			// The S3 console makes an object with this name for each folder.
-			if includeFolders || !strings.HasSuffix(*o.Key, "/") {
-				entries = append(entries, entry{*o.Key, aws.ToTime(o.LastModified)})
-			}
-		}
-	}
-	return entries, nil
-}
-
 // account is what the commands of the operator use: one bucket, EC2 and SSM. It reads each object and
 // asks for each image once, so that a command works on one picture and reads little for a fleet.
 type account struct {

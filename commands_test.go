@@ -1765,3 +1765,44 @@ func TestRebootRequestChanged(t *testing.T) {
 		})
 	}
 }
+
+func TestSelfRequestFreshListing(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.PageSize = 1
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk2/nextboot", "")
+	w.write("instances/i-1/status", "unreadable")
+	w.write("instances/i-2/hold", "")
+	w.Fail = func(call string) (int, string) {
+		if call != "s3:ListBucket" {
+			t.Errorf("unexpected AWS request: %s", call)
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() bootRequest {
+		t.Helper()
+		names, err := self.listRequestNames(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bootRequestFromNames(names)
+	}
+	if got := read(); got.hold || !got.disk1Install || got.nextboot != "disk2" || got.problem != "" {
+		t.Fatalf("wrong paginated request: %+v", got)
+	}
+	w.write("instances/i-1/hold", "")
+	if got := read(); !got.hold || got.disk1Install || got.nextboot != "" {
+		t.Fatalf("did not see new hold: %+v", got)
+	}
+	w.Fail = func(string) (int, string) { return 403, "AccessDenied" }
+	if _, err := self.listRequestNames(t.Context()); err == nil {
+		t.Fatal("ignored an S3 list error")
+	}
+}
