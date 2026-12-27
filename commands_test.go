@@ -1757,7 +1757,16 @@ func TestInstanceInstall(t *testing.T) {
 	w.refused("instance install i-1 --disk 1", "may run now", "--yes")
 	w.ok("instance install i-1 --disk 1 --yes", "disk 1 install is set")
 
-	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	for _, key := range []string{
+		"instances/i-1/boot/disk0",
+		"instances/i-1/disk1/install",
+	} {
+		if err := os.Remove(filepath.Join(w.Dir, key)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), time.Hour)
+	w.aged("instances/i-1/boot/disk1", "", 2*time.Hour)
 	w.refused("instance install i-1 --disk 1 --boot 1", "disk 1 runs now", "--yes")
 	w.ok("instance install i-1 --disk 1 --boot 1 --yes", "Next boot: the memory OS installs, then boots disk1")
 	w.has("instances/i-1/disk1/nextboot", true)
