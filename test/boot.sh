@@ -211,6 +211,19 @@ wait_log() {  # wait_log <pattern>: wait until the log has the pattern, and leav
   fail "the log has no '$1'"
 }
 
+# retry_lines_at_least <n>: while S3 answers 503, the log must reach n lines of $unreachable before it is turned on again.
+retry_lines_at_least() {
+  local want=$1 n
+  for _ in $(seq 45); do
+    n=$(grep -c -- "$unreachable" "$log" || true)
+    [ "$n" -ge "$want" ] && return 0
+    kill -0 "$qemu" 2>/dev/null || fail "the guest stopped while S3 was down"
+    grep -q 'reboot: Restarting system' "$log" && fail "the memory OS rebooted while S3 was still down"
+    sleep 2
+  done
+  fail "wanted at least $want lines of '$unreachable', got $n"
+}
+
 refuse() { ! grep -q -- "$1" "$log" || fail "the log has '$1'"; }
 clean() { sed 's/\x1b\[[0-9;]*m//g; s/\r//' "$log"; }
 on_disk0() { grep -q "/$1/" <<< "$(debugfs -R 'ls -p /' "$part" 2>/dev/null)"; }
@@ -461,7 +474,9 @@ truncate -s 4G "$dir/disk1"
 debugfs -R "dump /grub/grub.cfg $dir/grub.cfg" "$part" 2>/dev/null
 env="systemd.setenv=AWS_EC2_METADATA_SERVICE_ENDPOINT=http://10.0.2.2:$((9000 + n))"
 env+=" systemd.setenv=AWS_ENDPOINT_URL_S3=http://10.0.2.2:$((9000 + n))"
-[ "$1" != 17-unreachable ] || env+=" systemd.setenv=EC2_INSTALL_BOOT_RETRY_SECONDS=20"
+case $1 in
+  17-unreachable|21-switch-refused) env+=" systemd.setenv=EC2_INSTALL_BOOT_RETRY_SECONDS=20" ;;
+esac
 sed -i "/^set common=/s|kho=off|& $env|" "$dir/grub.cfg"
 [ "$1" != 11-memory ] || sed -i 's|initrd /stage0-initrd.img|& /memwatch.img|' "$dir/grub.cfg"
 if [ "$1" = 21-switch-refused ]; then
@@ -1004,17 +1019,6 @@ $built_in"
     refused "only a partition table"
     ;;
   17-unreachable)
-    retry_lines_at_least() {
-      local want=$1 n
-      for _ in $(seq 45); do
-        n=$(grep -c -- "$unreachable" "$log" || true)
-        [ "$n" -ge "$want" ] && return 0
-        kill -0 "$qemu" 2>/dev/null || fail "the guest stopped while S3 was down"
-        grep -q 'reboot: Restarting system' "$log" && fail "the memory OS rebooted while S3 was still down"
-        sleep 2
-      done
-      fail "wanted at least $want lines of '$unreachable', got $n"
-    }
     pair local
     # S3 answers 503: the memory OS says so, tries again, and installs when S3 answers again.
     touch "$switches/$id/S3-IS-DOWN"
@@ -1043,10 +1047,11 @@ $built_in"
     rebooted "$stage0" "rebooting into stage 1 of disk1"
     refuse "FAILED"
     echo "PASS: S3 answers 503 in the memory OS for longer than the limit: it keeps trying, then boots stage 1 of disk 1 when S3 answers"
-    # The registry cannot be reached during an install. Nothing listens on port 9. The CLI cannot tell if the
-    # images are there, so it does not refuse the order.
+    # The registry cannot be reached during an install. Nothing listens on port 9. boot/disk1 is newer than
+    # status, so the CLI treats the running OS as uncertain and needs --yes before it wipes disk 1.
     cli instance set "$id" --stage1-image 10.0.2.2:9/nothing --stage2-image 10.0.2.2:9/nothing
-    orders install
+    refuses "disk 1 may run now, and the install wipes it" instance install "$id" --disk 1 --boot 1 --reboot
+    orders install --yes
     keep_install_disks
     hands_over
     boot
@@ -1114,11 +1119,16 @@ $built_in"
       'systemctl.*ec2-install-boot-switch-root[.]target.*\(refused\|masked\)' "systemd refused the switch root" \
       "handing over to stage 0 because systemd refused the switch root: rebooting"
     [ "$(disk0_cat note)" = "systemd refused the switch root" ] || fail "missing refusal note"
+    reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1
     ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB still points at an OS"
     refuse "$switched"
     refuse "PROBE done"
+    touch "$switches/$id/S3-IS-DOWN"
     boot
-    expect "$stage0" "stage 1 could not start its OS: systemd refused the switch root. Staying in the memory OS once" "Reached target multi-user.target"
+    wait_log "$unreachable"
+    retry_lines_at_least 2
+    rm "$switches/$id/S3-IS-DOWN"
+    expect "$stage0" "$unreachable" "stage 1 could not start its OS: systemd refused the switch root. Staying in the memory OS once" "Reached target multi-user.target"
     ! disk0_has note || fail "the recovery note was not consumed"
     reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 "stage 1 could not start its OS: systemd refused the switch root"
     refuse "$stage1"
