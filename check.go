@@ -19,7 +19,7 @@ const e4NoStatusWarn = "status is missing or not valid, so the utility cannot te
 func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, errs, warns []string, err error) {
 	names := slices.Sorted(maps.Keys(m.files))
 	state, errs, warns = classifyRequest(names)
-	hold := m.hold
+	_, hold := m.files["hold"]
 	statusOK := m.status.word != ""
 
 	install := func(disk int) bool {
@@ -89,6 +89,36 @@ func disk2Requested(names []string) bool {
 	return slices.Contains(names, bootDisk2) || slices.Contains(names, "disk2/install") || slices.Contains(names, "disk2/nextboot")
 }
 
+func disk2Participating(names []string) bool {
+	return disk2Requested(names) || slices.Contains(names, "disk2/definition.env")
+}
+
+// instanceLayoutKey is a current object name under instances/<id>/ (section 1).
+func instanceLayoutKey(rel string) bool {
+	switch rel {
+	case "hold", "status":
+		return true
+	case bootDisk0, bootDisk1, bootDisk2:
+		return true
+	case "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot":
+		return true
+	case "disk1/definition.env", "disk2/definition.env":
+		return true
+	}
+	return false
+}
+
+const retiredInstanceObject = "nothing reads an object with this name. Delete it, or give it the right name"
+
+func appendOperatorFindings(find func(level, object, problem string), object string, errs, warns []string) {
+	for _, e := range errs {
+		find("ERROR", object, e)
+	}
+	for _, w := range warns {
+		find("WARNING", object, w)
+	}
+}
+
 // finding is one line of check. An error keeps an instance from booting or installing as asked.
 type finding struct {
 	Level   string `json:"LEVEL"` // ERROR or WARNING
@@ -118,7 +148,7 @@ func check(ctx context.Context, c *call) error {
 	for _, e := range entries {
 		parts := strings.Split(e.key, "/")
 		switch {
-		case len(parts) == 3 && parts[2] == "definition.env" && (parts[0] == "definitions" || parts[0] == "instances" && validID.MatchString(parts[1])):
+		case len(parts) == 3 && parts[0] == "definitions" && parts[2] == "definition.env":
 			if err := c.checkFile(ctx, e.key, find); err != nil {
 				return err
 			}
@@ -128,10 +158,17 @@ func check(ctx context.Context, c *call) error {
 				return err
 			}
 		case len(parts) == 2 && parts[0] == "scripts":
-		case len(parts) == 3 && parts[0] == "instances" && validID.MatchString(parts[1]) &&
-			slices.Contains([]string{"hold", "local", "install", "report"}, parts[2]):
 		default:
-			find("WARNING", e.key, "nothing reads an object with this name. Delete it, or give it the right name")
+			instID, rel, under := strings.Cut(strings.TrimPrefix(e.key, "instances/"), "/")
+			if under && validID.MatchString(instID) {
+				switch {
+				case instanceLayoutKey(rel):
+				case slices.Contains([]string{"definition.env", "local", "install", "report"}, rel):
+					find("WARNING", e.key, retiredInstanceObject)
+				}
+				continue
+			}
+			find("WARNING", e.key, retiredInstanceObject)
 		}
 	}
 
@@ -153,17 +190,34 @@ func check(ctx context.Context, c *call) error {
 		object := "instance " + m.label()
 		if !m.known || !m.live() {
 			find("WARNING", object, "it is gone, and its folder is still there. ec2-install-boot instance forget "+m.id)
+			_, _, warns := classifyRequest(slices.Sorted(maps.Keys(m.files)))
+			appendOperatorFindings(find, object, nil, warns)
 			continue
 		}
 		find("ERROR", object, c.blind(m))
 		if m.definition == "default" && m.group != "default" && m.group != "" && !slices.Contains(names, m.group) {
 			find("WARNING", object, fmt.Sprintf("its tag %s is %s, but there is no definition with that name, so it uses default", groupTag, m.group))
 		}
-		if set, ok := m.files["install"]; ok && m.state == "running" && time.Since(set) > lateInstall {
-			now, _ := m.now()
-			find("WARNING", object, fmt.Sprintf("install was set %s ago and is still there (%s). Its next boot: ec2-install-boot instance show %s", age(set), now, m.id))
+		_, opErrs, opWarns, err := c.evaluateOperator(ctx, m)
+		if err != nil {
+			return err
+		}
+		appendOperatorFindings(find, object, opErrs, opWarns)
+		for disk := 1; disk <= 2; disk++ {
+			key := fmt.Sprintf("disk%d/install", disk)
+			if set, ok := m.files[key]; ok && m.state == "running" && time.Since(set) > lateInstall {
+				now, _ := m.now()
+				find("WARNING", object, fmt.Sprintf("%s was set %s ago and is still there (%s). Its next boot: ec2-install-boot instance show %s", key, age(set), now, m.id))
+			}
 		}
 		c.checkAnswer(ctx, object, m.answer, find)
+		if disk2Participating(slices.Sorted(maps.Keys(m.files))) {
+			m2, err := c.machineOfDisk(ctx, m.id, m.instance, true, m.files, 2)
+			if err != nil {
+				return err
+			}
+			c.checkAnswer(ctx, object, m2.answer, find)
+		}
 	}
 
 	if ec2Err != nil {

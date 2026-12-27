@@ -196,6 +196,37 @@ func TestEvaluateOperatorE7Hold(t *testing.T) {
 	}
 }
 
+func TestEvaluateOperatorStaleHold(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
+	staleHold := machine{
+		id: "i-1", instance: instance{group: "web"}, known: true, hold: true,
+		files: map[string]time.Time{
+			"boot/disk1": time.Now(),
+			"boot/disk2": time.Now(),
+		},
+		status: parseStatus([]byte(statusBody(runs, "disk0", "", ""))),
+	}
+	state, errs, _, err := a.evaluateOperator(ctx, staleHold)
+	if err != nil || state != 0 || len(errs) == 0 {
+		t.Fatalf("stale m.hold without hold file: state=%d errs=%v err=%v", state, errs, err)
+	}
+
+	staleNoHold := machine{
+		id: "i-1", instance: instance{group: "web"}, known: true, hold: false,
+		files: map[string]time.Time{
+			"hold":       time.Now(),
+			"boot/disk1": time.Now(),
+		},
+		status: parseStatus([]byte(statusBody(runs, "disk0", "", ""))),
+	}
+	state, errs, _, err = a.evaluateOperator(ctx, staleNoHold)
+	if err != nil || state != 1 || len(errs) == 0 {
+		t.Fatalf("hold file with stale m.hold=false: state=%d errs=%v err=%v", state, errs, err)
+	}
+}
+
 func TestMachineOfLoadsStatus(t *testing.T) {
 	ctx := context.Background()
 	w := newWorld(t)

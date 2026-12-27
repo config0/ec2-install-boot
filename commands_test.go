@@ -752,7 +752,9 @@ func TestCheck(t *testing.T) {
 	w.write("scripts/fix.sh", "")
 	w.write("instances/i-99/hold", "")
 	w.write(ownDisk1, "STAGE0_SCRIPTS=fix.sh,gone.sh\nSTAGE2_SCRIPTS=fix.sh fix.sh\n")
-	w.aged("instances/i-1/install", "", time.Hour)
+	w.write("instances/i-1/status", "2026-01-01T00:00:00Z x runs\nBOOT=disk0\nDISK1=img\nDISK2=\n")
+	w.write("instances/i-1/boot/disk0", "")
+	w.aged("instances/i-1/disk1/install", "", time.Hour)
 	w.Instances["i-2"] = fakeaws.New("web")
 	w.Instances["i-2"].NoMetaTags = true
 	w.refused("check",
@@ -762,7 +764,7 @@ func TestCheck(t *testing.T) {
 		"WARNING instance i-99: it is gone, and its folder is still there",
 		"ERROR instance i-1: "+ownDisk1+" has STAGE0_SCRIPTS=fix.sh,gone.sh, but scripts/gone.sh does not exist",
 		`ERROR instance i-1: `+ownDisk1+`: STAGE2_SCRIPTS is "fix.sh fix.sh": "fix.sh fix.sh" is not the name of a script`,
-		"WARNING instance i-1: install was set 60m ago and is still there",
+		"WARNING instance i-1: disk1/install was set 60m ago and is still there",
 		"ERROR instance i-2: tags are not allowed in its metadata",
 		"4 errors in the bucket my-bucket")
 	var shown map[string]any
@@ -798,6 +800,15 @@ func TestCheck(t *testing.T) {
 	w.write(ownDisk1, "")
 
 	// Missing images fail only an install, so check warns and exits 0.
+	for _, key := range []string{
+		"instances/i-1/disk1/install",
+		"instances/i-1/boot/disk0",
+		"instances/i-1/status",
+	} {
+		if err := os.Remove(filepath.Join(w.Dir, key)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
 	delete(w.Instances, "i-2")
 	w.write(defaultFile, "")
 	w.write("definitions/web/definition.env", "")
@@ -810,6 +821,73 @@ func TestCheck(t *testing.T) {
 	w.refused("check", "ERROR instance i-1", "no STAGE1_IMAGE")
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=gone.sh\n")
 	w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
+}
+
+func checkStatus(word, boot, disk1, disk2 string) string {
+	at := time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC).Format(time.RFC3339)
+	return at + " abc " + word + "\nBOOT=" + boot + "\nDISK1=" + disk1 + "\nDISK2=" + disk2 + "\n"
+}
+
+func TestCheckOperatorFindings(t *testing.T) {
+	type row struct{ LEVEL, OBJECT, PROBLEM string }
+	type result struct {
+		Instances any `json:"INSTANCES"`
+		Findings  []row
+	}
+	t.Run("valid with status", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/status", checkStatus(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.ok("check", "no errors in")
+	})
+	t.Run("missing status warning", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/boot/disk1", "")
+		w.ok("check", "WARNING instance i-1", e4NoStatusWarn)
+	})
+	t.Run("missing second volume", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/status", checkStatus(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk2", "")
+		w.refused("check", "ERROR instance i-1", "/dev/sdc")
+	})
+	t.Run("conflicting boot with hold", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/hold", "")
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/boot/disk2", "")
+		w.refused("check", "boot/ has more than one file")
+	})
+	t.Run("unknown file warning", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/stray", "")
+		w.ok("check", "WARNING instance i-1", "stray: nothing reads")
+	})
+	t.Run("disk2 install missing script", func(t *testing.T) {
+		w := newWorld(t)
+		w.Instances["i-1"].Volumes = []string{"/dev/sdc"}
+		w.write("instances/i-1/status", checkStatus(runs, "disk0", "", ""))
+		w.write(ownDisk2, "STAGE2_SCRIPTS=gone.sh\n")
+		w.write("instances/i-1/disk2/install", "")
+		w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
+	})
+	t.Run("json levels and nonzero exit", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/boot/disk2", "")
+		var r result
+		out, err := w.run("check --json", nil)
+		if err == nil {
+			t.Fatal("want check errors")
+		}
+		if json.Unmarshal([]byte(out), &r) != nil || len(r.Findings) == 0 {
+			t.Fatalf("json: %q err=%v", out, err)
+		}
+		for _, f := range r.Findings {
+			if f.LEVEL != "ERROR" && f.LEVEL != "WARNING" {
+				t.Fatalf("level %q", f.LEVEL)
+			}
+		}
+	})
 }
 
 // What NOW and NEXT say, from the files and the report.
