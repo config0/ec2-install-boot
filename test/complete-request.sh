@@ -18,12 +18,16 @@ trap 'rm -rf "$bucket"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
 sleep() { :; }
-export EIB_COMPLETION_RETRY_SLEEP=0
-
 begin_completion() {
   install_request_at=$request_at
   install_nextboot=$(value NEXTBOOT)
   install_completion_phase=yes
+  original_state=$state
+}
+
+assert_state_unchanged() {
+  [ "$state" = "$original_state" ] ||
+    die "global state changed during install completion"
 }
 
 value() { sed -n "s/^$1=//p" <<< "$state"; }
@@ -100,11 +104,10 @@ ec2-install-boot() {
       printf '%s' "$s3_show" ;;
     "self delete")
       case $3 in
-        */disk1/install) state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$state") ;;
-        */disk2/install) state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$state") ;;
-        */nextboot) state=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' <<< "$state") ;;
+        */disk1/install) s3_show=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$s3_show") ;;
+        */disk2/install) s3_show=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$s3_show") ;;
+        */nextboot) s3_show=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' <<< "$s3_show") ;;
       esac
-      s3_show=$state
       rm -f "$bucket/$3" ;;
     "self boot")
       self_boot_calls=$((self_boot_calls + 1))
@@ -116,15 +119,13 @@ ec2-install-boot() {
         rm -f "$bucket/instances/i-test/boot/disk0"
         case $partial_self_boot in
           disk0_deleted)
-            state=$(sed 's/^REQUEST_AT=.*/REQUEST_AT=absent/' <<< "$state")
-            s3_show=$state
+            s3_show=$(sed 's/^REQUEST_AT=.*/REQUEST_AT=absent/' <<< "$s3_show")
             return 75
             ;;
           after_write)
             valid_state || die "invalid state while changing the boot target"
             touch_marker "instances/i-test/boot/$3"
-            state=$(sed -e 's/^REQUEST_AT=.*/REQUEST_AT=absent/' -e "s/^BOOT=.*/BOOT=$3/" <<< "$state")
-            s3_show=$state
+            s3_show=$(sed -e 's/^REQUEST_AT=.*/REQUEST_AT=absent/' -e "s/^BOOT=.*/BOOT=$3/" <<< "$s3_show")
             return 75
             ;;
         esac
@@ -145,6 +146,7 @@ for next in '' disk1 disk2; do
     if [ "$targets" = 'disk1 disk2' ]; then
       begin_completion
       complete_install_request disk1
+      assert_state_unchanged
       want+=("self show" "self show" "self delete instances/i-test/disk1/install")
       has_marker instances/i-test/disk2/install || die "cleared the second request early"
       [ -z "$next" ] || has_marker "instances/i-test/$next/nextboot" || die "cleared nextboot early"
@@ -152,6 +154,7 @@ for next in '' disk1 disk2; do
     last=${targets##* }
     begin_completion
     complete_install_request "$last"
+    assert_state_unchanged
     want+=("self show")
     if [ -n "$next" ]; then
       want+=("self show" "self delete instances/i-test/$next/nextboot")
@@ -264,6 +267,7 @@ for partial in disk0_deleted after_write; do
   partial_self_boot=$partial
   begin_completion
   expect_rc "partial self boot $partial" 0 complete_install_request disk1
+  assert_state_unchanged
   partial_self_boot=
   expect_out "partial $partial" "$(completion_boot_want)" cat "$bucket/calls"
   has_marker instances/i-test/boot/disk1 || die "partial $partial missed boot target"
