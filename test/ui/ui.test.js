@@ -518,6 +518,46 @@ async function waitForServer() {
     await page.locator('#machine pre.lines.raw', { hasText: 'staying in the memory OS' }).waitFor();
     same(await page.locator('.head .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
     console.log('ok: a failed machine');
+
+    // Mocked instance show for disk 2 participation vs attachment (no writes).
+    const web1Api = '**/api/instances/' + WEB1;
+    const routeWeb1Get = patch => page.route(web1Api, async route => {
+      if (route.request().method() !== 'GET') {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const body = await response.json();
+      patch(body);
+      await route.fulfill({
+        status: response.status(),
+        contentType: 'application/json',
+        body: JSON.stringify(body),
+      });
+    });
+    const wfDisk2Opts = () => page.locator('#workflow-disk option[value="2"]').count();
+    const disk2Settings = () => page.locator('#s-own-2').count();
+
+    await routeWeb1Get(body => {
+      body.DISK2_ATTACHED = true;
+      body.DISK2_DEFINITION = null;
+    });
+    await open('#/machines/' + WEB1, 'web-01');
+    await page.locator('#s-workflows').waitFor();
+    same(await wfDisk2Opts(), 1, 'disk 2 attached, broken own file: workflow offers disk 2');
+    same(await disk2Settings(), 1, 'disk 2 attached, broken own file: disk 2 settings');
+    await page.unroute(web1Api);
+
+    await routeWeb1Get(body => {
+      body.DISK2_ATTACHED = false;
+      body.DISK2_DEFINITION = 'web';
+    });
+    await open('#/machines/' + WEB1, 'web-01');
+    await page.locator('#s-workflows').waitFor();
+    same(await wfDisk2Opts(), 0, 'disk 2 detached, definition kept: workflow hides disk 2');
+    same(await disk2Settings(), 1, 'disk 2 detached, definition kept: disk 2 settings');
+    await page.unroute(web1Api);
+    console.log('ok: disk 2 UI states');
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
     await page.screenshot({ path: '/shots/failure.png', fullPage: true }).catch(() => {});
