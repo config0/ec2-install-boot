@@ -184,6 +184,10 @@ func afterInstallDiskImages(show map[string]any, disk1, disk2 string) (string, s
 	return disk1, disk2
 }
 
+func installPending(show map[string]any) bool {
+	return jsonBool(show, "DISK1_INSTALL") || jsonBool(show, "DISK2_INSTALL")
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		log.Fatal("usage: ui_demo UI_BINARY")
@@ -200,14 +204,26 @@ func main() {
 	write := func(key, body string, ago time.Duration) {
 		writeAt(key, body, time.Now().Add(-ago))
 	}
+	writeBootDisk0At := func(id string, at time.Time) {
+		writeAt("instances/"+id+"/boot/disk0", fmt.Sprintf("ui-demo-%x\n", time.Now().UnixNano()), at)
+	}
 	writeBootDisk0 := func(id string, ago time.Duration) {
-		write("instances/"+id+"/boot/disk0", fmt.Sprintf("ui-demo-%x\n", time.Now().UnixNano()), ago)
+		writeBootDisk0At(id, time.Now().Add(-ago))
+	}
+	writeBootMarkerAt := func(id, disk string, at time.Time) {
+		writeAt("instances/"+id+"/boot/"+disk, "", at)
 	}
 	writeStatusAt := func(id, word, boot, disk1, disk2 string, at time.Time, lines ...string) {
 		writeAt("instances/"+id+"/status", statusBodyAt(at, word, boot, disk1, disk2, lines...), at)
 	}
 	writeStatus := func(id, word, boot, disk1, disk2 string, ago time.Duration, lines ...string) {
 		writeStatusAt(id, word, boot, disk1, disk2, time.Now().Add(-ago), lines...)
+	}
+	// starts status must be newer than its boot marker so instance show can tell which OS runs.
+	writeStarts := func(id, bootDisk, bootWord, disk1, disk2 string, ago time.Duration, lines ...string) {
+		at := time.Now().Add(-ago)
+		writeBootMarkerAt(id, bootDisk, at.Add(-time.Second))
+		writeStatusAt(id, "starts", bootWord, disk1, disk2, at, lines...)
 	}
 	instPath := func(id, rel string) string { return filepath.Join(dir, "instances", id, rel) }
 	readBootDisk0 := func(id string) string {
@@ -255,11 +271,9 @@ func main() {
 	}
 
 	// web-01: OS 1 running, second volume attached, Rocky 9 on disk 1 and Rocky 10 on disk 2 (deploy / rollback demo).
-	write("instances/"+web1+"/boot/disk1", "", 3*time.Hour)
-	writeStatus(web1, "starts", "disk1", rocky9s2, rocky10s2, 3*time.Hour, logLines(rocky9s1, rocky9s2)...)
+	writeStarts(web1, "disk1", "disk1", rocky9s2, rocky10s2, 3*time.Hour, logLines(rocky9s1, rocky9s2)...)
 
-	write("instances/"+web2+"/boot/disk1", "", 26*time.Hour)
-	writeStatus(web2, "starts", "disk1", rocky9s2, "", 26*time.Hour, logLines(rocky9s1, rocky9s2)...)
+	writeStarts(web2, "disk1", "disk1", rocky9s2, "", 26*time.Hour, logLines(rocky9s1, rocky9s2)...)
 
 	write("instances/"+web3+"/hold", "", 21*time.Minute)
 	writeBootDisk0(web3, 22*time.Minute)
@@ -269,17 +283,16 @@ func main() {
 	write("instances/"+web4+"/disk1/install", "", 3*time.Minute)
 	writeStatus(web4, "runs", "disk0", rocky9s2, "", 90*time.Second, installedLog(rocky9s1, rocky9s2)[:2]...)
 
-	write("instances/"+api1+"/boot/disk1", "", 15*time.Minute)
-	writeStatus(api1, "stays", "disk0", ubuntu26s2, "", 12*time.Minute,
-		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
-		"staying in the memory OS. A reboot tries stage 1 again, and disk1/install in S3 installs disk 1 again")
-
-	write("instances/"+api2+"/boot/disk1", "", 5*24*time.Hour)
-	writeStatus(api2, "starts", "disk1", ubuntu26s2, "", 5*24*time.Hour, logLines(ubuntu26s1, ubuntu26s2)...)
+	writeStarts(api2, "disk1", "disk1", ubuntu26s2, "", 5*24*time.Hour, logLines(ubuntu26s1, ubuntu26s2)...)
 
 	write("instances/"+db1+"/disk1/definition.env", "TRANSITION=kexec\n", 40*time.Hour)
-	write("instances/"+db1+"/boot/disk1", "", 40*time.Hour)
-	writeStatus(db1, "starts", "disk1", rocky10s2, "", 40*time.Hour, logLines(rocky10s1, rocky10s2)...)
+	writeStarts(db1, "disk1", "disk1", rocky10s2, "", 40*time.Hour, logLines(rocky10s1, rocky10s2)...)
+
+	api1Status := time.Now().Add(-12 * time.Minute)
+	writeBootMarkerAt(api1, "disk1", api1Status.Add(-3*time.Minute))
+	writeStatusAt(api1, "stays", "disk0", ubuntu26s2, "", api1Status,
+		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
+		"staying in the memory OS. A reboot tries stage 1 again, and disk1/install in S3 installs disk 1 again")
 
 	machine := func(name, group string, ping time.Duration, disk2 bool) *fakeaws.Instance {
 		i := fakeaws.New(group)
@@ -325,8 +338,10 @@ func main() {
 		}
 		return doc
 	}
-	applyInstall := func(id string, show map[string]any, at time.Time) {
-		disk0Before := readBootDisk0(id)
+	applyInstall := func(id string, show map[string]any, disk0Before string, at time.Time) {
+		if jsonBool(show, "HOLD") || !installPending(show) || readBootDisk0(id) != disk0Before {
+			return
+		}
 		d1, d2 := statusDisks(id)
 		d1, d2 = afterInstallDiskImages(show, d1, d2)
 		lines := installLogLines(show)
@@ -355,7 +370,7 @@ func main() {
 		tail := "the install is done: staying in the memory OS"
 		if next == "disk1" || next == "disk2" {
 			_ = os.Remove(instPath(id, "boot/disk0"))
-			writeAt("instances/"+id+"/boot/"+next, "", at)
+			writeBootMarkerAt(id, next, at.Add(-time.Second))
 			word, boot = "starts", next
 			tail = "install is done: rebooting into stage 1 of " + next
 		}
@@ -363,6 +378,9 @@ func main() {
 		writeStatusAt(id, word, boot, d1, d2, at, lines...)
 	}
 	bootTarget := func(id string, show map[string]any, at time.Time) {
+		if jsonBool(show, "HOLD") || installPending(show) {
+			return
+		}
 		req := jsonStr(show, "REQUESTED_BOOT")
 		if req == "" {
 			req = "disk0"
@@ -379,6 +397,15 @@ func main() {
 			writeStatusAt(id, "stays", "disk0", d1, d2, at, "nothing to do in S3: staying in the memory OS")
 		}
 	}
+	const holdStatusLine = "hold is in S3: staying in the memory OS. No disk is touched, and every other file in S3 is left as it is"
+	pingSSM := func(id string) {
+		time.Sleep(demoStep)
+		srv.Edit(func(all map[string]*fakeaws.Instance) {
+			if all[id] != nil {
+				all[id].Ping = time.Now()
+			}
+		})
+	}
 	srv.Rebooted = func(id string) {
 		if instances[id] == nil {
 			return
@@ -389,45 +416,57 @@ func main() {
 			if show == nil {
 				return
 			}
+			disk0Before := readBootDisk0(id)
+
 			if jsonBool(show, "HOLD") {
+				show = showInstance(id)
+				if show == nil || !jsonBool(show, "HOLD") {
+					pingSSM(id)
+					return
+				}
 				d1, d2 := statusDisks(id)
-				at := time.Now()
-				writeStatusAt(id, "stays", "disk0", d1, d2, at, "hold is in S3: staying in the memory OS. No disk is touched, and every other file in S3 is left as it is")
-				time.Sleep(demoStep)
-				time.Sleep(demoStep)
-				srv.Edit(func(all map[string]*fakeaws.Instance) { all[id].Ping = time.Now() })
+				writeStatusAt(id, "stays", "disk0", d1, d2, time.Now(), holdStatusLine)
+				pingSSM(id)
 				return
 			}
-			pending := jsonBool(show, "DISK1_INSTALL") || jsonBool(show, "DISK2_INSTALL")
-			if pending {
+
+			if installPending(show) {
+				show = showInstance(id)
+				if show == nil || jsonBool(show, "HOLD") || !installPending(show) {
+					pingSSM(id)
+					return
+				}
 				d1, d2 := statusDisks(id)
-				at := time.Now()
 				lines := installLogLines(show)
 				first := "the memory OS runs"
 				if len(lines) > 0 {
 					first = lines[0]
 				}
-				writeStatusAt(id, "runs", "disk0", d1, d2, at, first)
+				writeStatusAt(id, "runs", "disk0", d1, d2, time.Now(), first)
 				time.Sleep(demoStep)
 				show = showInstance(id)
-				if show == nil {
+				if show == nil || jsonBool(show, "HOLD") || !installPending(show) {
+					pingSSM(id)
 					return
 				}
-				applyInstall(id, show, time.Now())
+				if readBootDisk0(id) != disk0Before {
+					d1, d2 = statusDisks(id)
+					d1, d2 = afterInstallDiskImages(show, d1, d2)
+					writeStatusAt(id, "stays", "disk0", d1, d2, time.Now(), installRequestChanged)
+					pingSSM(id)
+					return
+				}
+				applyInstall(id, show, disk0Before, time.Now())
 			} else {
 				time.Sleep(demoStep)
 				show = showInstance(id)
-				if show == nil {
+				if show == nil || jsonBool(show, "HOLD") || installPending(show) {
+					pingSSM(id)
 					return
 				}
 				bootTarget(id, show, time.Now())
 			}
-			time.Sleep(demoStep)
-			srv.Edit(func(all map[string]*fakeaws.Instance) {
-				if all[id] != nil {
-					all[id].Ping = time.Now()
-				}
-			})
+			pingSSM(id)
 		}()
 	}
 
