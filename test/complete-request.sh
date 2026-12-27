@@ -11,6 +11,9 @@ request_at=2026-12-26T12:00:00.123456789Z
 s3_show=
 fail_count=0
 cancel_on_completion_retry=
+partial_self_boot=
+self_boot_calls=0
+supersede_on_self_boot_retry=
 trap 'rm -rf "$bucket"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
@@ -46,6 +49,9 @@ reset_bucket() {
   fail_code=1
   fail_count=0
   cancel_on_completion_retry=
+  partial_self_boot=
+  self_boot_calls=0
+  supersede_on_self_boot_retry=
   state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\n'
   state+="REQUEST_AT=$request_at"$'\n'
   state+="NEXTBOOT=$next"$'\n'
@@ -81,6 +87,16 @@ ec2-install-boot() {
       if [ -n "${cancel_on_completion_retry:-}" ] && [ "${fail_count:-0}" -ge 1 ]; then
         s3_show=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at-new/" <<< "$s3_show")
       fi
+      if [ -n "${supersede_on_self_boot_retry:-}" ] && [ "${self_boot_calls:-0}" -ge 1 ]; then
+        case $supersede_on_self_boot_retry in
+          new_disk0)
+            s3_show=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at-new/" <<< "$s3_show")
+            touch_marker instances/i-test/boot/disk0
+            ;;
+          hold) s3_show=$(sed 's/^HOLD=no/HOLD=yes/' <<< "$s3_show") ;;
+          other_os) s3_show=$(sed 's/^BOOT=disk0/BOOT=disk2/' <<< "$s3_show") ;;
+        esac
+      fi
       printf '%s' "$s3_show" ;;
     "self delete")
       case $3 in
@@ -91,8 +107,28 @@ ec2-install-boot() {
       s3_show=$state
       rm -f "$bucket/$3" ;;
     "self boot")
-      [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = "$request_at" ] ||
-        die "self boot without install-complete guard"
+      self_boot_calls=$((self_boot_calls + 1))
+      case ${EIB_SELF_BOOT_INSTALL_COMPLETE:-} in
+        "$request_at" | absent) ;;
+        *) die "self boot without install-complete guard" ;;
+      esac
+      if [ -n "${partial_self_boot:-}" ] && [ "$self_boot_calls" = 1 ]; then
+        rm -f "$bucket/instances/i-test/boot/disk0"
+        case $partial_self_boot in
+          disk0_deleted)
+            state=$(sed 's/^REQUEST_AT=.*/REQUEST_AT=absent/' <<< "$state")
+            s3_show=$state
+            return 75
+            ;;
+          after_write)
+            valid_state || die "invalid state while changing the boot target"
+            touch_marker "instances/i-test/boot/$3"
+            state=$(sed -e 's/^REQUEST_AT=.*/REQUEST_AT=absent/' -e "s/^BOOT=.*/BOOT=$3/" <<< "$state")
+            s3_show=$state
+            return 75
+            ;;
+        esac
+      fi
       rm -f "$bucket/instances/i-test/boot/disk0"
       valid_state || die "invalid state while changing the boot target"
       touch_marker "instances/i-test/boot/$3" ;;
@@ -209,6 +245,45 @@ cancel_on_completion_retry=
 if grep -Fq 'self boot' "$bucket/calls"; then die "boot ran after cancellation"; fi
 echo "PASS: cancel during completion retry"
 pass=$((pass + 1))
+
+# Partial guarded self boot: exit 75 after clearing boot/disk0, then retry with absent.
+completion_boot_want() {
+  printf '%s\n' \
+    "self show" \
+    "self show" \
+    "self delete instances/i-test/disk1/nextboot" \
+    "self show" \
+    "self delete instances/i-test/disk1/install" \
+    "self show" \
+    "self boot disk1" \
+    "self show" \
+    "self boot disk1"
+}
+for partial in disk0_deleted after_write; do
+  reset_bucket disk1 disk1
+  partial_self_boot=$partial
+  begin_completion
+  expect_rc "partial self boot $partial" 0 complete_install_request disk1
+  partial_self_boot=
+  expect_out "partial $partial" "$(completion_boot_want)" cat "$bucket/calls"
+  has_marker instances/i-test/boot/disk1 || die "partial $partial missed boot target"
+  echo "PASS: partial self boot $partial"
+  pass=$((pass + 1))
+done
+
+for case_name in new_disk0 hold other_os; do
+  reset_bucket disk1 disk1
+  partial_self_boot=disk0_deleted
+  supersede_on_self_boot_retry=$case_name
+  begin_completion
+  expect_rc "supersede on self boot retry $case_name" 0 complete_install_request disk1
+  supersede_on_self_boot_retry=
+  partial_self_boot=
+  boot_count=$(grep -c '^self boot' "$bucket/calls" || true)
+  [ "$boot_count" = 1 ] || die "expected one self boot after $case_name supersede, got $boot_count"
+  echo "PASS: self boot retry superseded on $case_name"
+  pass=$((pass + 1))
+done
 
 # delete on an absent marker succeeds like S3.
 reset_bucket '' disk1

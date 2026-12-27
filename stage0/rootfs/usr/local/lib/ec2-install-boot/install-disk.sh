@@ -80,20 +80,38 @@ read_self_show_into() {
   done
 }
 
-show_value() {
-  local key=$1 blob=$2
-  sed -n "s/^${key}=//p" <<< "$blob"
-}
-
 # After complete_os: recheck hold, REQUEST_AT, boot/disk0, PROBLEM and NEXTBOOT only.
 assert_completion_request_unchanged() {
-  local fresh=
-  read_self_show_into fresh || exit $?
-  [ -n "$(show_value REQUEST_AT "$fresh")" ] || die "REQUEST_AT is empty in a fresh read"
-  if [ "$(show_value REQUEST_AT "$fresh")" != "$install_request_at" ] ||
-    [ "$(show_value HOLD "$fresh")" != no ] ||
-    [ -n "$(show_value PROBLEM "$fresh")" ] ||
-    [ "$(show_value BOOT "$fresh")" != disk0 ]; then
+  read_self_show_into state || exit $?
+  [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
+  if [ "$(value REQUEST_AT)" != "$install_request_at" ] ||
+    [ "$(value HOLD)" != no ] ||
+    [ -n "$(value PROBLEM)" ] ||
+    [ "$(value BOOT)" != disk0 ]; then
+    stop_install_on_supersession
+  fi
+}
+
+# Guarded self boot may clear boot/disk0 then exit 75. A retry sees REQUEST_AT=absent.
+assert_completion_self_boot_unchanged() {
+  local target=$1 retry_after_75=${2:-no}
+  read_self_show_into state || exit $?
+  if [ "$retry_after_75" = yes ] && [ "$(value REQUEST_AT)" = absent ]; then
+    if [ "$(value HOLD)" != no ] || [ -n "$(value PROBLEM)" ] ||
+      [ "$(value DISK1_INSTALL)" = yes ] || [ "$(value DISK2_INSTALL)" = yes ] ||
+      [ -n "$(value NEXTBOOT)" ]; then
+      stop_install_on_supersession
+    fi
+    case $(value BOOT) in
+      disk0 | "$target") return 0 ;;
+      *) stop_install_on_supersession ;;
+    esac
+  fi
+  [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
+  if [ "$(value REQUEST_AT)" != "$install_request_at" ] ||
+    [ "$(value HOLD)" != no ] ||
+    [ -n "$(value PROBLEM)" ] ||
+    [ "$(value BOOT)" != disk0 ]; then
     stop_install_on_supersession
   fi
 }
@@ -265,13 +283,26 @@ complete_install_request() {
   fi
   completion_s3 ec2-install-boot self delete "instances/$id/$diskN/install"
   if [ -n "$next" ]; then
-    completion_s3 completion_self_boot "$next"
+    completion_self_boot "$next"
   fi
 }
 
 completion_self_boot() {
-  local target=$1
-  EIB_SELF_BOOT_INSTALL_COMPLETE=$install_request_at ec2-install-boot self boot "$target"
+  local target=$1 rc retry_after_75=no guard
+  while :; do
+    assert_completion_self_boot_unchanged "$target" "$retry_after_75"
+    if [ "$retry_after_75" = yes ] && [ "$(value REQUEST_AT)" = absent ]; then
+      guard=absent
+    else
+      guard=$install_request_at
+    fi
+    EIB_SELF_BOOT_INSTALL_COMPLETE=$guard ec2-install-boot self boot "$target" && return 0
+    rc=$?
+    [ "$rc" = 75 ] || return "$rc"
+    retry_after_75=yes
+    say "cannot reach S3 for the install completion: trying again in 10 seconds"
+    completion_retry_sleep
+  done
 }
 
 # A child of a custom script needs the same settings and device the parent checked.
