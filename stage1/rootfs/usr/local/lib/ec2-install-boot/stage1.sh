@@ -56,20 +56,14 @@ add_modules() {
   say "copied the modules of the kernel $version to disk 1"
 }
 
-# switch_root: disk 1 is mounted on $root. PID 1 switches root only when it runs in an initrd,
-# which it reads from /etc/initrd-release when it starts. Only then does it delete the files of
-# stage 1 from RAM after the switch. So the file is made, and PID 1 runs itself again.
-# ec2-install-boot-switch-root.target then stops stage 1 and switches.
+# switch_root: disk 1 is mounted on $root. PID 1 switches root only in an initrd. slim.sh put
+# /etc/initrd-release in the image, a copy of os-release, so PID 1 saw it at startup and drops
+# stage 1 from RAM after the switch. ec2-install-boot-switch-root.target stops stage 1 and switches.
 switch_root() {
-  cp /etc/os-release /etc/initrd-release
-  systemctl daemon-reexec
-  for _ in $(seq 30); do
-    systemctl show -p Version --value > /dev/null 2>&1 && break
-    sleep 1
-  done
   # Disk 1 stays mounted: it becomes /. A failure of the switch hands over to stage 0.
+  systemctl --no-block isolate ec2-install-boot-switch-root.target ||
+    die "systemd refused the switch root"
   trap - EXIT
-  systemctl --no-block isolate ec2-install-boot-switch-root.target
 }
 
 boot_stage2() {  # boot_stage2 <why>
@@ -86,10 +80,11 @@ boot_stage2() {  # boot_stage2 <why>
   if [ "$transition" = kexec ]; then
     read -r kernel initrd < <(find_kernel) ||
       die "stage 2 cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
-    kexec -l "$kernel" --initrd="$initrd" --command-line="root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0"
+    kexec -l "$kernel" --initrd="$initrd" \
+      --command-line="root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0 systemd.tty.term.console=dumb"
     umount $root
+    systemctl kexec || die "systemd refused kexec"
     trap - EXIT
-    systemctl kexec
     return
   fi
   add_modules

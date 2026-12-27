@@ -14,7 +14,7 @@ set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-local 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
-  19-scripts-install 20-no-data'
+  19-scripts-install 20-no-data 21-switch-refused'
 
 if [ $# = 0 ]; then
   mkdir -p $s3/definitions $switches/i-{1..30}
@@ -149,7 +149,7 @@ expect() {
 
 # rebooted <pattern>...: wait until the instance reboots, which ends QEMU, and check the log.
 rebooted() {
-  for _ in $(seq 900); do
+  for _ in $(seq "${reboot_wait:-900}"); do
     kill -0 "$qemu" 2>/dev/null || break
     grep -q 'Kernel panic' "$log" && break
     [[ "$*" != *FAILED* ]] && grep -q 'FAILED, staying in stage 0' "$log" && break
@@ -324,6 +324,7 @@ env+=" systemd.setenv=AWS_ENDPOINT_URL_S3=http://10.0.2.2:$((9000 + n))"
 [ "$1" != 17-unreachable ] || env+=" systemd.setenv=EC2_INSTALL_BOOT_RETRY_SECONDS=20"
 sed -i "s|kho=off|& $env|" "$dir/grub.cfg"
 [ "$1" != 11-memory ] || sed -i 's|initrd /stage0-initrd.img|& /memwatch.img|' "$dir/grub.cfg"
+[ "$1" != 21-switch-refused ] || sed -i '/linux \/stage1-vmlinuz/s|$| rd.systemd.mask=ec2-install-boot-switch-root.target|' "$dir/grub.cfg"
 debugfs -w "$part" -f - > /dev/null 2>&1 <<CMDS
 rm /grub/grub.cfg
 write $dir/grub.cfg /grub/grub.cfg
@@ -805,5 +806,25 @@ case $1 in
     rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
     to_stage2 "nothing is pending in S3"
     echo "PASS: the definition is repaired: after two reboots the machine is back in stage 2"
+    ;;
+  21-switch-refused)
+    # Stage 1 only: rd.systemd.mask on the kernel command line hides the switch-root target, so isolate must fail.
+    pair local
+    install_in_stage0
+    predicts stage2
+    boot
+    reboot_wait=120 rebooted "$stage1" "nothing is pending in S3: booting stage 2" "copied the modules of the kernel" \
+      'systemctl.*ec2-install-boot-switch-root[.]target.*\(refused\|masked\)' "systemd refused the switch root" \
+      "handing over to stage 0 because systemd refused the switch root: rebooting"
+    [[ "$(flag)" = "systemd refused the switch root" ]] || fail "the flag has no reason: '$(flag)'"
+    refuse "$switched"
+    refuse "PROBE done"
+    boot
+    expect "$stage0" "stage 1 could not boot stage 2: systemd refused the switch root" \
+      "staying in stage 0" "Reached target multi-user.target"
+    on_disk0 stage0.true && [ -z "$(flag)" ] || fail "the flag is not empty, or gone"
+    reports "stage 0 stays" "stage 1 could not boot stage 2: systemd refused the switch root"
+    refuse "$stage1"
+    echo "PASS: systemd refuses a masked switch-root target: stage 1 hands over with the reason, and the memory OS stays"
     ;;
 esac
