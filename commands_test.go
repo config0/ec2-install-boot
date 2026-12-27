@@ -273,7 +273,7 @@ func TestDefinition(t *testing.T) {
 	w.ok("definition delete web", "web: deleted")
 	w.has(web, false)
 	w.refused("definition delete web", "does not exist")
-	w.refused("definition delete default", "in use by i-1", "definitions/default/definition.env is read for keys")
+	w.refused("definition delete default", "in use by i-1", "definitions/default/definition.env is read for keys", "It cannot be deleted")
 
 	// Two operators at the same time: the second one is told, and the first change stays.
 	first := "TRANSITION=switchroot\n"
@@ -1632,6 +1632,23 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.write("instances/i-c0/disk2/definition.env", "DEFINITION=twin\n")
 	w.refused("definition delete twin", "i-c0 (disk 1, disk 2)",
 		"instance set i-c0 --disk 1 --definition OTHER", "instance set i-c0 --disk 2 --definition OTHER")
+}
+
+func TestDefinitionDeleteDefaultRefusal(t *testing.T) {
+	w := newWorld(t)
+	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
+	w.ok("instance set i-1 --definition db")
+	w.refused("definition delete default", "in use by i-1", "definitions/default/definition.env is read for keys", "It cannot be deleted")
+	out, err := w.run("definition delete default", nil)
+	if err == nil {
+		t.Fatalf("definition delete default must fail")
+	}
+	text := fmt.Sprint(out, err)
+	for _, bad := range []string{"Give each disk", "instance set", "OTHER"} {
+		if strings.Contains(text, bad) {
+			t.Errorf("default delete must not suggest assigning named definitions; output has %q:\n%s", bad, text)
+		}
+	}
 }
 
 func TestOperatorBootDisk0RequestID(t *testing.T) {
