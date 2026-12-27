@@ -600,6 +600,8 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       What is set, where each key comes from, where the instance is and what its next boot does.
   instance set ID... [--disk 1|2] [--definition NAME] [--stage0-scripts LIST] [--stage2-scripts LIST] [--stage1-image IMAGE] [--stage2-image IMAGE] [--transition switchroot|kexec] [--kernel-options LINE]
       Change the keys given for these instances only. An empty value removes a key.
+  instance boot ID... --disk 0|1|2 [--reboot] [--yes]
+      Boot the selected disk next and cancel any waiting install.
   instance install ID... [--reboot] [--yes]
       The next boot wipes disk 1 and installs stage 1 and stage 2.
   instance clear-install ID... [--reboot] [--yes]

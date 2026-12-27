@@ -210,6 +210,10 @@ func TestWrongCommandLines(t *testing.T) {
 		"definition set default --stage0-scripts a.sh":  "--stage0-scripts: scripts/a.sh does not exist",
 		"instance set i-1 --stage2-scripts a.sh":        "--stage2-scripts: scripts/a.sh does not exist",
 		"instance set i-1 --definition db":              "definitions/db/definition.env does not exist",
+		"instance boot i-1 --disk 1 --disk 2":           "give --disk only once",
+		"instance boot i-1":                             "needs --disk",
+		"instance boot i-1 --disk 9":                    "--disk must be 0, 1 or 2",
+		"instance set i-1 --disk 0 --definition db":     "--disk must be 1 or 2",
 		"self report done":                              "the report is runs, stays or left",
 	} {
 		w.refused(line, want)
@@ -1269,6 +1273,102 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b4") || strings.Count(got, "i-b4\n") != 1 {
 		t.Errorf("malformed disk2, disk1 web --ids must list i-b4 once:\n%s", got)
 	}
+}
+
+func TestInstanceBoot(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+	w.write("instances/i-1/hold", "")
+	w.write("instances/i-1/boot/disk1", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk2/install", "")
+	w.write("instances/i-1/disk1/nextboot", "")
+	w.write("instances/i-1/disk2/nextboot", "")
+	before := w.bucket()
+	w.Calls()
+	w.ok("instance boot i-1 --disk 0", "boot/disk0 is set", "Requested boot: disk0")
+	b := w.bucket()
+	for _, key := range []string{
+		"instances/i-1/hold",
+		"instances/i-1/boot/disk1",
+		"instances/i-1/disk1/install",
+		"instances/i-1/disk2/install",
+		"instances/i-1/disk1/nextboot",
+		"instances/i-1/disk2/nextboot",
+	} {
+		if _, ok := b[key]; ok {
+			t.Errorf("boot disk 0 left %s", key)
+		}
+	}
+	if _, ok := b["instances/i-1/boot/disk0"]; !ok {
+		t.Fatal("want boot/disk0")
+	}
+	w.rebooted("instance boot --disk 0")
+	for _, drop := range []string{
+		"instances/i-1/hold",
+		"instances/i-1/boot/disk1",
+		"instances/i-1/disk1/install",
+		"instances/i-1/disk2/install",
+		"instances/i-1/disk1/nextboot",
+		"instances/i-1/disk2/nextboot",
+		"instances/i-1/boot/disk0",
+	} {
+		delete(before, drop)
+	}
+	for k, v := range before {
+		if b[k] != v {
+			t.Errorf("unrelated %s changed: %q -> %q", k, v, b[k])
+		}
+	}
+
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
+	w.write("instances/i-1/boot/disk0", "")
+	w.refused("instance boot i-1 --disk 1", "disk 1", "nothing was written")
+	w.Calls()
+
+	w.write("instances/i-1/status", statusBody(starts, "disk2", "", "img2"))
+	w.write("instances/i-1/boot/disk0", "")
+	w.refused("instance boot i-1 --disk 2", "/dev/sdc", "nothing was written")
+	w.Calls()
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.ok("instance boot i-1 --disk 2", "Requested boot: disk2")
+
+	w.Instances["i-2"] = fakeaws.New("web")
+	w.Instances["i-3"] = fakeaws.New("web")
+	w.write("instances/i-2/status", statusBody(starts, "disk1", "img1", ""))
+	w.write("instances/i-2/boot/disk1", "")
+	w.write("instances/i-3/status", statusBody(runs, "disk0", "", ""))
+	w.write("instances/i-3/boot/disk0", "")
+	w.refused("instance boot i-2 i-3 --disk 1", "disk 1", "nothing was written")
+	w.rebooted("batch E4")
+
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	w.write("instances/i-1/boot/disk1", "")
+	w.aged("instances/i-1/disk1/install", "", time.Hour)
+	w.ok("instance boot i-1 --disk 1 --reboot", "boot/disk1 is set")
+	w.has("instances/i-1/disk1/install", false)
+	w.rebooted("boot cancels pending install", "i-1")
+
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	w.write("instances/i-1/boot/disk1", "")
+	w.Calls()
+	written := false
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:PutObject instances/i-1/boot/disk1" {
+			written = true
+		}
+		if written && call == "s3:ListBucket" {
+			w.write("instances/i-1/boot/disk2", "")
+		}
+		return 0, ""
+	}
+	w.fails("instance boot i-1 --disk 1 --reboot", "do not reboot")
+	w.has("instances/i-1/boot/disk2", true)
+	w.rebooted("readback fail")
+	w.Fail = nil
+
+	w.ok("instance boot i-1 --disk 0 --reboot", "boot/disk0 is set")
+	w.rebooted("disk 0 reboot without yes", "i-1")
 }
 
 // A command for a large fleet may take long. Only its single calls have a limit.

@@ -52,6 +52,7 @@ func init() {
 		{"instance list", "[--definition NAME] [--ids] [--json]", "The instances of this bucket, where each one is, and what is wrong with it.\n--definition: only those that use NAME. --ids: only the IDs of those that run.", "json definition-filter ids", instanceList, nil},
 		{"instance show", "ID [--json]", "What is set, where each key comes from, where the instance is and what its next boot does.", "json", instanceShow, nil},
 		{"instance set", "ID... [--disk 1|2] [--definition NAME] " + keyArgs, "Change the keys given for these instances only. An empty value removes a key.", "keys definition disk", instanceSet, nil},
+		{"instance boot", "ID... --disk 0|1|2 [--reboot] [--yes]", "Boot the selected disk next and cancel any waiting install.", "reboot yes disk", instanceBoot, nil},
 		{"instance install", "ID... [--reboot] [--yes]", "The next boot wipes disk 1 and installs stage 1 and stage 2.", "reboot yes", riskier("install", true), nil},
 		{"instance clear-install", "ID... [--reboot] [--yes]", "", "reboot yes", safer("install", false), nil},
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", safer("hold", true), nil},
@@ -125,6 +126,7 @@ func selfDelete(ctx context.Context, key string) error {
 // wants is the number of arguments that the command needs: the words before the first flag.
 func (c command) wants() int {
 	required, _, _ := strings.Cut(c.args, "[")
+	required, _, _ = strings.Cut(required, "--")
 	return len(strings.Fields(required))
 }
 
@@ -172,7 +174,8 @@ type call struct {
 	ids               bool
 	definition        string            // only the instances that use it
 	given             map[string]string // the keys to set
-	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1)
+	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
+	diskGiven         bool              // instance boot requires --disk; instance set uses disk only when this is set
 }
 
 var (
@@ -236,16 +239,19 @@ func dispatch(args []string, out io.Writer) error {
 			}
 		case "disk":
 			flags.Func("disk", "", func(v string) error {
-				switch v {
-				case "1":
-					o.disk = 1
-				case "2":
-					o.disk = 2
-				case "":
-					return errors.New("--disk needs 1 or 2")
-				default:
-					return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+				if o.diskGiven {
+					return errors.New("give --disk only once")
 				}
+				if v != "1" && v != "2" {
+					if c.name != "instance boot" {
+						return fmt.Errorf("--disk must be 1 or 2, not %q", v)
+					}
+					if v != "0" {
+						return fmt.Errorf("--disk must be 0, 1 or 2, not %q", v)
+					}
+				}
+				o.disk = int(v[0] - '0')
+				o.diskGiven = true
 				return nil
 			})
 		}
@@ -289,6 +295,9 @@ func dispatch(args []string, out io.Writer) error {
 	}
 	if strings.Contains(c.flags, "keys") && len(o.given) == 0 {
 		return fmt.Errorf("%s needs a key to set. The usage:\n%s", c.name, c.usage())
+	}
+	if c.name == "instance boot" && !o.diskGiven {
+		return fmt.Errorf("%s needs --disk 0, 1 or 2. The usage:\n%s", c.name, c.usage())
 	}
 	ctx := context.Background()
 	var err error

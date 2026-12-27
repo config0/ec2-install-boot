@@ -418,7 +418,7 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 
 func instanceSet(ctx context.Context, c *call) error {
 	disk := c.disk
-	if disk == 0 {
+	if !c.diskGiven {
 		disk = 1
 	}
 	if disk != 1 && disk != 2 {
@@ -463,6 +463,52 @@ func instanceSet(ctx context.Context, c *call) error {
 		c.say("%s: Next boot: %s", m.label(), sentence)
 	}
 	return nil
+}
+
+// instanceBoot writes one boot target (section 2) and removes hold, install and nextboot it does not want.
+func instanceBoot(ctx context.Context, c *call) error {
+	req := operatorRequest{boot: c.disk}
+	machines, err := c.look(ctx, c.args)
+	if err != nil {
+		return fmt.Errorf("nothing was written: %w", err)
+	}
+	var refused []string
+	for _, m := range machines {
+		refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
+		switch {
+		case !m.known:
+			refuse(unknownInstance(m.id))
+			continue
+		case c.blind(m) != "":
+			refuse(c.blind(m))
+			continue
+		case c.reboot && m.state != "running":
+			refuse("it is " + m.state + ", so it cannot be rebooted")
+		}
+		_, state, errs, warns, err := c.checkOperatorRequest(ctx, m, req)
+		if err != nil {
+			return fmt.Errorf("nothing was written: %w", err)
+		}
+		for _, w := range warns {
+			c.say("%s: warning: %s", m.label(), w)
+		}
+		if state == 0 || len(errs) > 0 {
+			refuse(strings.Join(errs, "; "))
+			continue
+		}
+	}
+	if refused != nil {
+		return refusal{msg: "nothing was written:\n" + strings.Join(refused, "\n")}
+	}
+	done := bootMark(req.boot) + " is set"
+	return c.reboot1by1(ctx, machines, func(m machine) error {
+		out, err := c.writeOperatorRequest(ctx, m, req)
+		if err != nil {
+			return err
+		}
+		c.say("%s: %s. Requested boot: %s", out.label(), done, requestedBoot(out))
+		return nil
+	}, done)
 }
 
 // instanceForget deletes install first and hold last: if it stops in the middle, or the instance boots
