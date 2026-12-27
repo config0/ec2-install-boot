@@ -65,8 +65,8 @@ async function waitForServer() {
     await page.locator('main h1', { hasText: heading }).first().waitFor();
   };
   const machinePill = text => page.locator('#machine .title .pill').filter({ hasText: text });
-  const pill = machinePill; // stories 6+ still use pill until the next step
   const statusLog = () => page.locator('#machine pre.lines.raw');
+  const disk1Image = async id => (await file(`instances/${id}/status`)).match(/^DISK1=(.*)$/m)?.[1] ?? '';
   // The page of a machine that is moving reads again by itself, until it has settled.
   const settled = async state => {
     await machinePill(state).waitFor({ timeout: SLOW });
@@ -85,6 +85,19 @@ async function waitForServer() {
   const installDisk1Boot1 = async () => {
     await dialog.locator('#action-disk').selectOption('1');
     await dialog.locator('#action-boot').selectOption('1');
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
+  };
+  const queueDisk2Install = async () => {
+    await dialog.locator('#action-disk').selectOption('2');
+    await dialog.locator('#action-boot').selectOption('');
+    await dialog.locator('input[type=checkbox]').uncheck();
+    await dialog.getByRole('button', { name: 'Wipe disk 2 and install', exact: true }).click();
+  };
+  const bootDisk1 = async () => {
+    await dialog.locator('#action-disk').selectOption('1');
+    await dialog.getByRole('button', { name: 'Boot disk 1 and reboot' }).click();
+  };
+  const confirmWipeRunning = async () => {
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
   };
   const confirmFleetInstall = async () => {
@@ -231,31 +244,45 @@ async function waitForServer() {
     }
     done('story 5: fleet install two machines to Ubuntu');
 
-    // Story 6: boot local with an install pending. Stage 2 boots and the install stays. Clear local, then clear install.
+    // Story 6: queue install on disk 2, then cancel with boot disk 1. Disk 1 image stays, new boot/disk0, no wipe.
     await open('#/machines/' + m1, 'story-01');
+    const disk1Before = await disk1Image(m1);
+    has(disk1Before, `${ROCKY}:${COMMIT}-10-stage2`, 'story 6: disk 1 before the queue');
     await button('Install').click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Set install' }).click();
-    await button('Clear install').first().waitFor();
-    await button('Boot local').click();
-    await dialog.getByRole('button', { name: 'Boot local', exact: true }).click();
+    await queueDisk2Install();
+    same(
+      await calls(),
+      [
+        `s3:PutObject instances/${m1}/boot/disk0`,
+        `s3:DeleteObject instances/${m1}/boot/disk1`,
+        `s3:PutObject instances/${m1}/disk2/install`,
+      ],
+      'story 6: queue disk 2 install',
+    );
+    const queuedKeys = await keys('instances/' + m1 + '/');
+    same(queuedKeys.includes(`instances/${m1}/boot/disk0`), true, 'story 6: fresh boot/disk0');
+    same(queuedKeys.includes(`instances/${m1}/disk2/install`), true, 'story 6: disk2/install is set');
+    has(await file(`instances/${m1}/boot/disk0`).length > 0, true, 'story 6: boot/disk0 has a new body');
+    same(await disk1Image(m1), disk1Before, 'story 6: disk 1 image unchanged while queued');
+    same((await file(`instances/${m1}/status`)).match(/^DISK2=(.*)$/m)?.[1] ?? '', '', 'story 6: disk 2 not installed');
+    await machinePill('OS 1').waitFor();
+    await button('Boot').click();
+    await bootDisk1();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await pill('Stage 2').waitFor({ timeout: SLOW });
-    await page.locator('.note', { hasText: 'Reading again' }).waitFor({ state: 'detached', timeout: SLOW });
-    same(await calls(), [`s3:PutObject instances/${m1}/install`, `s3:PutObject instances/${m1}/local`, `ec2:RebootInstances ${m1}`], 'story 6: the calls');
-    same(await keys('instances/' + m1 + '/'), [`instances/${m1}/definition.env`, `instances/${m1}/install`, `instances/${m1}/local`, `instances/${m1}/report`], 'story 6: install is left');
-    has(await file(`instances/${m1}/report`), ` left\n`, 'story 6: stage 0 did not install');
-    await button('Clear local').first().click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Clear local', exact: true }).click();
-    await dialog.getByText('install').first().waitFor();
-    await dialog.getByRole('button', { name: /^Clear local/ }).click();
-    await page.getByRole('button', { name: 'Clear install' }).first().waitFor();
-    await button('Clear install').first().click();
-    await button('Install').waitFor();
-    same(await keys('instances/' + m1 + '/'), [`instances/${m1}/definition.env`, `instances/${m1}/report`], 'story 6: local and install are gone');
-    await calls();
-    done('story 6: boot local with a pending install');
+    same(
+      await calls(),
+      [
+        `s3:PutObject instances/${m1}/boot/disk1`,
+        `s3:DeleteObject instances/${m1}/boot/disk0`,
+        `s3:DeleteObject instances/${m1}/disk2/install`,
+        `ec2:RebootInstances ${m1}`,
+      ],
+      'story 6: boot disk 1 clears the queue',
+    );
+    await settled('OS 1');
+    same(await disk1Image(m1), disk1Before, 'story 6: disk 1 image after cancel');
+    same((await keys('instances/' + m1 + '/')).includes(`instances/${m1}/disk2/install`), false, 'story 6: no queued install');
+    done('story 6: queue disk 2 install, cancel with boot disk 1');
 
     // Story 7: a reboot asks first, and reboots only this machine.
     await button('Reboot').click();
@@ -266,47 +293,65 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     same(await calls(), [`ec2:RebootInstances ${m1}`], 'story 7: only this machine');
-    await settled('Stage 2');
+    await settled('OS 1');
     done('story 7: reboot');
 
-    // Story 8: own values win over the definition. The definition says Ubuntu, the machine says Rocky 9.
-    await page.getByText('Change for this machine').click();
-    await page.fill('#own-STAGE1_IMAGE', `${ROCKY}:9-stage1`);
-    await page.fill('#own-STAGE2_IMAGE', `${ROCKY}:9-stage2`);
-    await page.getByRole('button', { name: 'Save the values of this machine' }).click();
-    await page.locator('#s-values tr', { hasText: 'STAGE2_IMAGE' }).filter({ hasText: `instances/${m1}/definition.env` }).waitFor();
-    has(await file(`instances/${m1}/definition.env`), `STAGE2_IMAGE=${ROCKY}:9-stage2`, 'story 8: the own file');
+    // Story 8: disk 1 overrides win. Install with boot disk 1 needs yes while OS 1 runs.
+    await page.locator('#s-own-1 summary').click();
+    await page.fill('#own-1-STAGE1_IMAGE', `${ROCKY}:9-stage1`);
+    await page.fill('#own-1-STAGE2_IMAGE', `${ROCKY}:9-stage2`);
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'STAGE2_IMAGE' }).filter({ hasText: `instances/${m1}/disk1/definition.env` }).waitFor();
+    has(await file(`instances/${m1}/disk1/definition.env`), `STAGE2_IMAGE=${ROCKY}:9-stage2`, 'story 8: the override file');
+    await calls();
     await button('Install').click();
-    await dialog.getByRole('button', { name: 'Wipe disk 1, install and reboot' }).click();
+    await installDisk1Boot1();
+    await confirmWipeRunning();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await settled('Stage 2');
-    has(await file(`instances/${m1}/report`), `installed ${ROCKY}:9-stage2`, 'story 8: the machine uses its own image');
+    same((await calls()).filter(c => c.startsWith('ec2:')), [`ec2:RebootInstances ${m1}`], 'story 8: one reboot');
+    await settled('OS 1');
+    has(await file(`instances/${m1}/status`), `DISK1=${ROCKY}:9-stage2`, 'story 8: the machine uses its override image');
     has(await file('definitions/rocky10/definition.env'), `STAGE2_IMAGE=${UBUNTU}:26.04-stage2`, 'story 8: the definition is as it was');
     await calls();
-    done('story 8: own values');
+    done('story 8: disk 1 overrides and install with boot disk 1');
 
-    // Story 9: a definition with an image that does not exist. Check finds it, and the operator repairs it.
+    // Story 9: registry typo and a missing script on a machine. Check finds both, and the operator repairs them.
     await open('#/new-definition', 'New definition');
     await page.fill('#dn', 'typo');
     await page.fill('#f-STAGE1_IMAGE', `${ROCKY}:10-stage1`);
     await page.fill('#f-STAGE2_IMAGE', `${ROCKY}:10-stage3`);
     await page.getByRole('button', { name: 'Create the definition' }).click();
     await page.locator('main h1', { hasText: 'typo' }).waitFor();
+    await open('#/machines/' + m3, 'story-03');
+    await page.locator('#s-own-1 summary').click();
+    await page.fill('#own-1-STAGE2_SCRIPTS', 'story-nosuch.sh');
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-nosuch.sh' }).waitFor();
     await open('#/check', 'Bucket check');
     await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).waitFor();
     has(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).innerText(), `${ROCKY}:10-stage3`, 'story 9: the finding names the image');
+    has(await page.locator('.finds li', { hasText: 'story-03' }).innerText(), 'story-nosuch.sh', 'story 9: the finding names the script');
     await open('#/definitions/typo', 'typo');
     await page.fill('#f-STAGE2_IMAGE', `${ROCKY}:10-stage2`);
     await page.getByRole('button', { name: 'Save the definition' }).click();
     await page.locator('.note.is-ok').waitFor();
-    has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the repair');
+    await open('#/machines/' + m3, 'story-03');
+    await page.locator('#s-own-1 summary').click();
+    await page.fill('#own-1-STAGE2_SCRIPTS', '');
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-hello.sh' }).waitFor();
+    has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');
     await page.getByRole('button', { name: 'Check again' }).click();
     await page.waitForTimeout(1500);
-    same(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).count(), 0, 'story 9: no finding after the repair');
-    done('story 9: a wrong image name, found and repaired');
+    same(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).count(), 0, 'story 9: no image finding after repair');
+    same(await page.locator('.finds li', { hasText: 'story-nosuch.sh' }).count(), 0, 'story 9: no script finding after repair');
+    done('story 9: registry typo and missing script, found and repaired');
 
-    // Story 10: a terminated machine, then one that EC2 does not know. Forget deletes the folder.
+    // Story 10: forget with confirm, running refused, gone machines, and deletes.
+    const forgetRun = await page.request.post(BASE + 'api/instances/forget', { data: { ids: [m1], yes: true } });
+    same(forgetRun.status(), 409, 'story 10: running forget refused even with yes');
+    same((await keys('instances/' + m1 + '/')).length > 0, true, 'story 10: the running folder stays');
     const m6 = await launch('story-06');
     await control(`state?id=${m6}&state=terminated`, 'POST');
     await open('#/machines', 'Machines');
@@ -316,9 +361,10 @@ async function waitForServer() {
     has(await row('story-06').innerText(), 'Gone', 'story 10: a machine that EC2 does not know is gone');
     await calls();
     await row('story-06').getByRole('button', { name: 'Forget' }).click();
+    await dialog.getByRole('button', { name: 'Delete the folder' }).click();
     await row('story-06').waitFor({ state: 'detached' });
     same(await keys('instances/' + m6 + '/'), [], 'story 10: the folder is deleted');
-    same(await calls(), [`s3:DeleteObject instances/${m6}/report`], 'story 10: the calls of forget');
+    same((await calls()).some(c => c.startsWith('s3:DeleteObject instances/' + m6 + '/')), true, 'story 10: forget deletes from S3');
     // A definition and a script that are in use are refused with the reason. Unused ones go.
     await open('#/definitions/rocky10', 'rocky10');
     await button('Delete rocky10').click();
