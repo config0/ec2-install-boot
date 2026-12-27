@@ -118,12 +118,12 @@ write_builtin_script() {
 run_script_builtin"
 }
 
-# built-in only: disk1 then disk2, memory_status before each, S3 only after each success
+# Record the completed image before removing its install marker or asking S3 to boot it.
 reset_fixture
 set_requested disk1
 set_requested disk2
 run_installs
-if [ "${calls[*]}" = "memory_status runs begin_install disk1 install_builtin disk1 complete_install_request disk1 memory_status runs begin_install disk2 install_builtin disk2 complete_install_request disk2" ] &&
+if [ "${calls[*]}" = "memory_status runs begin_install disk1 install_builtin disk1 memory_status runs complete_install_request disk1 memory_status runs begin_install disk2 install_builtin disk2 memory_status runs complete_install_request disk2" ] &&
   [ "${s3_calls[*]}" = "complete_install_request disk1 complete_install_request disk2" ] &&
   [ -s "$disk0/disk1/image" ] && [ -s "$disk0/disk2/image" ]; then
   echo "PASS: run_installs order builtin both disks"
