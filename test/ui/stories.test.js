@@ -227,7 +227,7 @@ async function waitForServer() {
     await page.fill('#f-STAGE1_IMAGE', `${UBUNTU}:26.04-stage1`);
     await page.fill('#f-STAGE2_IMAGE', `${UBUNTU}:26.04-stage2`);
     await page.getByRole('button', { name: 'Save the definition' }).click();
-    await page.locator('.note.is-ok', { hasText: 'of each instance that uses it' }).waitFor();
+    await page.locator('.note.is-ok', { hasText: 'Each instance that uses it gets this at the next install.' }).waitFor();
     has(await file('definitions/rocky10/definition.env'), `STAGE2_IMAGE=${UBUNTU}:26.04-stage2`, 'story 5: the changed definition');
     await calls();
     await open('#/machines', 'Machines');
