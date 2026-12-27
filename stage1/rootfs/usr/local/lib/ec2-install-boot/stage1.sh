@@ -54,6 +54,7 @@ stage1_handover() {
   point_grub disk0
   if [ -n "$why" ]; then
     printf '%s\n' "$why" > "$disk0/note" || say "cannot write the note on disk 0"
+    boot_status runs disk0
   fi
   say "handing over to stage 0${why:+ because $why}: rebooting"
   stage1_reboot

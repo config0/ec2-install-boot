@@ -53,7 +53,15 @@ start_os() {
   echo "$1" >> "$work/start"
 }
 
-ec2-install-boot() { die "unexpected ec2-install-boot $*"; }
+status_rc=0
+ec2-install-boot() {
+  if [[ $1 = self && $2 = status ]]; then
+    shift 2
+    printf '%s\n' "$*" >> "$work/status"
+    return "$status_rc"
+  fi
+  die "unexpected ec2-install-boot $*"
+}
 
 fill_complete() {
   local diskN=$1 image=${2:-img}
@@ -65,6 +73,7 @@ fill_complete() {
 
 reset_run() {
   stage1_disk0_mounted=no
+  status_rc=0
   rm -rf "${disk0:?}"/* "${work:?}"/*
   : > "$disk0/grub-disk1"
   state=$(printf 'HOLD=%s\nPROBLEM=%s\nBOOT=%s\n' "${2:-no}" "${3:-}" "$1")
@@ -126,24 +135,37 @@ reset_run disk9
 expect_rc invalid_boot 1 stage1_action "$cmd1"
 
 reset_run disk1
+fill_complete disk1 web-v1
+fill_complete disk2 web-v2
 touch "$disk0/grub-disk2"
 (stage1_handover 'switch root failed')
 expect_out handover_note 'switch root failed' cat "$disk0/note"
 expect_out handover_markers disk0 cat "$work/reboot"
 expect_out handover_one_mount $'mount\nunmount' cat "$work/mounts"
+expect_out handover_invalidates_starts 'runs disk0 web-v1 web-v2' tail -n1 "$work/status"
+
+reset_run disk1
+fill_complete disk1 web-v1
+status_rc=1
+(stage1_handover 'switch root failed')
+expect_out handover_status_write_failed disk0 cat "$work/reboot"
+expect_rc handover_status_error_logged 0 grep -q 'cannot write the status' "$work/log"
 
 reset_run disk1
 stage1_disk0_mounted=yes
 (stage1_handover '')
 expect_rc timeout_no_note 1 test -e "$disk0/note"
+expect_rc timeout_no_status 1 test -e "$work/status"
 expect_out timeout_memory disk0 cat "$work/reboot"
 expect_out handover_does_not_remount unmount cat "$work/mounts"
 
 reset_run disk2
+fill_complete disk2 web-v2
 mkdir "$disk0/note"
 (stage1_handover 'switch failed') 2>/dev/null
 expect_out note_write_failed disk0 cat "$work/reboot"
 expect_rc note_error_logged 0 grep -q 'cannot write the note' "$work/log"
+expect_out note_fail_still_invalidates 'runs disk0  web-v2' tail -n1 "$work/status"
 
 echo "stage1-route.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]
