@@ -151,7 +151,7 @@ complete_install_request() {
   fi
   ec2-install-boot self delete "instances/$id/$diskN/install" || exit $?
   if [ -n "$next" ]; then
-    ec2-install-boot self boot "$next" || exit $?
+    EIB_SELF_BOOT_INSTALL_COMPLETE=1 ec2-install-boot self boot "$next" || exit $?
   fi
 }
 

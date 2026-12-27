@@ -6,8 +6,36 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
+
+const envSelfBootInstallComplete = "EIB_SELF_BOOT_INSTALL_COMPLETE"
+
+// installCompleteSelfBootOK is the fresh S3 read before the memory OS points boot/ after an install (section 7).
+func installCompleteSelfBootOK(names []string, target string) error {
+	req := bootRequestFromNames(names)
+	if req.hold {
+		return fmt.Errorf("install-complete self boot: hold is set")
+	}
+	if req.problem != "" {
+		return fmt.Errorf("install-complete self boot: %s", req.problem)
+	}
+	if req.disk1Install || req.disk2Install {
+		return fmt.Errorf("install-complete self boot: install is still set")
+	}
+	if req.nextboot != "" {
+		return fmt.Errorf("install-complete self boot: nextboot is still set")
+	}
+	switch req.boot {
+	case "disk0", target:
+		return nil
+	case "disk1", "disk2":
+		return fmt.Errorf("install-complete self boot: boot/ already says %s, not %s", req.boot, target)
+	default:
+		return fmt.Errorf("install-complete self boot: boot/ is %q", req.boot)
+	}
+}
 
 // selfBoot removes every object under boot/ except the target and writes that marker (section 9).
 // It does not change status, hold, install or nextboot.
@@ -18,6 +46,15 @@ func selfBoot(ctx context.Context, disk string) error {
 	t, err := openThisInstance(ctx)
 	if err != nil {
 		return err
+	}
+	if os.Getenv(envSelfBootInstallComplete) != "" {
+		names, err := t.listRequestNames(ctx)
+		if err != nil {
+			return fmt.Errorf("install-complete self boot: %w", err)
+		}
+		if err := installCompleteSelfBootOK(names, disk); err != nil {
+			return err
+		}
 	}
 	prefix := instanceFile(t.id, "boot/")
 	want := prefix + disk
