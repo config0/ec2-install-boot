@@ -896,6 +896,45 @@ func TestOnTheInstance(t *testing.T) {
 		!slices.Equal(r.lines, []string{"line 1", "line 2"}) {
 		t.Errorf("the report is %+v", r)
 	}
+
+	w.write("instances/i-1/status", "2026-01-01T00:00:00Z old runs\nBOOT=disk0\nDISK1=keep1\nDISK2=keep2\n")
+	w.ok("self status stays")
+	st := parseStatus([]byte(w.bucket()["instances/i-1/status"]))
+	if st.word != stays || st.boot != "disk0" || st.disk1 != "keep1" || st.disk2 != "keep2" ||
+		!slices.Equal(st.lines, []string{"line 1", "line 2"}) {
+		t.Errorf("status hold forward: %+v", st)
+	}
+	w.refused("self status stays disk0 keep1", "give BOOT, DISK1 and DISK2 together")
+	w.refused("self status starts", "starts needs BOOT to be disk1 or disk2")
+	w.refused("self status starts disk0 a b", "starts with BOOT=disk0 does not match")
+	w.refused("self status runs disk1 a b", "runs with BOOT=disk1 does not match")
+	if err := run([]string{"self", "status", "stays", "disk0", "", "new2"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	st = parseStatus([]byte(w.bucket()["instances/i-1/status"]))
+	if st.disk1 != "" || st.disk2 != "new2" {
+		t.Errorf("explicit empty DISK1: %+v", st)
+	}
+	w.ok("self status starts disk2 two three")
+	st = parseStatus([]byte(w.bucket()["instances/i-1/status"]))
+	if st.word != starts || st.boot != "disk2" || st.disk1 != "two" || st.disk2 != "three" {
+		t.Errorf("starts: %+v", st)
+	}
+	reads := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject instances/i-1/status" {
+			reads++
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	w.refused("self status stays", "AccessDenied")
+	if reads != 1 {
+		t.Errorf("status get failures: %d reads", reads)
+	}
+	if got := w.bucket()["instances/i-1/status"]; !strings.Contains(got, "starts") || !strings.Contains(got, "disk2") {
+		t.Errorf("failed stays must not change status: %q", got)
+	}
 	w.ok("self delete instances/i-1/install")
 	w.has("instances/i-1/install", false)
 	// The role has no other rights, and a machine never uses the commands of the operator.

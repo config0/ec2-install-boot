@@ -1,6 +1,6 @@
 // ec2-install-boot manages the S3 bucket that says what each EC2 instance installs and boots.
 // The same binary runs on the instance, where the boot script uses "self", "lookup" and "export".
-// The stage 1 build (-tags stage1) has only "self show": no install code and no operator commands.
+// The stage 1 build (-tags stage1) has only the instance commands: no install code and no operator commands.
 package main
 
 import (
@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"slices"
 	"time"
 
 	smithyhttp "github.com/aws/smithy-go/transport/http"
@@ -31,10 +30,18 @@ func (u unreachableError) Unwrap() error { return u.error }
 
 // run executes the command line. commands.go replaces it with the full set of commands.
 var run = func(args []string, out io.Writer) error {
-	if !slices.Equal(args, []string{"self", "show"}) {
-		return errors.New("usage: ec2-install-boot self show")
+	if len(args) >= 2 && args[0] == "self" {
+		switch args[1] {
+		case "show":
+			if len(args) != 2 {
+				return errors.New("usage: ec2-install-boot self show")
+			}
+			return onInstance(func(ctx context.Context) error { return selfShow(ctx, out) })
+		case "status":
+			return runSelfStatus(args[2:], out)
+		}
 	}
-	return onInstance(func(ctx context.Context) error { return selfShow(ctx, out) })
+	return errors.New("usage: ec2-install-boot self show\n      ec2-install-boot self status runs|stays|starts [BOOT DISK1 DISK2]")
 }
 
 func main() {

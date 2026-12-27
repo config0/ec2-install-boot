@@ -79,6 +79,8 @@ func init() {
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error { return selfReport(ctx, args[0]) })
 			}},
+		{"self status", "runs|stays|starts [BOOT DISK1 DISK2]", "Write instances/<id>/status, with the last lines of the boot service.", "", nil,
+			runSelfStatus},
 		{"lookup", "IMAGE...", "Fail when a registry does not have one of the images.", "", nil,
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error {
@@ -260,7 +262,14 @@ func dispatch(args []string, out io.Writer) error {
 			o.args = append(o.args, arg)
 		}
 	}
-	if want := c.wants(); len(o.args) < want || len(o.args) > want && !strings.Contains(c.args, "...") {
+	if c.name == "self status" {
+		if len(o.args) == 2 || len(o.args) == 3 {
+			return fmt.Errorf("%s: give BOOT, DISK1 and DISK2 together, or leave all three out", o.args[0])
+		}
+		if len(o.args) != 1 && len(o.args) != 4 {
+			return fmt.Errorf("%s: wrong number of arguments. The usage:\n%s", c.name, c.usage())
+		}
+	} else if want := c.wants(); len(o.args) < want || len(o.args) > want && !strings.Contains(c.args, "...") {
 		return fmt.Errorf("%s: wrong number of arguments. The usage:\n%s", c.name, c.usage())
 	}
 	if c.run == nil {

@@ -3,11 +3,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -20,40 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
-
-// put writes an object. With over it writes only over that version, or only if there is still no
-// object, so that two operators cannot undo each other.
-func (b bucket) put(ctx context.Context, key string, data []byte, over *object) error {
-	in := &s3.PutObjectInput{Bucket: &b.name, Key: &key, Body: bytes.NewReader(data)}
-	switch {
-	case over != nil && over.found:
-		in.IfMatch = &over.etag
-	case over != nil:
-		in.IfNoneMatch = aws.String("*")
-	}
-	_, err := b.client.PutObject(ctx, in)
-	var response *smithyhttp.ResponseError
-	if over != nil && errors.As(err, &response) {
-		status := response.HTTPStatusCode()
-		// 404: the object that was read is gone. If there was none, it is the bucket that does not exist.
-		if status == http.StatusPreconditionFailed || status == http.StatusConflict || status == http.StatusNotFound && over.found {
-			return changedError(key)
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("write s3://%s/%s: %w", b.name, key, err)
-	}
-	return nil
-}
-
-// changedError is the key of an object that is not what it was when it was read.
-type changedError string
-
-func (key changedError) Error() string {
-	return "somebody else changed " + string(key) + " at the same time. Nothing was written: run the command again"
-}
 
 func (b bucket) delete(ctx context.Context, key string) error {
 	if _, err := b.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: &key}); err != nil {
