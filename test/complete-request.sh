@@ -94,11 +94,7 @@ for next in '' disk1 disk2; do
       [ -z "$next" ] || has_marker "instances/i-test/$next/nextboot" || die "cleared nextboot early"
     fi
     last=${targets##* }
-    if [ "$last" = disk1 ]; then
-      complete_install_request "$last"
-    else
-      complete_install_request "$last"
-    fi
+    complete_install_request "$last"
     want+=("self show")
     [ -z "$next" ] || want+=("self delete instances/i-test/$next/nextboot")
     want+=("self delete instances/i-test/$last/install")

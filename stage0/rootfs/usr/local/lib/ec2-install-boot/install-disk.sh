@@ -68,7 +68,7 @@ stop_install_before_wipe() {
 }
 
 assert_install_request_unchanged() {
-  local diskN=$1 before_wipe=${2:-no} expected_at expected_nextboot want1 want2 got1 got2 fresh
+  local diskN=$1 before_wipe=${2:-no} expected_at expected_nextboot want1 want2 got1 got2
   check_install_disk "$diskN"
   expected_at=$(value REQUEST_AT)
   [ -n "$expected_at" ] || die "REQUEST_AT is missing"
@@ -83,21 +83,22 @@ assert_install_request_unchanged() {
       want2=yes
       ;;
   esac
-  fresh=$(ec2-install-boot self show) || exit $?
-  [ -n "$(sed -n 's/^REQUEST_AT=//p' <<< "$fresh")" ] || die "REQUEST_AT is empty in a fresh read"
-  if [ "$(sed -n 's/^REQUEST_AT=//p' <<< "$fresh")" != "$expected_at" ] ||
-    [ "$(sed -n 's/^HOLD=//p' <<< "$fresh")" != no ] ||
-    [ -n "$(sed -n 's/^PROBLEM=//p' <<< "$fresh")" ] ||
-    [ "$(sed -n 's/^BOOT=//p' <<< "$fresh")" != disk0 ] ||
-    [ "$(sed -n 's/^NEXTBOOT=//p' <<< "$fresh")" != "$expected_nextboot" ]; then
+  local state
+  state=$(ec2-install-boot self show) || exit $?
+  [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
+  if [ "$(value REQUEST_AT)" != "$expected_at" ] ||
+    [ "$(value HOLD)" != no ] ||
+    [ -n "$(value PROBLEM)" ] ||
+    [ "$(value BOOT)" != disk0 ] ||
+    [ "$(value NEXTBOOT)" != "$expected_nextboot" ]; then
     if [ "$before_wipe" = yes ]; then
       stop_install_before_wipe
     else
       stop_install_on_supersession
     fi
   fi
-  if [ "$(sed -n 's/^DISK1_INSTALL=//p' <<< "$fresh")" = yes ]; then got1=yes; else got1=no; fi
-  if [ "$(sed -n 's/^DISK2_INSTALL=//p' <<< "$fresh")" = yes ]; then got2=yes; else got2=no; fi
+  if [ "$(value DISK1_INSTALL)" = yes ]; then got1=yes; else got1=no; fi
+  if [ "$(value DISK2_INSTALL)" = yes ]; then got2=yes; else got2=no; fi
   if [ "$got1" != "$want1" ] || [ "$got2" != "$want2" ]; then
     die "install markers in S3 are $got1 and $got2, expected $want1 and $want2"
   fi

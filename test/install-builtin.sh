@@ -70,12 +70,15 @@ ec2-install-boot() {
         s2-*)
           [ "$cancel" != stage2 ] || supersede_show_file
           [ "$failure" != no_data ] || return 75
+          : > "$work/os/stage2-bytes-touched"
           tar -C "$work/os" -cf - . ;;
         *) die "unexpected image $2" ;;
       esac
       ;;
     "self show")
-      [ "$failure" != s3_after_data ] || return 75
+      if [ "$failure" = s3_after_data ] && [ -f "$work/os/stage2-bytes-touched" ]; then
+        return 75
+      fi
       cat "$work/show.state" ;;
     *) die "unexpected ec2-install-boot $*" ;;
   esac
@@ -228,6 +231,13 @@ set_install_disk disk1
 begin_install disk1
 failure=s3_after_data
 expect_rc s3_retry_after_stage2_data 75 install_builtin disk1
+if [ -f "$work/os/stage2-bytes-touched" ]; then
+  echo "PASS: s3 retry followed stage 2 export bytes"
+  pass=$((pass + 1))
+else
+  echo "FAIL: s3 retry before stage 2 export bytes"
+  failures=$((failures + 1))
+fi
 expect_rc no_wipe_on_s3_retry 1 test -e "$work/wipe"
 expect_rc no_marker_on_s3_retry 1 has_image disk1
 
