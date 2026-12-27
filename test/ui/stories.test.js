@@ -14,6 +14,7 @@ const UBUNTU = 'docker.io/config0/ec2-boot-image-ubuntu';
 const problems = [];
 // The refusals of the API are answers with status 409 and 412. The browser logs them as errors, and the test asks for them.
 const expected = /Failed to load resource: the server responded with a status of (409|412)/;
+let allowConsole400 = false;
 
 const same = (got, want, what) => {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -53,7 +54,8 @@ async function waitForServer() {
   const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   const page = await context.newPage();
   page.on('console', m => {
-    if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())) problems.push(`console ${m.type()}: ${m.text()}`);
+    if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())
+      && !(allowConsole400 && m.type() === 'error' && /status of 400/.test(m.text()))) problems.push(`console ${m.type()}: ${m.text()}`);
   });
   page.on('pageerror', e => problems.push(`page error: ${e.message}`));
   // A reload aborts the reads of the page that it leaves.
@@ -152,7 +154,7 @@ async function waitForServer() {
     for (const id of [m1, m3, m4]) {
       await open('#/machines/' + id, storyName[id]);
       await page.locator('#s-own-1 summary').click();
-      await page.locator('#own-1-DEFINITION option[value="rocky10"]').waitFor();
+      await page.locator('#own-1-DEFINITION option[value="rocky10"]').waitFor({ state: 'attached' });
       await page.locator('#own-1-DEFINITION').selectOption('rocky10');
       await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
       await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-hello.sh' }).waitFor();
@@ -332,9 +334,17 @@ async function waitForServer() {
     await page.locator('#s-own-1 summary').click();
     await calls();
     await page.fill('#own-1-STAGE2_SCRIPTS', 'story-nosuch.sh');
-    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await page.locator('#s-own-1 .note.bad').waitFor();
-    has(await page.locator('#s-own-1 .note.bad').innerText(), 'does not exist', 'story 9: the refusal names the script');
+    allowConsole400 = true;
+    try {
+      const saveRefused = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/api/instances') && r.status() === 400);
+      await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+      same((await saveRefused).status(), 400, 'story 9: bad script refused');
+    } finally {
+      allowConsole400 = false;
+    }
+    const badNote = page.locator('#s-own-1 .note.is-bad');
+    await badNote.waitFor();
+    has(await badNote.innerText(), 'does not exist', 'story 9: the refusal names the script');
     same(await calls(), [], 'story 9: a bad script writes nothing');
     same(await file(`instances/${m3}/disk1/definition.env`), 'DEFINITION=rocky10\n', 'story 9: disk settings stay as before');
     await open('#/check', 'Bucket check');
@@ -347,7 +357,7 @@ async function waitForServer() {
     has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');
     await page.getByRole('button', { name: 'Check again' }).click();
-    await page.waitForTimeout(1500);
+    await page.locator('.note.is-ok', { hasText: 'No errors and no warnings' }).waitFor();
     same(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).count(), 0, 'story 9: no image finding after repair');
     done('story 9: registry typo and refused script, found and repaired');
 
