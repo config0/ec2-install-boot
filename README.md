@@ -610,7 +610,7 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
   instance clear-hold ID... [--reboot] [--yes]
   instance reboot ID... [--yes]
   instance forget ID...
-      Delete the folder of an instance that is gone. It does not terminate anything.
+      Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.
   version
       The commit this program was built from.
   ui [--listen 127.0.0.1:8484]

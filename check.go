@@ -178,7 +178,11 @@ func check(ctx context.Context, c *call) error {
 	for _, m := range machines {
 		object := "instance " + m.label()
 		if !m.known || !m.live() {
-			find("WARNING", object, "it is gone, and its folder is still there. ec2-install-boot instance forget "+m.id)
+			if m.known && m.state == "shutting-down" {
+				find("WARNING", object, "it is shutting down in EC2. Wait until it is terminated before deleting its folder")
+			} else {
+				find("WARNING", object, "it is gone, and its folder is still there. ec2-install-boot instance forget "+m.id)
+			}
 			_, _, warns := classifyRequest(slices.Sorted(maps.Keys(m.files)))
 			appendOperatorFindings(find, object, nil, warns)
 			continue

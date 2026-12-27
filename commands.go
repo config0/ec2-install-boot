@@ -57,7 +57,7 @@ func init() {
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", instanceHold, nil},
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
-		{"instance forget", "ID...", "Delete the folder of an instance that is gone. It does not terminate anything.", "", instanceForget, nil},
+		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
 		{"version", "", "The commit this program was built from.", "", nil,
 			func(_ []string, out io.Writer) error { _, err := fmt.Fprintln(out, version); return err }},
 

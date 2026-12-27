@@ -416,6 +416,7 @@ func TestScript(t *testing.T) {
 	w.refused("script delete fix.sh", "is named by "+own+" (STAGE2_SCRIPTS)")
 	w.write(own, "what\n")
 	w.refused("script delete fix.sh", "cannot be read, and may name fix.sh")
+	w.Instances["i-1"].State = "terminated"
 	w.ok("instance forget i-1")
 	w.ok("script delete fix.sh", "deleted")
 	w.has("scripts/fix.sh", false)
@@ -578,8 +579,10 @@ func TestRiskierCommands(t *testing.T) {
 	for _, c := range []string{"reboot i-a6", "clear-hold i-a6", "clear-hold i-a6 --reboot"} {
 		w.refused("instance "+c+" --yes", "i-a6: its tag ec2-install-boot-bucket names another bucket, other")
 	}
-	// A hold that was written here by mistake does not hold it, so forget may delete it.
+	// A hold that was written here by mistake does not hold it, so forget may delete it once EC2 no longer shows the instance live.
 	w.fails("instance hold i-a6", "no effect")
+	w.refused("instance forget i-a6", "running in EC2")
+	w.Instances["i-a6"].State = "terminated"
 	w.ok("instance forget i-a6", "deleted 1 files: hold")
 
 	// The images. What nobody can tell does not stop an install, what is missing does.
@@ -674,8 +677,88 @@ func TestFailureInTheMiddle(t *testing.T) {
 	w.has("instances/i-99/hold", true)
 	failing = ""
 	w.ok("instance forget i-99", "deleted 3 files: definition.env report hold")
-	w.write("instances/i-1/install", "")
-	w.refused("instance forget i-1", "i-1 is running and has hold or install")
+	w.write("instances/i-1/disk1/install", "")
+	w.refused("instance forget i-1", "nothing was deleted", "running in EC2")
+}
+
+func TestInstanceForgetCLI(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-2"] = fakeaws.New("web")
+	w.write("instances/i-2/hold", "")
+	w.write("instances/i-3/hold", "")
+	w.Instances["i-3"] = fakeaws.New("gone")
+	w.Instances["i-3"].State = "terminated"
+
+	w.refused("instance forget i-3 i-1", "nothing was deleted", "running in EC2")
+	w.Instances["i-2"].State = "stopped"
+	w.refused("instance forget i-2", "stopped in EC2")
+
+	// A failed listing for the last ID must leave even the first folder intact.
+	lists := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			lists++
+			if lists == 2 {
+				return 403, "AccessDenied"
+			}
+		}
+		return 0, ""
+	}
+	w.refused("instance forget i-3 i-99", "nothing was deleted", "AccessDenied")
+
+	w.Fail = func(call string) (int, string) {
+		if call == "ec2:DescribeInstances" {
+			return 403, "UnauthorizedOperation"
+		}
+		return 0, ""
+	}
+	w.refused("instance forget i-3", "nothing was deleted", "ec2:DescribeInstances")
+	w.Fail = nil
+
+	w.Instances["i-1"].State = "shutting-down"
+	w.write("instances/i-1/hold", "")
+	w.refused("instance forget i-1", "nothing was deleted", "shutting-down")
+	if out := w.ok("check", "it is shutting down"); strings.Contains(out, "instance forget i-1") {
+		t.Fatal("check suggested forgetting a machine that is still shutting down")
+	}
+	w.Instances["i-1"].State = "running"
+
+	w.write("instances/i-99/hold", "")
+	w.ok("instance forget i-99", "deleted 1 files: hold")
+	w.has("instances/i-99/hold", false)
+
+	for _, key := range []string{"hold", "status", "boot/disk1", "disk1/install", "disk1/definition.env", "disk2/nextboot", "stray"} {
+		w.write("instances/i-3/"+key, "")
+	}
+	w.write("instances/i-30/hold", "")
+	w.ok("instance forget i-3", "deleted 7 files", "disk1/install", "hold")
+	w.has("instances/i-30/hold", true)
+	for k := range w.bucket() {
+		if strings.HasPrefix(k, "instances/i-3/") {
+			t.Fatalf("forget left %s", k)
+		}
+	}
+
+	w.Instances["i-4"] = fakeaws.New("")
+	w.Instances["i-4"].State = "terminated"
+	w.write("instances/i-4/hold", "")
+	w.write("instances/i-4/disk2/install", "")
+	w.write("instances/i-4/status", "")
+	w.Calls()
+	failing := "s3:DeleteObject instances/i-4/status"
+	w.Fail = func(call string) (int, string) {
+		if call == failing {
+			return 403, "Denied"
+		}
+		return 0, ""
+	}
+	w.fails("instance forget i-4", "Denied")
+	got := w.Calls()
+	if len(got) < 2 || got[0] != "s3:DeleteObject instances/i-4/disk2/install" {
+		t.Errorf("forget order sent %v, want disk2/install first", got)
+	}
+	w.has("instances/i-4/hold", true)
+	w.Fail = nil
 }
 
 func TestInstanceSet(t *testing.T) {

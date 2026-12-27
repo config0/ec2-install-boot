@@ -829,6 +829,57 @@ func cautionsForInstall(m machine, req operatorRequest, caution func(string)) {
 	}
 }
 
+func forgetFileRank(name string) int {
+	switch name {
+	case "install", "disk1/install", "disk2/install":
+		return 0
+	case "hold":
+		return 2
+	default:
+		return 1
+	}
+}
+
+// instanceForgetCLI checks every ID and lists every folder before the first delete.
+// A terminated or missing instance can be forgotten even if its settings cannot be read.
+func instanceForgetCLI(ctx context.Context, c *call) error {
+	known, err := c.instances(ctx, "instance-id", c.args...)
+	if err != nil {
+		return fmt.Errorf("nothing was deleted: %w", err)
+	}
+	var machines []machine
+	for _, id := range c.args {
+		i, ok := known[id]
+		m := machine{id: id, instance: i}
+		if ok && i.state != "terminated" {
+			return refusal{msg: fmt.Sprintf("nothing was deleted: %s is %s in EC2. Only terminated or missing instances can be forgotten", m.label(), i.state)}
+		}
+		machines = append(machines, m)
+	}
+	for i, m := range machines {
+		entries, err := c.listObjects(ctx, instanceFile(m.id, ""), true)
+		if err != nil {
+			return fmt.Errorf("nothing was deleted: %w", err)
+		}
+		machines[i].files = folders(entries)[m.id]
+	}
+	for _, m := range machines {
+		names := slices.SortedFunc(maps.Keys(m.files), func(a, b string) int {
+			if order := forgetFileRank(a) - forgetFileRank(b); order != 0 {
+				return order
+			}
+			return strings.Compare(a, b)
+		})
+		for _, name := range names {
+			if err := c.delete(ctx, instanceFile(m.id, name)); err != nil {
+				return err
+			}
+		}
+		c.say("%s: deleted %d files: %s", m.label(), len(names), strings.Join(names, " "))
+	}
+	return nil
+}
+
 // instanceForget deletes install first and hold last: if it stops in the middle, or the instance boots
 // just then, a held instance never installs. A hold does not hold an instance whose tag names another
 // bucket, or none.

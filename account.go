@@ -34,6 +34,11 @@ type entry struct {
 }
 
 func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
+	return b.listObjects(ctx, prefix, false)
+}
+
+// Only forget includes the empty folder markers created by the S3 console.
+func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders bool) ([]entry, error) {
 	var entries []entry
 	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix})
 	for pages.HasMorePages() {
@@ -43,7 +48,7 @@ func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
 		}
 		for _, o := range page.Contents {
 			// The S3 console makes an object with this name for each folder.
-			if !strings.HasSuffix(*o.Key, "/") {
+			if includeFolders || !strings.HasSuffix(*o.Key, "/") {
 				entries = append(entries, entry{*o.Key, aws.ToTime(o.LastModified)})
 			}
 		}
