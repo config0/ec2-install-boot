@@ -12,6 +12,14 @@ import (
 func (w *world) workflowNoWait(line string, want ...string) {
 	w.t.Helper()
 	w.Calls()
+	// Calls() records writes only. Check SSM reads in the request handler.
+	w.Fail = func(call string) (int, string) {
+		if strings.HasPrefix(call, "ssm:") {
+			w.t.Errorf("%s must not call SSM: %s", line, call)
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
 	out := w.ok(line, want...)
 	reboots := 0
 	for _, call := range w.Calls() {
@@ -20,9 +28,6 @@ func (w *world) workflowNoWait(line string, want ...string) {
 				w.t.Fatalf("unexpected reboot: %s", call)
 			}
 			reboots++
-		}
-		if strings.HasPrefix(call, "ssm:") {
-			w.t.Fatalf("%s must not call SSM: %s", line, call)
 		}
 	}
 	if reboots != 1 {
