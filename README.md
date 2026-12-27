@@ -516,8 +516,9 @@ The list shows every machine with its stage, definitions and images on each OS d
 and pending request files. Rows that need you come first.
 
 **Status on the list and on one machine.** Running boot comes from `BOOT=` in the newest status. Requested boot comes
-from the request files. Sync is `in sync` when they match and nothing newer is waiting, else `needs a reboot`. The page
-treats an OS as up only when status is `starts`, running boot is `disk1` or `disk2`, and sync is `in sync`.
+from the request files. Sync is `in sync` when they match and nothing newer is waiting, else `needs a reboot`. The lamp
+and row labels use only S3 and the status file. They do not use SSM. The page treats an OS as up only when status is
+`starts`, running boot is `disk1` or `disk2`, and sync is `in sync`.
 
 **Choose the disk before you wipe.** Install always asks which OS disk to wipe (`1`, `2`, or `1,2`) and whether to boot
 afterward. Deploy in Workflows refuses to run until the Disk menu is `1` or `2`. The CLI may pick the inactive disk when
@@ -528,14 +529,15 @@ including a queued install on the other disk. Boot with disk `0` cancels pending
 Boot with disk `1` or `2` starts that OS without reinstalling. That is the rollback when the other disk still has the
 old version.
 
-**One machine: instance actions and workflows.** On the machine page, Hold and Clear hold use the request files. Boot
-opens a dialog with disk `0`, `1` or `2`. Install opens disk and after-install choices. Reboot sends the current request
-again. Workflows write S3, reboot once through EC2 when the instance runs, then poll `workflow watch` every three
-seconds until done or failed. Advice runs `workflow ID` without writing. Repair never asks for confirmation.
+**One machine: instance actions and workflows.** Hold, Clear hold, Boot and Install write S3. Boot opens disk `0`, `1`
+or `2`. Install opens disk and after-install choices. Reboot writes no S3 file. It asks EC2 to reboot with the request
+that is already there. Workflows write S3, reboot once through EC2 when the instance runs, then poll
+`GET /api/workflows/ID/watch` every three seconds until done or failed. Advice runs `workflow ID` without writing. Repair
+asks once like the other workflows. It never opens the second dialog for `--yes`.
 
 Example: disk 1 runs `web-v41`, disk 2 is attached and empty. Pick Disk `2`, definition `web-v42`, leave After deploy at
-boot the new OS, and press Deploy. Confirm the wipe. The page follows the install and ends when status is `starts` with
-`BOOT=disk2` and SSM pinged after that upload.
+boot the new OS, and press Deploy. Confirm the wipe. Workflow watch ends when status is newer than the request, says
+`starts` with `BOOT=disk2`, and SSM has pinged after that upload.
 
 Example: roll back without reinstalling. Pick Disk `1`, Boot now, confirm. Pending installs on both disks are cleared.
 
@@ -567,10 +569,12 @@ The user stories that `task ui-test` runs are in [docs/user-stories.md](docs/use
 ### HTTP API
 
 The API lives under `/api` on the same loopback server. Reads return JSON from the matching `ec2-install-boot ... --json`
-command. Writes return `{"output":"..."}` with the CLI lines. Failures return `{"error":"...","output":"...?"}`. When the
-command would continue with `--yes`, the status is `409` and `"need_yes": true` is set. A definition or script changed
-since your read is `412`. Bad input is `400`. AWS errors are `502`. Unknown paths and invalid JSON are `400`. The UI
-refuses another website and a Host other than `localhost` or `127.0.0.1` with `403`.
+command. Writes return `{"output":"..."}` with the CLI lines. Failures return `{"error":"...","output":"..."}` when the
+CLI printed lines. When the command would continue with `--yes`, the status is `409` and `"need_yes": true` is set. A
+definition or script changed since your read is `412`. Bad input is `400`. AWS errors are `502`. Invalid JSON is `400`.
+Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACTION` or
+`POST /api/workflows/ID/ACTION` is `400`. The UI refuses another website and a Host other than `localhost` or
+`127.0.0.1` with `403`.
 
 **Reads**
 
@@ -590,8 +594,8 @@ refuses another website and a Host other than `localhost` or `127.0.0.1` with `4
 
 **Instance settings and actions**
 
-`PUT /api/instances` body: `{"ids":["i-…"],"disk":"1"|"2","keys":{"STAGE2_IMAGE":"…",…}}`. Omit `disk` for disk 1.
-`DEFINITION` is allowed here only.
+`PUT /api/instances` body: `{"ids":["i-0abc123"],"disk":"1","keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. Omit
+`disk` for disk 1. `DEFINITION` is allowed here only.
 
 `POST /api/instances/ACTION` body fields: `ids` (required), `disk` (`install` and `boot` only), `boot` (`install` only,
 `1` or `2`), `reboot` (install, boot, hold, clear-hold), `yes`.
@@ -602,12 +606,16 @@ refuses another website and a Host other than `localhost` or `127.0.0.1` with `4
 | `boot` | `instance boot`. `disk` is `0`, `1`, or `2` |
 | `hold` | `instance hold` |
 | `clear-hold` | `instance clear-hold` |
-| `reboot` | `instance reboot` |
+| `reboot` | `instance reboot`. No S3 write |
 | `forget` | `instance forget` |
+
+After install, boot, hold or clear-hold with `reboot` in the body, the UI polls `GET /api/instances/ID` until the
+status fields settle. That read is not workflow watch and does not check SSM.
 
 **Definitions and scripts**
 
-`POST /api/definitions/NAME` creates with `{"keys":{…}}`. `PUT` needs header `If-Match` from the last `GET`.
+`POST /api/definitions/NAME` creates with `{"keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. `PUT` needs header
+`If-Match` from the last `GET` field `ETAG`.
 `DELETE` removes an unused definition. `PUT /api/scripts/NAME` takes the script as the raw body. `?yes=true` replaces
 different content. Optional `If-Match` on put. `DELETE` removes an unused script.
 
@@ -693,7 +701,7 @@ check the document too, so that no shell can be started with this policy:
 ```
 
 - AWS permissions decide who gets in.
-- Everyone who gets in has the rights of the server: to install, to wipe disk 1, to reboot, and to write scripts that run as root on the machines.
+- Everyone who gets in has the rights of the server: to install, to wipe an OS disk, to reboot, and to write scripts that run as root on the machines.
 - It has to be a server. A Lambda function cannot be the target of the tunnel.
 
 ### With your own login
@@ -703,12 +711,10 @@ company's OAuth 2 server. Each action has its own path, so the authorizer can al
 
 | Method and path | What it does |
 |---|---|
-| `GET /api/...` | Reads: the bucket, the check, machines, definitions, scripts |
-| `POST /api/instances/hold`, `/local`, `/clear-install` | Set `hold` or `local`, or clear `install`. The body can ask for a reboot. |
-| `POST /api/instances/clear-hold`, `/clear-local`, `/reboot` | Clear `hold` or `local`, or reboot. This can let an `install` run. |
-| `POST /api/instances/install` | Install. This wipes disk 1. |
-| `POST /api/instances/forget` | Delete the folder of a machine that is gone |
-| `PUT /api/instances` | Own values of machines |
+| `GET /api/...` | Reads: the bucket, check, machines, definitions, scripts, workflow advice, one workflow watch |
+| `POST /api/instances/install`, `/boot`, `/hold`, `/clear-hold`, `/reboot`, `/forget` | Instance writes. `install` and `boot` take `disk`. `reboot` changes no S3 object. `yes` and `reboot` are in the JSON body. |
+| `POST /api/workflows/ID/setup`, `/deploy`, `/boot`, `/repair`, `/resume` | One workflow on one machine. Each is `--no-wait`. `deploy` and `boot` take `disk`. |
+| `PUT /api/instances` | Per-disk settings on machines |
 | `POST /api/definitions/NAME`, `PUT`, `DELETE` | Create, change and delete a definition |
 | `PUT /api/scripts/NAME`, `DELETE` | Upload, replace and delete a script |
 
