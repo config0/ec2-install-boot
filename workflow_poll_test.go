@@ -279,6 +279,38 @@ func TestPollWorkflowWatchContextCancel(t *testing.T) {
 	}
 }
 
+func TestPollWorkflowMemoryOSDoneAfterInstallClearedDuringSSM(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 4 * time.Minute
+	w.aged("instances/i-1/boot/disk0", "", reqAgo)
+	w.aged("instances/i-1/disk1/install", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "img1", ""), reqAgo-time.Minute)
+	w.Instances["i-1"].Ping = time.Now().Add(-10 * time.Minute)
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 0}
+	w.Fail = func(call string) (int, string) {
+		if call == "ssm:DescribeInstanceInformation" {
+			if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/disk1/install")); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("remove install: %v", err)
+			}
+			w.aged("instances/i-1/status", statusBody(stays, "disk0", "img1", ""), 20*time.Second)
+		}
+		return 0, ""
+	}
+	r, err, out := pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchPending {
+		t.Fatalf("first poll must wait for SSM after memory OS stays: %v %+v %q", err, r, out)
+	}
+	if strings.Contains(out, "starts") {
+		t.Fatalf("must not treat the goal as an OS start: %q", out)
+	}
+	w.Fail = nil
+	w.Instances["i-1"].Ping = time.Now()
+	r, err, out = pollCall(t, w, fixed, true)
+	if err != nil || r.Verdict != workflowWatchDone {
+		t.Fatalf("second poll with fresh SSM must finish: %v %+v %q", err, r, out)
+	}
+}
+
 func TestPollWorkflowStatusStaysDuringSSM(t *testing.T) {
 	w := newWorld(t)
 	reqAgo := 30 * time.Minute

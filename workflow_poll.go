@@ -37,27 +37,40 @@ type workflowWatchSeen struct {
 }
 
 // workflowWatchMachine reads instances/<id>/ from a listing. It loads status when present and does not
-// use EC2, definitions, or reports. Broken settings under hold are ignored.
-func workflowWatchMachine(ctx context.Context, a *account, id string, files map[string]time.Time) (machine, error) {
+// use EC2, definitions, or reports. Broken settings under hold are ignored. deferPending is true when
+// S3 is still changing between list and read and this poll must not decide yet.
+func workflowWatchMachine(ctx context.Context, a *account, id string, files map[string]time.Time) (machine, bool, error) {
 	m := machine{id: id, files: files}
 	if !filePresent(files, "status") {
-		return m, nil
+		return m, false, nil
 	}
+	listedAt := files["status"]
 	obj, err := a.read(ctx, instanceFile(id, "status"))
 	if err != nil {
-		return machine{}, err
+		return machine{}, false, err
 	}
 	// A new status may have replaced the listed one before GetObject.
 	// Its contents and the time we compare with SSM must go together.
 	if !obj.found {
 		delete(files, "status")
-		return m, nil
-	}
-	if obj.modified.After(files["status"]) {
-		files["status"] = obj.modified
+		return m, false, nil
 	}
 	m.status = parseStatus(obj.data)
-	return m, nil
+	files["status"] = obj.modified
+	if obj.modified.After(listedAt) {
+		entries, err := a.list(ctx, instanceFile(id, ""))
+		if err != nil {
+			return machine{}, false, err
+		}
+		fresh := folders(entries)[id]
+		clear(files)
+		maps.Copy(files, fresh)
+		if files["status"].Before(obj.modified) {
+			return m, true, nil
+		}
+		files["status"] = obj.modified
+	}
+	return m, false, nil
 }
 
 func (c *call) printWorkflowWatchChanges(m machine, watchCtx workflowWatchContext, seen *workflowWatchSeen) {
@@ -142,20 +155,23 @@ func (c *call) sayWorkflowWatchFinish(r workflowWatchResult, m machine) {
 // workflowWatchRound lists S3, optionally infers the request, evaluates once, and prints new events.
 func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflowWatchContext, prog *workflowWatchProgress, seen *workflowWatchSeen, now time.Time) (workflowWatchResult, error) {
 	fresh := c.fresh()
-	entries, err := fresh.list(ctx, instanceFile(id, ""))
-	if err != nil {
-		return workflowWatchResult{}, err
-	}
-	files := folders(entries)[id]
 	// Status must be read after SSM. Stage 1 can fail after writing starts and the memory OS can write stays while SSM answers.
 	pings, err := fresh.pings(ctx, id)
 	if err != nil {
 		return workflowWatchResult{}, err
 	}
 	ssm := pings[id].last
-	m, err := workflowWatchMachine(ctx, fresh, id, files)
+	entries, err := fresh.list(ctx, instanceFile(id, ""))
 	if err != nil {
 		return workflowWatchResult{}, err
+	}
+	files := folders(entries)[id]
+	m, deferPending, err := workflowWatchMachine(ctx, fresh, id, files)
+	if err != nil {
+		return workflowWatchResult{}, err
+	}
+	if deferPending {
+		return workflowWatchResult{Verdict: workflowWatchPending}, nil
 	}
 	watchCtx, err := workflowWatchResolveContext(id, files, fixed, seen, m, now)
 	if err != nil {
