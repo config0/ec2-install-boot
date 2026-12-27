@@ -303,5 +303,19 @@ runs_since_calls=()
 memory_status runs yes
 expect_rc dual_completion_uses_disk2_since 0 test "${runs_since_calls[0]}" = "$disk2_since"
 
+reset_run
+fill_complete disk1 img-boundary
+memory_mount_disk0
+printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
+patch_state DISK2_INSTALL yes
+memory_begin_disk2_phase
+status_rc=1
+expect_rc publish_flag_fails_once 1 memory_publish_runs_flag "$work/runs-published"
+expect_rc publish_flag_no_touch 1 test -f "$work/runs-published"
+status_rc=0
+expect_rc publish_flag_succeeds 0 memory_publish_runs_flag "$work/runs-published"
+expect_rc publish_flag_touched 0 test -f "$work/runs-published"
+expect_rc publish_flag_disk2_since 0 test "$(tail -n 1 "$work/runs-since-log")" = "$(<"$work/disk2-since")"
+
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

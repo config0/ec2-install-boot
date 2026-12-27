@@ -221,9 +221,7 @@ write_install_context() {
 
 # boot.sh --built-in runs as a separate process. Only the parent changes S3.
 run_script_builtin() {
-  local target
-  export EIB_SCRIPT_BUILTIN=yes
-  trap 'unset EIB_SCRIPT_BUILTIN' RETURN
+  local target EIB_SCRIPT_BUILTIN=yes
   [[ ${EIB_DISK:-} = [12] ]] || die "EIB_DISK must be 1 or 2"
   target=disk$EIB_DISK
   [ -f "$work/active-disk" ] && [ "$(< "$work/active-disk")" = "$target" ] ||
@@ -265,11 +263,28 @@ run_one_disk_install() {
   complete_os "$target" || die "install on $target did not finish: the completion marker is missing"
   # The next boot request is checked against the images in status. Publish
   # the completed image before S3 starts pointing at it, even on a first install.
-  if [ "$target" = disk1 ]; then
-    memory_begin_disk2_phase
+  if [ "$target" = disk1 ] && disk_install_requested disk2; then
+    publish_before_disk2_install
+  else
+    memory_status runs yes
   fi
-  memory_status runs yes
   complete_install_request "$target"
+}
+
+# Dual install only: disk 2 phase clock and a stable runs header before disk 1 install is removed.
+publish_before_disk2_install() {
+  local attempt flag=$work/runs-published
+  memory_begin_disk2_phase
+  for attempt in 1 2; do
+    assert_install_request_unchanged disk1
+    if memory_publish_runs_flag "$flag"; then
+      return 0
+    fi
+    if [ "$attempt" = 2 ]; then
+      die "cannot publish status before disk 2 install"
+    fi
+    say "cannot write the status to S3, retrying once"
+  done
 }
 
 # run_installs: disk 1, then disk 2. Stops on the first failure without touching later disks.

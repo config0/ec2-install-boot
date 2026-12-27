@@ -30,11 +30,6 @@ commit_show() {
   printf '%s' "$show_state" > "$work/show.state"
 }
 
-supersede_show_file() {
-  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" "$work/show.state")
-  commit_show
-}
-
 write_invoke_lib() {
   cat > "$work/invoke-lib.sh" <<EOF
 set -euo pipefail
@@ -99,6 +94,15 @@ install_builtin() {
 ec2-install-boot() {
   case "$1 $2" in
     "self show") cat "$work/show.state" ;;
+    "self status")
+      shift 2
+      echo "self status $*" >> "$work/status-log"
+      if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
+        boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
+        return 1
+      fi
+      return 0
+      ;;
     *) die "unexpected ec2-install-boot: $*" ;;
   esac
 }
@@ -125,9 +129,12 @@ reset_fixture() {
   calls=()
   s3_calls=()
   install_device=()
+  memory_disk0_mounted=yes
+  boundary_status_fail_remaining=0
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
-  rm -f "$work/s3-log" "$work/calls-log" "$work/sentinel-ran"
+  printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
+  rm -f "$work/s3-log" "$work/calls-log" "$work/status-log" "$work/sentinel-ran" "$work/runs-published"
   commit_show
 }
 
@@ -155,6 +162,15 @@ enable_s3_stub() {
         [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = "$request_at" ] ||
           die "self boot without install-complete guard"
         echo "self boot $3" >> "$work/s3-log"
+        ;;
+      "self status")
+        shift 2
+        echo "self status $*" >> "$work/status-log"
+        if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
+          boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
+          return 1
+        fi
+        return 0
         ;;
       *) die "unexpected ec2-install-boot: $*" ;;
     esac
@@ -190,7 +206,7 @@ reset_fixture
 set_requested disk1
 set_requested disk2
 run_installs
-if [ "${calls[*]}" = "memory_status runs begin_install disk1 install_builtin disk1 memory_status runs yes complete_install_request disk1 memory_status runs begin_install disk2 install_builtin disk2 memory_status runs yes complete_install_request disk2" ] &&
+if [ "${calls[*]}" = "memory_status runs begin_install disk1 install_builtin disk1 complete_install_request disk1 memory_status runs begin_install disk2 install_builtin disk2 memory_status runs yes complete_install_request disk2" ] &&
   [ "${s3_calls[*]}" = "complete_install_request disk1 complete_install_request disk2" ] &&
   [ -s "$disk0/disk1/image" ] && [ -s "$disk0/disk2/image" ]; then
   echo "PASS: run_installs order builtin both disks"
@@ -412,7 +428,6 @@ write_script disk1 50-builtin.sh "# shellcheck source=/dev/null
 sed -i 's/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/' '$work/show.state'
 run_script_builtin"
 write_script disk1 99-sentinel.sh "touch '$work/sentinel-ran'"
-write_invoke_lib
 cat >> "$work/invoke-lib.sh" <<'CHILD_STUB'
 
 install_builtin() {
@@ -429,6 +444,46 @@ if [ ! -s "$work/s3-log" ] && ! [ -e "$work/sentinel-ran" ] &&
   pass=$((pass + 1))
 else
   echo "FAIL: cancel during builtin child"
+  echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
+# Dual install: one failed status publish then success before disk 1 install is removed.
+reset_fixture
+set_requested disk1
+set_requested disk2
+enable_s3_stub
+boundary_status_fail_remaining=1
+run_installs
+if [ "$(grep -c '^self status runs disk0' "$work/status-log")" = 2 ] &&
+  [ -f "$work/runs-published" ] && [ -f "$work/disk2-since" ] &&
+  grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
+  grep -Fq 'begin_install disk2' "$work/calls-log"; then
+  echo "PASS: disk2 boundary retries status once"
+  pass=$((pass + 1))
+else
+  echo "FAIL: disk2 boundary retries status once"
+  echo "status: $(cat "$work/status-log" 2>/dev/null || true)"
+  echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
+# Dual install: both status publishes fail — markers stay, disk 2 never starts.
+reset_fixture
+set_requested disk1
+set_requested disk2
+enable_s3_stub
+boundary_status_fail_remaining=2
+expect_die boundary_status_twice "cannot publish status before disk 2 install" run_installs
+if [ -s "$disk0/disk1/image" ] && [ ! -e "$disk0/disk2/image" ] &&
+  ! grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
+  ! grep -Fq 'begin_install disk2' "$work/calls-log" &&
+  [ "$(grep -c '^self status runs disk0' "$work/status-log")" = 2 ]; then
+  echo "PASS: disk2 boundary dies without cleanup or disk2 wipe"
+  pass=$((pass + 1))
+else
+  echo "FAIL: disk2 boundary dies without cleanup or disk2 wipe"
+  echo "s3: $(cat "$work/s3-log" 2>/dev/null || true)"
   echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
   failures=$((failures + 1))
 fi
