@@ -21,6 +21,25 @@ trap cleanup EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
 
+# Stub wipefs for require_nextboot_os_volume. Real installs use disks.sh.
+wipefs() {
+  local disk
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -n|-i|-O) shift ;;
+      TYPE,LABEL) shift ;;
+      *) disk=$1; shift ;;
+    esac
+  done
+  case $disk in
+    /dev/nvme1n1) printf 'ext4  DISK1\n' ;;
+    /dev/nvme2n1)
+      if [ -n "${disk2_volume_attached:-}" ]; then printf 'ext4  DISK2\n'; fi
+      ;;
+  esac
+  return 0
+}
+
 value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 # shellcheck source=/dev/null
@@ -57,6 +76,7 @@ reset_fixture() {
   fail_lookup=
   fail_get=
   failure_code=1
+  disk2_volume_attached=yes
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
   unset -f find_os_disk 2>/dev/null || true
@@ -190,6 +210,40 @@ patch_state NEXTBOOT disk2
 preflight_installs
 echo "PASS: preflight nextboot satisfied by complete_os"
 pass=$((pass + 1))
+
+# detached disk 2: boot files complete on disk 0, no labelled volume, install disk 1 only
+reset_fixture
+base_state
+set_disk_install disk1
+fill_complete disk2 db-v1
+patch_state NEXTBOOT disk2
+disk2_volume_attached=
+snapshot_disk0
+expect_die preflight_detached_nextboot "volume with label DISK2 is missing" preflight_installs
+if disk0_unchanged; then
+  echo "PASS: detached nextboot disk leaves disk0 unchanged"
+  pass=$((pass + 1))
+else
+  echo "FAIL: detached nextboot changed disk0"
+  failures=$((failures + 1))
+fi
+
+# retain both installs path: valid nextboot volume and distinct install devices
+reset_fixture
+base_state
+set_disk_install disk1
+fill_complete disk1 working-os
+fill_complete disk2 db-v1
+patch_state NEXTBOOT disk2
+preflight_installs
+if [ "${install_device[disk1]}" = /dev/nvme1n1 ] &&
+  [ -x "$work/disk1/stage0.d/fmt.sh" ]; then
+  echo "PASS: preflight keeps nextboot disk2 volume while installing disk1"
+  pass=$((pass + 1))
+else
+  echo "FAIL: preflight nextboot plus disk1 install"
+  failures=$((failures + 1))
+fi
 
 # lookup failure on second disk leaves disk0 unchanged
 reset_fixture

@@ -55,6 +55,19 @@ disk_install_requested() {
   [ "$(disk_setting "$1" INSTALL)" = yes ]
 }
 
+# When disk 0 shows a complete nextboot disk that is not being reinstalled, the
+# OS volume must carry DISK$n. find_os_disk may pick a blank disk for a new
+# install; that is not enough for an OS that already exists.
+require_nextboot_os_volume() {
+  local diskN=$1 n dev sig
+  check_install_disk "$diskN"
+  n=${diskN#disk}
+  dev=$(find_os_disk "$n") || die "nextboot is $diskN but cannot find the disk for OS $n"
+  sig=$(wipefs -n -i -O TYPE,LABEL "$dev") || die "cannot read the signatures of $dev"
+  [[ $sig =~ ^[^[:space:]]+[[:blank:]]+DISK$n[[:blank:]]*$ ]] ||
+    die "nextboot is $diskN but the volume with label DISK$n is missing"
+}
+
 # Retain the checked devices for the install loop. Nothing under disk 0 or on
 # either OS disk changes until all requested disks have passed these checks.
 declare -A install_device=()
@@ -66,6 +79,9 @@ preflight_installs() {
     check_install_disk "$next"
     if ! disk_install_requested "$next" && ! complete_os "$next"; then
       die "nextboot is $next but that disk has no complete OS and is not being installed"
+    fi
+    if ! disk_install_requested "$next" && complete_os "$next"; then
+      require_nextboot_os_volume "$next"
     fi
   fi
 
