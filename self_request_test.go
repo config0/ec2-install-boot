@@ -121,18 +121,20 @@ func TestBootDisk0RequestAt(t *testing.T) {
 	}
 }
 
-func TestInstallActionUnchanged(t *testing.T) {
-	a := bootRequest{boot: "disk0", nextboot: "disk2", disk1Install: true, disk2Install: true}
-	b := a
-	if !installActionUnchanged(a, b, "t1", "t1") {
-		t.Fatal("same action")
+func TestBootDisk0ListedWithoutIdentity(t *testing.T) {
+	const id = "i-1"
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if bootDisk0ListedWithoutIdentity(id, nil) {
+		t.Fatal("no listing")
 	}
-	if installActionUnchanged(a, b, "t1", "t2") {
-		t.Fatal("REQUEST_AT must match")
+	if !bootDisk0ListedWithoutIdentity(id, []entry{{key: instanceFile(id, bootDisk0)}}) {
+		t.Fatal("missing both")
 	}
-	b.disk1Install = false
-	if installActionUnchanged(a, b, "t1", "t1") {
-		t.Fatal("install flags must match")
+	if !bootDisk0ListedWithoutIdentity(id, []entry{{key: instanceFile(id, bootDisk0), modified: when}}) {
+		t.Fatal("missing ETag")
+	}
+	if bootDisk0ListedWithoutIdentity(id, []entry{{key: instanceFile(id, bootDisk0), modified: when, etag: `"x"`}}) {
+		t.Fatal("complete identity")
 	}
 }
 

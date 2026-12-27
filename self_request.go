@@ -125,8 +125,10 @@ func installRequestNeedsRecheck(req bootRequest) bool {
 	return !req.hold && req.problem == "" && (req.disk1Install || req.disk2Install)
 }
 
-func installActionUnchanged(was, now bootRequest, wasAt, nowAt string) bool {
-	return was == now && wasAt == nowAt
+// bootDisk0ListedWithoutIdentity is true when boot/disk0 is in the listing but has no REQUEST_AT token.
+func bootDisk0ListedWithoutIdentity(id string, entries []entry) bool {
+	e, ok := bootDisk0Entry(id, entries)
+	return ok && (e.modified.IsZero() || e.etag == "")
 }
 
 // failClosedAfterInstallChange is emitted when the request markers moved during a settings read.
@@ -165,6 +167,14 @@ func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error 
 	names := namesFromListing(t.id, entries)
 	req := bootRequestFromNames(names)
 	requestAt := bootDisk0RequestAt(t.id, entries)
+	if installRequestNeedsRecheck(req) && bootDisk0ListedWithoutIdentity(t.id, entries) {
+		req = bootRequest{
+			boot:    "disk0",
+			problem: sanitizeSelfOutput("boot/disk0 has no LastModified or ETag"),
+		}
+		_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, bootSettings{}, requestAt))
+		return err
+	}
 	set, err := bootSettingsForRequest(ctx, t.bucket, t.id, t.group, req)
 	if err != nil {
 		return err
@@ -177,7 +187,7 @@ func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error 
 		names = namesFromListing(t.id, entries)
 		after := bootRequestFromNames(names)
 		afterAt := bootDisk0RequestAt(t.id, entries)
-		if !installActionUnchanged(req, after, requestAt, afterAt) {
+		if after != req || afterAt != requestAt {
 			set = bootSettings{}
 			switch {
 			case after.hold:
