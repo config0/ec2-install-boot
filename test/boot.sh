@@ -216,7 +216,6 @@ clean() { sed 's/\x1b\[[0-9;]*m//g; s/\r//' "$log"; }
 on_disk0() { grep -q "/$1/" <<< "$(debugfs -R 'ls -p /' "$part" 2>/dev/null)"; }
 disk0_has() { debugfs -R "stat /$1" "$part" 2>/dev/null | grep -q Type:; }
 disk0_cat() { debugfs -R "cat /$1" "$part" 2>/dev/null; }
-flag() { debugfs -R 'cat /stage0.true' "$part" 2>/dev/null; }
 
 # expect_os_on_disk0 [disk]: stage 1 boot files and install markers for that OS disk on disk 0.
 expect_os_on_disk0() {
@@ -293,6 +292,7 @@ stage1='Command line: BOOT_IMAGE=/disk[12]/stage1-vmlinuz'
 switched='switching root to stage 2'
 multi_user='Reached target .*Multi-User System'
 unreachable='cannot reach the metadata service, S3 or the registry: trying again in 10 seconds'
+s3_retry_limit='the metadata service, S3 or the registry was not reachable for 20 seconds'
 registry=10.0.2.2:$((9000 + n))  # its own port, so that SLOW and LIMIT are for this instance only
 
 # pair <name> [transition]: give this instance that pair of stage 1 and stage 2.
@@ -394,11 +394,16 @@ keep_disks() { sum0=$(sha256sum < "$dir/disk0") sum1=$(sha256sum < "$dir/disk1")
 same_disks() {
   [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] && [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "a disk changed: $1"
 }
-# keep_install_disks / unchanged_install_disks: disk 0 may change when stage 0 mounts it; disk 1 and empty boot areas must not.
+# The memory OS mounts disk 0 even on failure. Check its boot files and all of disk 1.
 keep_install_disks() { sum1=$(sha256sum < "$dir/disk1"); }
 unchanged_install_disks() {
   [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed: $1"
-  empty_boot_areas
+  if [ "${2:-}" = installed ]; then
+    expect_os_on_disk0 1
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB points at an OS: $1"
+  else
+    empty_boot_areas
+  fi
 }
 
 # The product image stays as it is. Only the test's copy of the GRUB file points at the fakes.
@@ -963,8 +968,19 @@ $built_in"
     refused "only a partition table"
     ;;
   17-unreachable)
+    retry_lines_at_least() {
+      local want=$1 n
+      for _ in $(seq 45); do
+        n=$(grep -c -- "$unreachable" "$log" || true)
+        [ "$n" -ge "$want" ] && return 0
+        kill -0 "$qemu" 2>/dev/null || fail "the guest stopped while S3 was down"
+        grep -q 'reboot: Restarting system' "$log" && fail "the memory OS rebooted while S3 was still down"
+        sleep 2
+      done
+      fail "wanted at least $want lines of '$unreachable', got $n"
+    }
     pair local
-    # S3 answers 503: stage 0 says so, tries again, and installs when S3 answers again.
+    # S3 answers 503: the memory OS says so, tries again, and installs when S3 answers again.
     touch "$switches/$id/S3-IS-DOWN"
     orders install
     boot
@@ -973,64 +989,84 @@ $built_in"
     installs
     in_order "$stage0" "StatusCode: 503" "$unreachable" "looking up" || fail "the log has no '$missing'"
     refuse "FAILED"
-    echo "PASS: S3 answers 503 in stage 0: it says so, tries again, and installs when S3 answers"
-    # S3 answers 503 in stage 1 for longer than the limit: it hands over to stage 0. Stage 0 finds S3
-    # answering, and boots stage 1 again.
+    echo "PASS: S3 answers 503 in the memory OS: it says so, tries again, and installs when S3 answers"
+    # S3 answers 503 in stage 1 for longer than the limit: it hands over to the memory OS with no GRUB
+    # marker and no note on disk 0.
     touch "$switches/$id/S3-IS-DOWN"
     boot
-    rebooted "$stage1" "StatusCode: 503" "$unreachable" "not reachable for 20 seconds" "handing over to stage 0: rebooting"
-    [ -z "$(flag)" ] || fail "the flag has a reason: $(flag)"
-    echo "PASS: S3 answers 503 in stage 1 for longer than the limit: it hands over to stage 0"
-    # Still down: stage 0 reboots after the limit and keeps the flag, so stage 0 runs again.
+    rebooted "$stage1" "StatusCode: 503" "$unreachable" "$s3_retry_limit" "handing over to stage 0: rebooting"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB still points at an OS after stage 1 gave up on S3"
+    ! disk0_has note || fail "stage 1 left /note on disk 0 after S3 was down"
+    echo "PASS: S3 answers 503 in stage 1 for longer than the limit: it hands over to the memory OS with no GRUB marker and no note"
+    # Still down: the memory OS keeps trying past the limit and does not reboot. Restore S3 while it runs,
+    # then it selects disk 1 and reboots.
     boot
-    rebooted "$stage0" "StatusCode: 503" "$unreachable" "not reachable for 20 seconds" "rebooting. /stage0.true stays"
-    on_disk0 stage0.true || fail "the flag is gone"
+    wait_log "$unreachable"
+    retry_lines_at_least 3
     rm "$switches/$id/S3-IS-DOWN"
-    boot
-    rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
+    rebooted "$stage0" "rebooting into stage 1 of disk1"
     refuse "FAILED"
-    echo "PASS: S3 answers 503 in stage 0 for longer than the limit: it reboots into stage 0, and boots stage 1 once S3 answers"
-    # The registry cannot be reached during an install: the same. Nothing listens on port 9. The CLI cannot
-    # tell if the images are there, so it does not refuse.
+    echo "PASS: S3 answers 503 in the memory OS for longer than the limit: it keeps trying, then boots stage 1 of disk 1 when S3 answers"
+    # The registry cannot be reached during an install. Nothing listens on port 9. The CLI cannot tell if the
+    # images are there, so it does not refuse the order.
     cli instance set "$id" --stage1-image 10.0.2.2:9/nothing --stage2-image 10.0.2.2:9/nothing
     orders install
-    hands_over "install is in S3"
+    keep_install_disks
+    hands_over
     boot
-    rebooted "$stage0" "looking up 10.0.2.2:9/nothing" "connection refused" "$unreachable" \
-      "looking up 10.0.2.2:9/nothing" "not reachable for 20 seconds" "rebooting. /stage0.true stays"
+    wait_log "looking up 10.0.2.2:9/nothing"
+    wait_log "$unreachable"
+    retry_lines_at_least 2
+    stop
+    in_order "looking up 10.0.2.2:9/nothing" "connection refused" "$unreachable" "looking up 10.0.2.2:9/nothing" ||
+      fail "the log has no '$missing' during the registry outage"
     refuse "FAILED"
     refuse "writing the stage 1 files"
-    [ -e "$s3/instances/$id/install" ] && on_disk0 stage0.true || fail "install or the flag is gone"
-    reports "stage 0 runs" "connection refused"
-    echo "PASS: the registry cannot be reached during an install: stage 0 writes nothing, tries again, then reboots into stage 0; install stays in S3"
+    unchanged_install_disks "the registry cannot be reached" installed
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+    [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3"
+    grep -q 'reboot: Restarting system' "$log" && fail "the memory OS rebooted during a registry outage"
+    reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes NEXTBOOT=disk1 "DISK1=$stage2_image" "connection refused"
+    echo "PASS: the registry cannot be reached during an install: the memory OS writes nothing, keeps trying, and leaves disk1/install and nextboot in S3"
     ;;
   18-broken-definition)
     pair local
     install_in_stage0
-    # A line without "=", as after an edit by hand. The definition is one of this case, because all cases
-    # share the bucket. A broken default does the same to every machine.
+    to_stage2
+    echo "PASS: with a valid definition, stage 1 boots the installed OS on disk 1"
     cli definition create case18 --transition switchroot
     cli instance set "$id" --definition case18
     echo "TRANSITION switchroot" > "$s3/definitions/case18/definition.env"
     broken="definitions/case18/definition.env line 1 is not KEY=value"
-    refuses "$broken" instance install "$id"
-    predicts stage0-fails
-    boot
-    rebooted "$stage1" "$broken" "handing over to stage 0 because the stage 1 script failed"
-    boot
-    stays "$broken"
-    echo "PASS: a mistake in a definition: the machine ends in stage 0, and the report names the file and the line"
-    echo "TRANSITION=switchroot" > "$s3/definitions/case18/definition.env"
-    # Stage 1 has left a reason in the flag, so stage 0 stays once more and says so.
-    orders reboot
-    boot
-    expect "$stage0" "stage 1 could not boot stage 2: the stage 1 script failed" "A reboot tries stage 1 again" "Reached target multi-user.target"
-    orders reboot
+    refuses "$broken" instance install "$id" --disk 1 --boot 1 --yes
     predicts stage2
     boot
-    rebooted "$stage0" "nothing is pending in S3: rebooting into stage 1"
+    expect "$stage1" "booting stage 2, $stage2_image, by switchroot" "$switched" "Welcome to .*$os" "$multi_user" "PROBE done"
+    refuse "$stage0"
+    check_probe "$os" net
+    echo "PASS: a broken definition does not stop stage 1 from booting the OS already on disk 1"
+    keep_install_disks
+    rm -f "$s3/instances/$id/boot/disk1"
+    touch "$s3/instances/$id/boot/disk0" "$s3/instances/$id/disk1/install" "$s3/instances/$id/disk1/nextboot"
+    hands_over
+    boot
+    stays "disk 1 cannot be installed: $broken"
+    unchanged_install_disks "broken definition with install pending" installed
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+    echo "PASS: a pending install with a broken definition: stage 1 hands over, the memory OS stays and wipes nothing"
+    echo "TRANSITION=switchroot" > "$s3/definitions/case18/definition.env"
+    orders boot --disk 1
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install is still in S3"
+    [ ! -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot is still in S3"
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
+    predicts stage2
+    boot
+    rebooted "$stage0" "rebooting into stage 1 of disk1"
+    refuse "installing"
     to_stage2
-    echo "PASS: the definition is repaired: after two reboots the machine is back in stage 2"
+    echo "PASS: the definition is repaired and the pending install is cancelled: the machine boots disk 1 again"
     ;;
   21-switch-refused)
     # Stage 1 only: rd.systemd.mask on the kernel command line hides the switch-root target, so isolate must fail.
