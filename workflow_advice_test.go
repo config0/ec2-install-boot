@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkflowAdviceDispatch(t *testing.T) {
@@ -101,6 +102,39 @@ func TestWorkflowAdviceDetachedDisk(t *testing.T) {
 	out := w.ok("workflow i-1", "disk 2: not attached", "workflow resume i-1")
 	if strings.Contains(out, "--disk 2") {
 		t.Fatalf("a settings file cannot make disk 2 available: %s", out)
+	}
+}
+
+func TestWorkflowAdviceRunsRequestedBootDisk1Uncertain(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "a", "b"), 2*time.Hour)
+	w.aged("instances/i-1/boot/disk1", "", time.Hour)
+	out := w.ok("workflow i-1", "uncertain", "last status is runs")
+	if strings.Contains(out, "the memory OS runs") {
+		t.Fatalf("must not assert memory OS runs when boot/disk1 makes the OS uncertain: %s", out)
+	}
+}
+
+func TestWorkflowAdviceStartsNewerBootMarkerUncertain(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
+	w.aged("instances/i-1/boot/disk1", "", time.Hour)
+	out := w.ok("workflow i-1", "uncertain", "last status is starts")
+	if strings.Contains(out, "disk1 runs") {
+		t.Fatalf("must not assert disk1 runs with a newer boot marker: %s", out)
+	}
+}
+
+func TestWorkflowAdviceStartsNewerDifferentBootMarkerUncertain(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
+	w.aged("instances/i-1/boot/disk2", "", time.Hour)
+	out := w.ok("workflow i-1", "uncertain", "last status is starts")
+	if strings.Contains(out, "disk1 runs") {
+		t.Fatalf("must not assert disk1 runs with a newer boot/disk2: %s", out)
 	}
 }
 

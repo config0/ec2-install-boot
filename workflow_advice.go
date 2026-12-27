@@ -24,7 +24,14 @@ func workflowAdviceCLI(ctx context.Context, c *call) error {
 	return nil
 }
 
-func workflowRunsDescription(op operatorView) string {
+func workflowRunsDescription(m machine, op operatorView) string {
+	run := operatorRunningOS(m)
+	if !run.Certain {
+		if op.statusWord == "" {
+			return "what runs is not known yet (status is missing or unreadable)"
+		}
+		return "current OS is uncertain; " + workflowLastStatusReport(op)
+	}
 	switch op.statusWord {
 	case stays:
 		if op.hold {
@@ -40,6 +47,26 @@ func workflowRunsDescription(op operatorView) string {
 		return fmt.Sprintf("%s runs (%s)", op.currentBoot, op.runningImageLabel())
 	default:
 		return "what runs is not known yet (status is missing or unreadable)"
+	}
+}
+
+func workflowLastStatusReport(op operatorView) string {
+	switch op.statusWord {
+	case stays:
+		return fmt.Sprintf("last status is stays with BOOT=%s", op.currentBoot)
+	case runs:
+		if op.disk1Install || op.disk2Install {
+			return fmt.Sprintf("last status is runs with BOOT=%s (install was pending)", op.currentBoot)
+		}
+		return fmt.Sprintf("last status is runs with BOOT=%s", op.currentBoot)
+	case starts:
+		label := op.runningImageLabel()
+		if label != "" && label != diskImageUnknown {
+			return fmt.Sprintf("last status is starts with BOOT=%s (%s)", op.currentBoot, label)
+		}
+		return fmt.Sprintf("last status is starts with BOOT=%s", op.currentBoot)
+	default:
+		return "last status is missing or unreadable"
 	}
 }
 
@@ -71,7 +98,7 @@ func workflowDiskSummary(disk int, image string, attached bool) string {
 
 func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView) {
 	if m.state == "running" {
-		c.say("%s: %s", m.label(), workflowRunsDescription(op))
+		c.say("%s: %s", m.label(), workflowRunsDescription(m, op))
 	} else {
 		c.say("%s: EC2 state is %s", m.label(), m.state)
 	}
