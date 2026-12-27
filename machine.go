@@ -587,7 +587,16 @@ func operatorRunningOS(m machine) runningOSEvidence {
 		}
 		return runningOSEvidence{Disk: 0, Certain: true}
 	}
-	if w == runs || w == stays {
+	if w == stays {
+		return runningOSEvidence{Disk: 0, Certain: true}
+	}
+	if w == runs {
+		if _, ok := m.files[bootDisk1]; ok {
+			return runningOSEvidence{}
+		}
+		if _, ok := m.files[bootDisk2]; ok {
+			return runningOSEvidence{}
+		}
 		return runningOSEvidence{Disk: 0, Certain: true}
 	}
 	if w == starts && m.status.boot == "disk1" {

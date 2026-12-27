@@ -1623,6 +1623,20 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	}
 }
 
+func TestOperatorStaleBootDiskRunsDisk0Uncertain(t *testing.T) {
+	w := newWorld(t)
+	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", w.two, ""), 2*time.Hour)
+	w.aged("instances/i-1/boot/disk1", "", 3*time.Hour)
+
+	w.refused("instance install i-1 --disk 1", "may run now", "--yes")
+
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.refused("workflow deploy i-1", "pick a disk")
+	w.refused("workflow deploy i-1 --disk 1", "may run now", "--yes")
+	w.refused("workflow deploy i-1 --yes", "pick a disk")
+}
+
 func TestInstanceInstall(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
