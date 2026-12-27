@@ -611,6 +611,8 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
   instance reboot ID... [--yes]
   instance forget ID...
       Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.
+  workflow ID
+      What runs now, what is on each disk, and the workflow commands that make sense now.
   workflow setup ID [--definition NAME] [--yes] [--no-wait]
       Install on every attached OS disk and boot disk 1.
   workflow boot ID --disk 0|1|2 [--yes] [--no-wait]

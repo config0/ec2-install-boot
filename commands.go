@@ -58,6 +58,7 @@ func init() {
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
 		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
+		{"workflow", "ID", "What runs now, what is on each disk, and the workflow commands that make sense now.", "", workflowAdviceCLI, nil},
 		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes workflow-definition no-wait", workflowCLI("setup"), nil},
 		{"workflow boot", "ID --disk 0|1|2 [--yes] [--no-wait]", "Boot the selected disk and cancel any pending install.", "yes disk no-wait", workflowCLI("boot"), nil},
 		{"workflow deploy", "ID [--disk 1|2] [--definition NAME] [--boot 1|2] [--yes] [--no-wait]",

@@ -18,6 +18,10 @@ func (c *call) workflowCLI(ctx context.Context, action string) error {
 	id := c.args[0]
 	if c.workflowNoWait {
 		c.say("Follow with ec2-install-boot workflow watch %s --bucket %s", id, c.bucket.name)
+		if plan.Repair {
+			c.say("After watch succeeds:")
+			sayWorkflowRepairFollowUp(c, id)
+		}
 		return nil
 	}
 	watchCtx := &workflowWatchContext{
@@ -25,5 +29,11 @@ func (c *call) workflowCLI(ctx context.Context, action string) error {
 		GoalDisk:  plan.ExpectedGoalDisk,
 		Repair:    plan.Repair,
 	}
-	return c.waitWorkflowWatch(ctx, id, watchCtx)
+	if err := c.waitWorkflowWatch(ctx, id, watchCtx); err != nil {
+		return err
+	}
+	if plan.Repair {
+		sayWorkflowRepairFollowUp(c, id)
+	}
+	return nil
 }
