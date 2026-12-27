@@ -5,20 +5,44 @@ work=/run/ec2-install-boot
 # stopping: the machine goes down, because a script or the operator rebooted it.
 stopping() { [ "$(systemctl is-system-running)" = stopping ]; }
 
+# True when the install snapshot at boot is stale: S3 moved to hold, another boot, or a new request.
+memory_install_request_superseded_at_exit() {
+  local hold d1 d2 original_at
+  [ -n "${state:-}" ] || return 1
+  hold=$(value HOLD)
+  d1=$(value DISK1_INSTALL)
+  d2=$(value DISK2_INSTALL)
+  [ "$hold" = yes ] && return 1
+  [ "$d1" != yes ] && [ "$d2" != yes ] && return 1
+  original_at=$(value REQUEST_AT)
+  local state
+  state=$(ec2-install-boot self show) || return 1
+  if [ "$(value HOLD)" = yes ] ||
+     [ "$(value BOOT)" != disk0 ] ||
+     [ "$(value REQUEST_AT)" != "$original_at" ]; then
+    return 0
+  fi
+  return 1
+}
+
 on_exit() {
   local rc=$?
   if [ "$memory_disk0_mounted" = yes ]; then
     umount -q "$root" 2>/dev/null || true
   fi
   if [ "$rc" != 75 ] && ! stopping; then
-    [ "$rc" = 0 ] || say "FAILED, staying in the memory OS. The reason is above."
-    memory_status stays
+    if ! memory_install_request_superseded_at_exit; then
+      [ "$rc" = 0 ] || say "FAILED, staying in the memory OS. The reason is above."
+      memory_status stays
+    fi
   fi
   if [ "$rc" = 75 ] && [ "$memory_disk0_mounted" = yes ] && [ ! -f "$work/runs-retry-published" ]; then
-    memory_ensure_runs_since
-    memory_export_runs_since
-    boot_status runs disk0 "$work/runs-retry-published"
-    unset EIB_RUNS_SINCE
+    if ! memory_install_request_superseded_at_exit; then
+      memory_ensure_runs_since
+      memory_export_runs_since
+      boot_status runs disk0 "$work/runs-retry-published"
+      unset EIB_RUNS_SINCE
+    fi
   fi
   if [ "$memory_disk0_mounted" = yes ]; then
     umount "$disk0" || say "cannot unmount disk 0"

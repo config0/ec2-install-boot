@@ -29,7 +29,13 @@ mount() {
 }
 
 runs_since_calls=()
+fresh_show=
 ec2-install-boot() {
+  if [[ $1 = self && $2 = show ]]; then
+    [ -n "$fresh_show" ] || die "unexpected self show without fresh_show stub"
+    printf '%s\n' "$fresh_show"
+    return 0
+  fi
   [[ $1 = self && $2 = status ]] || die "unexpected command $*"
   shift 2
   status_calls+=("$*")
@@ -79,6 +85,7 @@ reset_run() {
   mkdir -p "$disk0"
   : > "$work/log"
   rm -f "$work/runs-published" "$work/runs-retry-published" "$work/runs-since" "$work/disk2-since" "$work/runs-since-log" "$work/status-calls"
+  fresh_show=
   base_state
 }
 
@@ -91,6 +98,24 @@ exit75() {
     trap 'on_exit' EXIT
     exit 75
   ) || [ $? = 75 ]
+}
+
+# exit_trap: real on_exit with the original self show left in $state.
+exit_trap() {
+  local rc=$1
+  (
+    trap 'on_exit' EXIT
+    exit "$rc"
+  ) || [ $? = "$rc" ]
+}
+
+superseded_fresh_show() {
+  fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk1\nPROBLEM=\nNEXTBOOT=\n'
+  fresh_show+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
+  fresh_show+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
+  fresh_show+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
+  fresh_show+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
+  fresh_show+=$'REQUEST_AT=absent\n'
 }
 
 retry_status_calls() { wc -l < "$work/status-calls"; }
@@ -316,6 +341,33 @@ status_rc=0
 expect_rc publish_flag_succeeds 0 memory_publish_runs_flag "$work/runs-published"
 expect_rc publish_flag_touched 0 test -f "$work/runs-published"
 expect_rc publish_flag_disk2_since 0 test "$(tail -n 1 "$work/runs-since-log")" = "$(<"$work/disk2-since")"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-1'
+superseded_fresh_show
+memory_mount_disk0
+: >"$work/status-calls"
+exit_trap 0
+expect_rc supersede_exit0_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'orig-at-2'
+superseded_fresh_show
+memory_mount_disk0
+: >"$work/status-calls"
+exit_trap 1
+expect_rc supersede_exit1_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state REQUEST_AT 'finished-at'
+fresh_show=${state//DISK1_INSTALL=yes/DISK1_INSTALL=no}
+memory_mount_disk0
+: >"$work/status-calls"
+exit_trap 0
+expect_rc completed_install_still_stays 0 grep -q '^stays ' "$work/status-calls"
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]
