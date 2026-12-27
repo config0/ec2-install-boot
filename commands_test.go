@@ -1327,6 +1327,33 @@ func withInstanceRole(t *testing.T) {
 	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
 }
 
+// If the new boot marker cannot be written, empty boot/ still requests the memory OS.
+func TestSelfBootFailedPutAfterInstall(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:PutObject instances/i-1/boot/disk2" {
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	w.fails("self boot disk2", "AccessDenied")
+	w.has("instances/i-1/boot/disk0", false)
+	w.has("instances/i-1/boot/disk2", false)
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := self.listRequestNames(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bootRequestFromNames(names); got != (bootRequest{boot: "disk0"}) {
+		t.Fatalf("after failed boot write: %+v", got)
+	}
+}
+
 func TestSelfBoot(t *testing.T) {
 	w := newWorld(t)
 	withInstanceRole(t)

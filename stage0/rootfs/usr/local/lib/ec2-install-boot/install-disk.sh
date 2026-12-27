@@ -116,3 +116,25 @@ finish_install() {
   sync -f "$disk0" || die "cannot sync $dir/image"
   say "finished install on $diskN: $stage2_image"
 }
+
+# complete_install_request <diskN>: after one disk's install succeeded (section 7).
+complete_install_request() {
+  local diskN=$1 id next
+  check_install_disk "$diskN"
+  id=$(value INSTANCE_ID)
+  [ -n "$id" ] || die "INSTANCE_ID is missing"
+  # The first install of a pair leaves nextboot for the second one.
+  if [ "$diskN" = disk1 ] && disk_install_requested disk2; then
+    next=
+  else
+    next=$(value NEXTBOOT)
+  fi
+  if [ -n "$next" ]; then
+    check_install_disk "$next"
+    ec2-install-boot self delete "instances/$id/$next/nextboot" || exit $?
+  fi
+  ec2-install-boot self delete "instances/$id/$diskN/install" || exit $?
+  if [ -n "$next" ]; then
+    ec2-install-boot self boot "$next" || exit $?
+  fi
+}
