@@ -55,7 +55,7 @@ func workflowActionTyped(verb, id string, body workflowBody) string {
 	return s + " --no-wait"
 }
 
-func applyWorkflowActionFlags(c *call, verb string, body workflowBody) error {
+func validateWorkflowAction(verb string, body workflowBody) error {
 	if body.Boot != "" && !workflowTakesBoot[verb] {
 		return errors.New("boot is only for deploy")
 	}
@@ -76,6 +76,10 @@ func applyWorkflowActionFlags(c *call, verb string, body workflowBody) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func applyWorkflowActionSetters(c *call, verb string, body workflowBody) error {
 	switch verb {
 	case "boot":
 		if err := c.setOperatorBootDisk(body.Disk); err != nil {
@@ -111,16 +115,20 @@ func runWorkflowVerb(ctx context.Context, a *account, id, verb string, body work
 	if err := validIDs([]string{id}); err != nil {
 		return "", err
 	}
-	if err := applyWorkflowActionFlags(&call{}, verb, body); err != nil {
+	if err := validateWorkflowAction(verb, body); err != nil {
 		return "", err
 	}
-	return commandRun(ctx, a, fn, func(c *call) {
+	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
+		if err := applyWorkflowActionSetters(c, verb, body); err != nil {
+			return err
+		}
+		return fn(ctx, c)
+	}, func(c *call) {
 		c.args = []string{id}
 		c.yes = body.Yes
 		c.definition = body.Definition
 		c.workflowNoWait = true
 		c.typed = workflowActionTyped(verb, id, body)
-		_ = applyWorkflowActionFlags(c, verb, body)
 	})
 }
 
@@ -128,25 +136,11 @@ func runWorkflowWatch(ctx context.Context, a *account, id string) (int, string, 
 	if err := validIDs([]string{id}); err != nil {
 		return 0, "", err
 	}
-	out, _, err := runCall(ctx, a, func(ctx context.Context, c *call) error {
-		r, pollErr := c.pollWorkflowWatch(ctx, id, nil, true)
-		if pollErr != nil {
-			return workflowWatchExit{code: 2, err: pollErr}
-		}
-		switch r.Verdict {
-		case workflowWatchDone:
-			return workflowWatchExit{code: 0}
-		case workflowWatchFailed:
-			return workflowWatchExit{code: 1}
-		case workflowWatchPending:
-			return workflowWatchExit{code: 3}
-		default:
-			return fmt.Errorf("workflow watch: unknown verdict %d", r.Verdict)
-		}
-	}, func(c *call) {
+	out, err := commandRun(ctx, a, workflowWatchCLI, func(c *call) {
 		c.args = []string{id}
+		c.workflowOnce = true
 		c.typed = "ec2-install-boot workflow watch " + id + " --once"
-	}, false)
+	})
 	out = strings.TrimRight(out, "\n")
 	if err == nil {
 		return 0, out, nil

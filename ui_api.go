@@ -102,8 +102,8 @@ func decodeBody(r *http.Request, v any) error {
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		data = []byte("{}")
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("bad JSON: null body")
 	}
 	return decodeStrictJSON(data, v)
 }
@@ -178,6 +178,9 @@ var instanceVerbs = map[string]func(context.Context, *call) error{
 // takesReboot are the actions whose command has the flag --reboot.
 var takesReboot = map[string]bool{"install": true, "boot": true, "hold": true, "clear-hold": true}
 
+// instanceTakesYes are the actions whose command has the flag --yes.
+var instanceTakesYes = map[string]bool{"install": true, "boot": true, "hold": true, "clear-hold": true, "reboot": true}
+
 // instanceNeedsDisk are the actions that require a disk in the JSON body.
 var instanceNeedsDisk = map[string]bool{"install": true, "boot": true}
 
@@ -195,14 +198,11 @@ func validKeys(given map[string]string, instance bool) error {
 }
 
 func normalizeInstanceIDs(ids []string) ([]string, error) {
-	if len(ids) == 0 {
-		return nil, errors.New("ids is required")
+	if err := validIDs(ids); err != nil {
+		return nil, err
 	}
 	var out []string
 	for _, id := range ids {
-		if !validID.MatchString(id) {
-			return nil, fmt.Errorf("%q is not a valid instance id", id)
-		}
 		if !slices.Contains(out, id) {
 			out = append(out, id)
 		}
@@ -224,12 +224,18 @@ func instanceActionTyped(verb string, ids []string, body instanceBody) string {
 	return s
 }
 
-func applyInstanceActionFlags(c *call, verb string, body instanceBody) error {
+func validateInstanceAction(verb string, body instanceBody) error {
 	if body.Boot != "" && verb != "install" {
 		return errors.New("boot is only for install")
 	}
 	if body.Disk != "" && !instanceNeedsDisk[verb] {
 		return errors.New("disk is only for install and boot")
+	}
+	if body.Reboot && !takesReboot[verb] && verb != "reboot" {
+		return errors.New("reboot is not allowed for this action")
+	}
+	if body.Yes && !instanceTakesYes[verb] {
+		return errors.New("yes is not allowed for this action")
 	}
 	if instanceNeedsDisk[verb] && body.Disk == "" {
 		switch verb {
@@ -239,6 +245,10 @@ func applyInstanceActionFlags(c *call, verb string, body instanceBody) error {
 			return fmt.Errorf("instance boot needs --disk 0, 1 or 2")
 		}
 	}
+	return nil
+}
+
+func applyInstanceActionSetters(c *call, verb string, body instanceBody) error {
 	switch verb {
 	case "install":
 		if err := c.setInstallDisk(body.Disk); err != nil {
@@ -266,15 +276,19 @@ func runInstanceVerb(ctx context.Context, a *account, verb string, body instance
 	if err != nil {
 		return "", err
 	}
-	if err := applyInstanceActionFlags(&call{}, verb, body); err != nil {
+	if err := validateInstanceAction(verb, body); err != nil {
 		return "", err
 	}
-	return commandRun(ctx, a, fn, func(c *call) {
+	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
+		if err := applyInstanceActionSetters(c, verb, body); err != nil {
+			return err
+		}
+		return fn(ctx, c)
+	}, func(c *call) {
 		c.args = ids
 		c.reboot = body.Reboot
 		c.yes = body.Yes
 		c.typed = instanceActionTyped(verb, ids, body)
-		_ = applyInstanceActionFlags(c, verb, body)
 	})
 }
 
@@ -296,17 +310,18 @@ func runInstanceSet(ctx context.Context, a *account, body instanceSetBody) (stri
 	if disk == "" {
 		disk = "1"
 	}
-	if err := (&call{}).setSettingsDisk(disk); err != nil {
-		return "", err
-	}
-	return commandRun(ctx, a, instanceSet, func(c *call) {
+	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
+		if err := c.setSettingsDisk(disk); err != nil {
+			return err
+		}
+		return instanceSet(ctx, c)
+	}, func(c *call) {
 		c.args = ids
 		c.given = body.Keys
 		c.typed = "ec2-install-boot instance set " + strings.Join(ids, " ")
 		if body.Disk != "" {
 			c.typed += " --disk " + disk
 		}
-		_ = c.setSettingsDisk(disk)
 	})
 }
 
