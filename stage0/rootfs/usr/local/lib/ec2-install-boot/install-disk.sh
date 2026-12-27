@@ -138,3 +138,22 @@ complete_install_request() {
     ec2-install-boot self boot "$next" || exit $?
   fi
 }
+
+# install_builtin <diskN>: one disk through write_disk_stage1, install_os and finish_install.
+# The caller runs begin_install first. No S3 writes and no reboot.
+install_builtin() {
+  local target=$1 disk_dev n label stage2 transition kernel_opts stage1
+  check_install_disk "$target"
+  disk_install_requested "$target" || die "built-in install is not requested for $target"
+  disk_dev=${install_device[$target]:-}
+  [ -n "$disk_dev" ] || die "built-in install on $target has no device from preflight"
+  n=${target#disk}
+  label=DISK$n
+  stage1=$(disk_setting "$target" STAGE1_IMAGE)
+  stage2=$(disk_setting "$target" STAGE2_IMAGE)
+  transition=$(disk_setting "$target" TRANSITION)
+  kernel_opts=$(disk_setting "$target" KERNEL_OPTIONS)
+  write_disk_stage1 "$target" "$stage1"
+  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d"
+  finish_install "$target" "$stage2" "$transition" "$kernel_opts"
+}

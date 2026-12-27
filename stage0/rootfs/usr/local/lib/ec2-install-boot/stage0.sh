@@ -171,17 +171,17 @@ write_stage1() {
   say "wrote the stage 1 files of $1 to disk 0:$(du -h $disk0/stage1-* | awk '{printf " %s %s", $2, $1}')"
 }
 
-# format <disk>: wipe disk 1 and mount a new filesystem on $root.
+# format <disk> <label>: wipe the disk and mount a new filesystem on $root.
 # The two ext4 features are left out so that older target systems can check and mount the disk.
 format() {
-  wipefs -qa "$1" && mkfs.ext4 -qF -L TARGET_ROOT -O ^orphan_file,^metadata_csum_seed "$1" &&
+  wipefs -qa "$1" && mkfs.ext4 -qF -L "$2" -O ^orphan_file,^metadata_csum_seed "$1" &&
     mkdir -p $root && mount "$1" $root
 }
 
-install_os() {  # install_os <image> <disk> <transition>
-  local image=$1 disk=$2 transition=$3 data
-  say "installing $image on $disk"
-  unpack "$image" "disk 1 ($disk)" "format $disk" $root
+install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage2_d>
+  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 data
+  say "installing $image on $disk (disk $disk_n)"
+  unpack "$image" "disk $disk_n ($disk)" "format $disk $label" $root
   check_init "$image"
   if [ "$transition" = kexec ] && ! find_kernel > /dev/null; then
     die "$image cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
@@ -190,7 +190,7 @@ install_os() {  # install_os <image> <disk> <transition>
   # What an OCI image lacks. Docker leaves hosts and resolv.conf empty. An empty resolv.conf stops
   # systemd-resolved and NetworkManager from making their own. An empty machine-id is filled at boot.
   mkdir -p $root/{dev,etc,proc,run,sys,tmp}
-  grep -qs TARGET_ROOT $root/etc/fstab || echo 'LABEL=TARGET_ROOT / ext4 defaults 0 1' >> $root/etc/fstab
+  grep -qsE "^[[:blank:]]*LABEL=$label[[:blank:]]+/[[:blank:]]" $root/etc/fstab || echo "LABEL=$label / ext4 defaults 0 1" >> $root/etc/fstab
   # A filesystem labelled PERSISTENT is mounted on /data. It is never formatted or changed here.
   if data=$(blkid -L PERSISTENT); then
     grep -qs PERSISTENT $root/etc/fstab ||
@@ -205,13 +205,13 @@ install_os() {  # install_os <image> <disk> <transition>
   # The directory holds the scripts of STAGE2_SCRIPTS and nothing else. Only the files: the image runs them.
   rm -rf $root/etc/ec2-install-boot/stage2.d
   mkdir -p $root/etc/ec2-install-boot
-  cp -r $work/stage2.d $root/etc/ec2-install-boot/
+  cp -r "$stage2_d" $root/etc/ec2-install-boot/stage2.d
   sync -f $root
-  # Written last: stage 1 boots stage 2 only from a disk 1 that has it.
+  # Stage 1 requires the installed image name on the selected OS volume.
   echo "$image" > $root/etc/ec2-install-boot.installed
   sync -f $root
   umount $root
-  say "installed $image on $disk"
+  say "installed $image on $disk (disk $disk_n)"
 }
 
 install() {
@@ -230,7 +230,7 @@ install() {
   mkdir -p $disk0
   mount LABEL=BOOT_CTRL $disk0
   write_stage1 "$stage1_image"
-  install_os "$stage2_image" "$disk" "$(value TRANSITION)"
+  install_os "$stage2_image" "$disk" "$(value TRANSITION)" TARGET_ROOT 1 "$work/stage2.d"
   ec2-install-boot self delete "instances/$(value INSTANCE_ID)/install"
   say "deleted install in S3"
   leave "both stages are installed"
