@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func emptyDiskBlock(n int, install bool) string {
@@ -18,6 +19,27 @@ func emptyDiskBlock(n int, install bool) string {
 		s += prefix + key + "=\n"
 	}
 	return s
+}
+
+// wantBodyInstallSettingsReadRace is section 9 self show when install markers or boot/disk0 moved
+// during a settings read. requestAt must come from bootDisk0RequestAt on a listing, not from output.
+func wantBodyInstallSettingsReadRace(requestAt string) string {
+	return "HOLD=no\n" +
+		"BOOT=disk0\n" +
+		"PROBLEM=the install request changed while settings were read\n" +
+		"NEXTBOOT=\n" +
+		emptyDiskBlock(1, false) +
+		emptyDiskBlock(2, false) +
+		"REQUEST_AT=" + requestAt + "\n"
+}
+
+func twoDiskSelfShowBody(t *testing.T, out string) string {
+	t.Helper()
+	const prefix = "INSTANCE_ID=i-1\n"
+	if !strings.HasPrefix(out, prefix) {
+		t.Fatalf("want INSTANCE_ID=i-1 header, got:\n%s", out)
+	}
+	return strings.TrimPrefix(out, prefix)
 }
 
 func TestFormatTwoDiskSelfShowHold(t *testing.T) {
@@ -266,6 +288,11 @@ func TestTwoDiskSelfShowInstallRollbackDuringDefinitionRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	entries, err := self.listRequestEntries(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAt := bootDisk0RequestAt("i-1", entries)
 	w.Fail = func(call string) (int, string) {
 		if call == "s3:GetObject definitions/default/definition.env" {
 			_ = os.Remove(filepath.Join(w.Dir, "instances/i-1/disk1/install"))
@@ -276,22 +303,57 @@ func TestTwoDiskSelfShowInstallRollbackDuringDefinitionRead(t *testing.T) {
 	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
 		t.Fatal(err)
 	}
-	out := buf.String()
-	const prefix = "INSTANCE_ID=i-1\n"
-	if !strings.HasPrefix(out, prefix) {
-		t.Fatalf("want INSTANCE_ID=i-1 header, got:\n%s", out)
+	body := twoDiskSelfShowBody(t, buf.String())
+	if want := wantBodyInstallSettingsReadRace(wantAt); body != want {
+		t.Fatalf("got body\n%s\nwant\n%s", body, want)
 	}
-	body := strings.TrimPrefix(out, prefix)
-	requestAt := ""
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(line, "REQUEST_AT=") {
-			requestAt = strings.TrimPrefix(line, "REQUEST_AT=")
-			break
+}
+
+func TestTwoDiskSelfShowInstallRaceBootDisk0BodyDuringDefinitionRead(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	when := time.Date(2026, 6, 15, 10, 30, 0, 0, time.UTC)
+	bootKey := "instances/i-1/boot/disk0"
+	w.write(bootKey, "")
+	if err := os.Chtimes(filepath.Join(w.Dir, bootKey), when, when); err != nil {
+		t.Fatal(err)
+	}
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\nKERNEL_OPTIONS=still\n")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := self.listRequestEntries(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialAt := bootDisk0RequestAt("i-1", entries)
+	const replacedBody = "unique-boot-disk0-body-for-race\n"
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject definitions/default/definition.env" {
+			w.write(bootKey, replacedBody)
+			if err := os.Chtimes(filepath.Join(w.Dir, bootKey), when, when); err != nil {
+				w.t.Fatal(err)
+			}
 		}
+		return 0, ""
 	}
-	wantBody := formatTwoDiskSelfShow(failClosedAfterInstallChange(), bootSettings{}, requestAt)
-	if body != wantBody {
-		t.Fatalf("got body\n%s\nwant\n%s", body, wantBody)
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = self.listRequestEntries(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAt := bootDisk0RequestAt("i-1", entries)
+	if wantAt == initialAt || wantAt == "absent" {
+		t.Fatalf("boot/disk0 identity must change: had %q now %q", initialAt, wantAt)
+	}
+	body := twoDiskSelfShowBody(t, buf.String())
+	if want := wantBodyInstallSettingsReadRace(wantAt); body != want {
+		t.Fatalf("got body\n%s\nwant\n%s", body, want)
 	}
 }
 
