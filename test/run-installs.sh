@@ -19,7 +19,6 @@ trap cleanup EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
 sleep() { :; }
-export EIB_COMPLETION_RETRY_SLEEP=0
 value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 s3_fail_at=
@@ -582,7 +581,7 @@ reset_fixture
 set_requested disk1
 enable_s3_stub
 s3_fail_at="self delete instances/i-test/disk1/install"
-EIB_COMPLETION_RETRY_SLEEP=0 run_installs
+run_installs
 if [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ] &&
   [ "$(grep -c '^install_builtin disk1$' "$work/calls-log")" = 1 ] &&
   grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&

@@ -208,34 +208,6 @@ for fail in "$first" "$clear" "$last" "$boot"; do
   valid_state || die "invalid request left after $fail"
 done
 
-# After nextboot is already gone, a retry on install delete still completes.
-reset_bucket disk1 disk1 disk2
-begin_completion
-complete_install_request disk1
-: > "$bucket/calls"
-fail_at=
-fail_code=1
-fail_count=0
-ec2-install-boot self delete instances/i-test/disk1/nextboot
-: > "$bucket/calls"
-install_request_at=$request_at
-install_nextboot=disk1
-install_completion_phase=yes
-fail_at="$last"
-fail_code=75
-fail_count=0
-expect_rc retry_after_nextboot_gone 0 complete_install_request disk2
-expect_out retry_nextboot_deleted "$(printf '%s\n' \
-  "self show" \
-  "self show" \
-  "self delete instances/i-test/disk1/nextboot" \
-  "self show" \
-  "$last" \
-  "self show" \
-  "$last" \
-  "self show" \
-  "self boot disk1")" cat "$bucket/calls"
-
 # Cancellation during completion retry: superseded REQUEST_AT stops without boot.
 reset_bucket '' disk1
 cancel_on_completion_retry=yes

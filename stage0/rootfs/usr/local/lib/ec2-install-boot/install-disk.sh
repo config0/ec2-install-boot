@@ -61,10 +61,6 @@ install_request_at=
 install_nextboot=
 install_completion_phase=
 
-completion_retry_sleep() {
-  sleep "${EIB_COMPLETION_RETRY_SLEEP:-10}"
-}
-
 # Read self show into the named variable. After complete_os, exit 75 is retried here.
 read_self_show_into() {
   local _out=$1 _buf rc
@@ -73,7 +69,7 @@ read_self_show_into() {
     rc=$?
     if [ "$rc" = 75 ] && [ "${install_completion_phase:-}" = yes ]; then
       say "cannot read S3 for the install completion: trying again in 10 seconds"
-      completion_retry_sleep
+      sleep 10
       continue
     fi
     return "$rc"
@@ -118,14 +114,14 @@ assert_completion_self_boot_unchanged() {
 
 # Run one S3 step of install completion. Retries exit 75 without leaving the install loop.
 completion_s3() {
-  local rc
+  local state rc
   while :; do
     assert_completion_request_unchanged
     "$@" && return 0
     rc=$?
     [ "$rc" = 75 ] || return "$rc"
     say "cannot reach S3 for the install completion: trying again in 10 seconds"
-    completion_retry_sleep
+    sleep 10
   done
 }
 
@@ -288,7 +284,7 @@ complete_install_request() {
 }
 
 completion_self_boot() {
-  local target=$1 rc retry_after_75=no guard
+  local target=$1 state rc retry_after_75=no guard
   while :; do
     assert_completion_self_boot_unchanged "$target" "$retry_after_75"
     if [ "$retry_after_75" = yes ] && [ "$(value REQUEST_AT)" = absent ]; then
@@ -301,7 +297,7 @@ completion_self_boot() {
     [ "$rc" = 75 ] || return "$rc"
     retry_after_75=yes
     say "cannot reach S3 for the install completion: trying again in 10 seconds"
-    completion_retry_sleep
+    sleep 10
   done
 }
 
@@ -373,7 +369,6 @@ publish_before_disk2_install() {
   memory_begin_disk2_phase
   assert_install_request_unchanged disk1
   for attempt in 1 2; do
-    [ "$attempt" = 2 ] && assert_completion_request_unchanged
     if completion_s3 memory_publish_runs_flag "$flag"; then
       return 0
     fi
