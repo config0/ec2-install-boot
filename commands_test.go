@@ -267,13 +267,13 @@ func TestDefinition(t *testing.T) {
 	w.refused("definition show db", "does not exist")
 
 	// i-1 uses web only because of its tag. Without web it would use the default, and install that.
-	w.refused("definition delete web", "in use by i-1")
+	w.refused("definition delete web", "in use by i-1 (disk 1)", "instance set i-1 --disk 1 --definition OTHER")
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
 	w.ok("instance set i-1 --definition db")
 	w.ok("definition delete web", "web: deleted")
 	w.has(web, false)
 	w.refused("definition delete web", "does not exist")
-	w.refused("definition delete default", "in use by i-1")
+	w.refused("definition delete default", "in use by i-1", "definitions/default/definition.env is read for keys")
 
 	// Two operators at the same time: the second one is told, and the first change stays.
 	first := "TRANSITION=switchroot\n"
@@ -1553,7 +1553,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 		t.Errorf("disk 2 only db --ids:\n%s", got)
 	}
 	w.ok("instance list --definition web", "i-1", "i-a3")
-	w.refused("definition delete db", "in use by i-a2")
+	w.refused("definition delete db", "in use by i-a2 (disk 2)", "instance set i-a2 --disk 2 --definition OTHER")
 
 	w.write("instances/i-a2/disk2/definition.env", "DEFINITION=web\n")
 	w.ok("definition delete db", "db: deleted")
@@ -1561,7 +1561,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.Instances["i-a4"] = fakeaws.New("web")
 	w.Instances["i-a4"].Volumes = append(w.Instances["i-a4"].Volumes, "/dev/sdc")
 	w.write("instances/i-a4/disk2/definition.env", "DEFINITION=onlyd2\n")
-	w.refused("definition delete onlyd2", "in use by i-a4")
+	w.refused("definition delete onlyd2", "in use by i-a4 (disk 2)", "instance set i-a4 --disk 2 --definition OTHER")
 	w.write("instances/i-a4/disk2/definition.env", "DEFINITION=web\n")
 	w.ok("definition delete onlyd2", "onlyd2: deleted")
 
@@ -1571,7 +1571,8 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 			t.Errorf("instance list --definition web --ids missing %s:\n%s", id, ids)
 		}
 	}
-	w.refused("definition delete web", "i-a3")
+	w.refused("definition delete web", "i-a3 (disk 1, disk 2)",
+		"instance set i-a3 --disk 1 --definition OTHER", "instance set i-a3 --disk 2 --definition OTHER")
 
 	w.Instances["i-a6"] = fakeaws.New("web")
 	w.Instances["i-a6"].Volumes = append(w.Instances["i-a6"].Volumes, "/dev/sdf")
@@ -1589,15 +1590,17 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	if !strings.Contains(got, "i-b1") || strings.Count(got, "i-b1\n") != 1 {
 		t.Errorf("malformed disk1, disk2 db --ids must list i-b1 once:\n%s", got)
 	}
-	w.refused("definition delete db", "i-b1")
+	w.refused("definition delete db", "in use by i-b1 (disk 1 broken, disk 2)",
+		"instances/i-b1/disk1/definition.env", "Fix", "instance set i-b1 --disk 2 --definition OTHER")
 
 	// Participating disk 2 with a malformed file blocks delete like a broken disk 1.
 	w.Instances["i-b2"] = fakeaws.New("web")
 	w.Instances["i-b2"].Volumes = append(w.Instances["i-b2"].Volumes, "/dev/sdc")
 	w.write("instances/i-b2/disk2/definition.env", "broken\n")
-	w.refused("definition delete web", "i-b2")
+	w.refused("definition delete web", "i-b2 (disk 1, disk 2 broken)",
+		"instance set i-b2 --disk 1 --definition OTHER", "instances/i-b2/disk2/definition.env", "Fix")
 	w.write("definitions/extra/definition.env", "TRANSITION=kexec\n")
-	w.refused("definition delete extra", "i-b2")
+	w.refused("definition delete extra", "i-b2 (disk 2 broken)", "instances/i-b2/disk2/definition.env", "Fix")
 
 	// Disk 1 overrides group; disk 2 inherits group only once the volume is attached.
 	w.Instances["i-b3"] = fakeaws.New("web")
@@ -1621,6 +1624,14 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b4") || strings.Count(got, "i-b4\n") != 1 {
 		t.Errorf("malformed disk2, disk1 web --ids must list i-b4 once:\n%s", got)
 	}
+
+	w.write("definitions/twin/definition.env", "TRANSITION=kexec\n")
+	w.Instances["i-c0"] = fakeaws.New("web")
+	w.Instances["i-c0"].Volumes = append(w.Instances["i-c0"].Volumes, "/dev/sdc")
+	w.write("instances/i-c0/disk1/definition.env", "DEFINITION=twin\n")
+	w.write("instances/i-c0/disk2/definition.env", "DEFINITION=twin\n")
+	w.refused("definition delete twin", "i-c0 (disk 1, disk 2)",
+		"instance set i-c0 --disk 1 --definition OTHER", "instance set i-c0 --disk 2 --definition OTHER")
 }
 
 func TestOperatorBootDisk0RequestID(t *testing.T) {

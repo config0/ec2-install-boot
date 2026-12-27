@@ -219,6 +219,74 @@ func (c *call) writeDefinition(ctx context.Context, refuse func(there bool) erro
 	return err
 }
 
+func definitionDeleteBlocked(name string, disk2 bool, d1, d2 diskDefinition) bool {
+	// Every lookup reads the default. An instance with a broken file could use any definition.
+	if name == "default" {
+		return true
+	}
+	if d1.unknown || (disk2 && d2.unknown) {
+		return true
+	}
+	return d1.name == name || (disk2 && d2.name == name)
+}
+
+func definitionDeleteUserLine(label, name string, disk2 bool, d1, d2 diskDefinition) string {
+	if name == "default" {
+		return label
+	}
+	var parts []string
+	if d1.unknown {
+		parts = append(parts, "disk 1 broken")
+	} else if d1.name == name {
+		parts = append(parts, "disk 1")
+	}
+	if disk2 {
+		if d2.unknown {
+			parts = append(parts, "disk 2 broken")
+		} else if d2.name == name {
+			parts = append(parts, "disk 2")
+		}
+	}
+	if len(parts) == 0 {
+		return label
+	}
+	return fmt.Sprintf("%s (%s)", label, strings.Join(parts, ", "))
+}
+
+func definitionDeleteAdvice(id, name string, disk2 bool, d1, d2 diskDefinition) []string {
+	if name == "default" {
+		return nil
+	}
+	var lines []string
+	if d1.unknown {
+		lines = append(lines, fmt.Sprintf("Fix %s by hand first", instanceDiskDefinitionFile(id, 1)))
+	} else if d1.name == name {
+		lines = append(lines, fmt.Sprintf("ec2-install-boot instance set %s --disk 1 --definition OTHER", id))
+	}
+	if disk2 {
+		if d2.unknown {
+			lines = append(lines, fmt.Sprintf("Fix %s by hand first", instanceDiskDefinitionFile(id, 2)))
+		} else if d2.name == name {
+			lines = append(lines, fmt.Sprintf("ec2-install-boot instance set %s --disk 2 --definition OTHER", id))
+		}
+	}
+	return lines
+}
+
+func definitionDeleteRefusal(name string, users, advice []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "nothing was deleted: definition %s is in use by %s.", name, strings.Join(users, ", "))
+	if name == "default" {
+		b.WriteString("\ndefinitions/default/definition.env is read for keys a disk does not set. Give each disk a named definition first.")
+		return b.String()
+	}
+	if advice != nil {
+		b.WriteString("\nGive them another one first:\n")
+		b.WriteString(strings.Join(advice, "\n"))
+	}
+	return b.String()
+}
+
 func definitionDelete(ctx context.Context, c *call) error {
 	name := c.args[0]
 	if _, found, err := c.get(ctx, definitionFile(name)); err != nil {
@@ -230,9 +298,8 @@ func definitionDelete(ctx context.Context, c *call) error {
 	if err != nil {
 		return fmt.Errorf("nothing was deleted: %w", err)
 	}
-	var users []string
+	var users, advice []string
 	for _, m := range machines {
-		// Every lookup reads the default. An instance with a broken file could use any definition.
 		if !c.uses(m) {
 			continue
 		}
@@ -240,15 +307,15 @@ func definitionDelete(ctx context.Context, c *call) error {
 		if err != nil {
 			return err
 		}
-		blocks := name == "default" || d1.unknown || d2.unknown ||
-			d1.name == name || d2.name == name
-		if blocks {
-			users = append(users, m.label())
+		disk2 := disk2Counts(m.instance, m.files)
+		if !definitionDeleteBlocked(name, disk2, d1, d2) {
+			continue
 		}
+		users = append(users, definitionDeleteUserLine(m.label(), name, disk2, d1, d2))
+		advice = append(advice, definitionDeleteAdvice(m.id, name, disk2, d1, d2)...)
 	}
 	if users != nil {
-		return refusal{msg: fmt.Sprintf("nothing was deleted: definition %s is in use by %s.\nGive them another one first: "+
-			"ec2-install-boot instance set ID... --definition OTHER", name, strings.Join(users, ", "))}
+		return refusal{msg: definitionDeleteRefusal(name, users, advice)}
 	}
 	entries, err := c.list(ctx, "definitions/"+name+"/")
 	if err != nil {
