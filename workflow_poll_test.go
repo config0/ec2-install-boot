@@ -1,0 +1,335 @@
+//go:build !stage1
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/config0/ec2-install-boot/test/fakeaws"
+)
+
+func pollCall(t *testing.T, w *world, fixed *workflowWatchContext, once bool) (workflowWatchResult, error, string) {
+	t.Helper()
+	ctx := context.Background()
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	c := &call{account: a, out: &buf}
+	r, readErr := c.pollWorkflowWatch(ctx, "i-1", fixed, once)
+	return r, readErr, buf.String()
+}
+
+func roundCall(t *testing.T, w *world, fixed *workflowWatchContext, prog *workflowWatchProgress, seen *workflowWatchSeen, now time.Time) (workflowWatchResult, error, string) {
+	t.Helper()
+	ctx := context.Background()
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	c := &call{account: a, out: &buf}
+	r, readErr := c.workflowWatchRound(ctx, "i-1", fixed, prog, seen, now)
+	return r, readErr, buf.String()
+}
+
+func TestPollWorkflowWatchDoneOnce(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 30 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), 10*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 1}
+	w.Calls()
+	r, readErr, out := pollCall(t, w, fixed, true)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if r.Verdict != workflowWatchDone {
+		t.Fatalf("verdict %v", r.Verdict)
+	}
+	if !strings.Contains(out, "done") {
+		t.Fatalf("output: %q", out)
+	}
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "ec2:") || strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "s3:DeleteObject") {
+			t.Fatalf("watch must not write: %s", c)
+		}
+	}
+}
+
+func TestPollWorkflowWatchFailedOnce(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 30 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(stays, "disk0", "img1", ""), 10*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 1}
+	r, readErr, out := pollCall(t, w, fixed, true)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if r.Verdict != workflowWatchFailed || r.NextCmd == "" {
+		t.Fatalf("result %+v", r)
+	}
+	if !strings.Contains(out, "failed:") || !strings.Contains(out, "next:") {
+		t.Fatalf("output: %q", out)
+	}
+}
+
+func TestPollWorkflowWatchPendingOnce(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 2 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 1}
+	r, readErr, _ := pollCall(t, w, fixed, true)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if r.Verdict != workflowWatchPending {
+		t.Fatalf("verdict %v", r.Verdict)
+	}
+}
+
+func TestPollWorkflowWatchDeniedList(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/boot/disk1", "")
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	req := time.Now()
+	_, readErr, _ := pollCall(t, w, &workflowWatchContext{RequestAt: req, GoalDisk: 1}, true)
+	if readErr == nil {
+		t.Fatal("want list read error")
+	}
+}
+
+func TestPollWorkflowWatchDeniedStatus(t *testing.T) {
+	w := newWorld(t)
+	req := time.Now()
+	w.write("instances/i-1/boot/disk1", "")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject instances/i-1/status" {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	_, readErr, _ := pollCall(t, w, &workflowWatchContext{RequestAt: req, GoalDisk: 1}, true)
+	if readErr == nil {
+		t.Fatal("want status read error")
+	}
+}
+
+func TestPollWorkflowWatchDeniedSSM(t *testing.T) {
+	w := newWorld(t)
+	req := time.Now()
+	w.write("instances/i-1/boot/disk1", "")
+	w.Fail = func(call string) (int, string) {
+		if call == "ssm:DescribeInstanceInformation" {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	_, readErr, _ := pollCall(t, w, &workflowWatchContext{RequestAt: req, GoalDisk: 1}, true)
+	if readErr == nil {
+		t.Fatal("want ssm read error")
+	}
+}
+
+func TestPollWorkflowWatchInferFromS3(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 30 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), 10*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	r, readErr, _ := pollCall(t, w, nil, true)
+	if readErr != nil || r.Verdict != workflowWatchDone {
+		t.Fatalf("read=%v verdict=%v", readErr, r.Verdict)
+	}
+}
+
+func TestPollWorkflowWatchInferFails(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/boot/disk1", "")
+	w.write("instances/i-1/boot/disk2", "")
+	_, readErr, _ := pollCall(t, w, nil, true)
+	if readErr == nil {
+		t.Fatal("want infer read error")
+	}
+}
+
+func TestPollWorkflowWatchHoldIgnoresBrokenSettings(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 30 * time.Minute
+	w.aged("instances/i-1/hold", "", reqAgo)
+	w.write("instances/i-1/boot/disk1", "")
+	w.write("instances/i-1/boot/disk2", "")
+	w.write("instances/i-1/disk1/definition.env", "STAGE1_IMAGE=\n")
+	w.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), 10*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 0, Repair: true}
+	r, readErr, _ := pollCall(t, w, fixed, true)
+	if readErr != nil || r.Verdict != workflowWatchDone {
+		t.Fatalf("read=%v verdict=%v", readErr, r.Verdict)
+	}
+}
+
+func TestPollWorkflowWatchPrintsChanges(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 5 * time.Minute
+	w.aged("instances/i-1/boot/disk0", "", reqAgo)
+	w.aged("instances/i-1/disk1/install", "", reqAgo)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "", ""), 3*time.Minute)
+	req := time.Now().Add(-reqAgo)
+	fixed := &workflowWatchContext{RequestAt: req, GoalDisk: 0}
+	seen := &workflowWatchSeen{}
+	prog := &workflowWatchProgress{}
+	now := time.Now()
+	_, readErr, out := roundCall(t, w, fixed, prog, seen, now)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(out, "the memory OS runs") {
+		t.Fatalf("round1: %q", out)
+	}
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "img-new", ""), time.Minute)
+	_, readErr, out = roundCall(t, w, fixed, prog, seen, now.Add(30*time.Second))
+	if readErr != nil || !strings.Contains(out, "OS disk 1 is installed") {
+		t.Fatalf("install image read=%v out=%q", readErr, out)
+	}
+	if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/disk1/install")); err != nil {
+		t.Fatal(err)
+	}
+	_, readErr, out = roundCall(t, w, fixed, prog, seen, now.Add(time.Minute))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(out, "disk 1 install is gone") {
+		t.Fatalf("round2: %q", out)
+	}
+	if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/boot/disk0")); err != nil {
+		t.Fatal(err)
+	}
+	w.write("instances/i-1/boot/disk1", "")
+	_, readErr, out = roundCall(t, w, fixed, prog, seen, now.Add(2*time.Minute))
+	if readErr != nil || !strings.Contains(out, "boot/ says disk1") {
+		t.Fatalf("boot change read=%v out=%q", readErr, out)
+	}
+}
+
+func TestPollWorkflowWatchStatusProgression(t *testing.T) {
+	w := newWorld(t)
+	reqAgo := 2 * time.Minute
+	w.aged("instances/i-1/boot/disk1", "", reqAgo)
+	w.Instances["i-1"].Ping = time.Now()
+	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 1}
+	prog := &workflowWatchProgress{}
+	seen := &workflowWatchSeen{}
+	r, readErr, _ := roundCall(t, w, fixed, prog, seen, time.Now())
+	if readErr != nil || r.Verdict != workflowWatchPending {
+		t.Fatalf("first: read=%v %+v", readErr, r)
+	}
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "img1", ""), time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	r, readErr, _ = roundCall(t, w, fixed, prog, seen, time.Now())
+	if readErr != nil || r.Verdict != workflowWatchDone {
+		t.Fatalf("second: read=%v %+v", readErr, r)
+	}
+}
+
+func TestPollWorkflowWatchContextCancel(t *testing.T) {
+	w := newWorld(t)
+	req := time.Now()
+	w.aged("instances/i-1/boot/disk1", "", time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	a, err := openAccount(context.Background(), fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &call{account: a, out: io.Discard}
+	fixed := &workflowWatchContext{RequestAt: req, GoalDisk: 1}
+	defer cancel()
+	old := workflowPollWait
+	t.Cleanup(func() { workflowPollWait = old })
+	workflowPollWait = func(ctx context.Context, d time.Duration) error {
+		cancel()
+		return old(ctx, d)
+	}
+	r, err := c.pollWorkflowWatch(ctx, "i-1", fixed, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("watch did not return cancellation: %v", err)
+	}
+	if r.Verdict != workflowWatchPending {
+		t.Fatalf("verdict %v", r.Verdict)
+	}
+}
+
+func TestPollWorkflowStatusReplacedBetweenListAndGet(t *testing.T) {
+	w := newWorld(t)
+	w.aged("instances/i-1/boot/disk1", "", 6*time.Minute)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "", ""), 5*time.Minute)
+	w.Instances["i-1"].Ping = time.Now().Add(-2 * time.Minute)
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject instances/i-1/status" {
+			w.aged("instances/i-1/status", statusBody(starts, "disk1", "new", ""), time.Minute)
+		}
+		return 0, ""
+	}
+	r, err, out := pollCall(t, w, nil, true)
+	if err != nil || r.Verdict != workflowWatchPending || strings.Contains(out, "done") {
+		t.Fatalf("an SSM ping before the actual status cannot confirm the boot: %v %+v %q", err, r, out)
+	}
+}
+
+func TestPollWorkflowRetainsGoalDuringHandoff(t *testing.T) {
+	w := newWorld(t)
+	for _, key := range []string{bootDisk0, "disk2/install", "disk2/nextboot"} {
+		w.aged("instances/i-1/"+key, "", 5*time.Minute)
+	}
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "old", ""), 4*time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	old := workflowPollWait
+	t.Cleanup(func() { workflowPollWait = old })
+	round := 0
+	workflowPollWait = func(context.Context, time.Duration) error {
+		round++
+		switch round {
+		case 1:
+			for _, key := range []string{"disk2/nextboot", "disk2/install", bootDisk0} {
+				if err := os.Remove(filepath.Join(w.Dir, "instances/i-1", key)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		case 2:
+			w.aged("instances/i-1/boot/disk2", "", 2*time.Minute)
+			w.aged("instances/i-1/status", statusBody(starts, "disk2", "old", "new"), time.Minute)
+		default:
+			t.Fatal("watch did not finish")
+		}
+		return nil
+	}
+	r, err, out := pollCall(t, w, nil, false)
+	if err != nil || r.Verdict != workflowWatchDone || round != 2 {
+		t.Fatalf("watch lost its goal: %v %+v %q", err, r, out)
+	}
+	for _, line := range []string{"the memory OS runs", "disk 2 install is gone", "OS disk 2 is installed", "boot/ says disk2", "done"} {
+		if strings.Count(out, line) != 1 {
+			t.Errorf("want %q once in %q", line, out)
+		}
+	}
+}

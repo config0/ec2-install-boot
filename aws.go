@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -30,9 +31,10 @@ func newBucket(cfg aws.Config, name string) bucket {
 
 // object is one version of a file in the bucket, or the fact that there is none.
 type object struct {
-	data  []byte
-	found bool
-	etag  string
+	data     []byte
+	found    bool
+	etag     string
+	modified time.Time
 }
 
 func (b bucket) read(ctx context.Context, key string) (object, error) {
@@ -49,7 +51,7 @@ func (b bucket) read(ctx context.Context, key string) (object, error) {
 	if err != nil {
 		return object{}, fmt.Errorf("read s3://%s/%s: %w", b.name, key, err)
 	}
-	return object{data, true, aws.ToString(out.ETag)}, nil
+	return object{data: data, found: true, etag: aws.ToString(out.ETag), modified: aws.ToTime(out.LastModified)}, nil
 }
 
 func (b bucket) get(ctx context.Context, key string) (data []byte, found bool, err error) {

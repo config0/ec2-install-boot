@@ -168,6 +168,9 @@ func (s *Server) s3(w http.ResponseWriter, r *http.Request, key string) {
 			fail(http.StatusNotFound, "NoSuchKey")
 			return
 		}
+		if info, err := os.Stat(name); err == nil {
+			w.Header().Set("Last-Modified", info.ModTime().UTC().Format(http.TimeFormat))
+		}
 		w.Header().Set("ETag", etag(old))
 		w.Write(old)
 	case http.MethodPut:
