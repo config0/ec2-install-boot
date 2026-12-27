@@ -13,7 +13,9 @@ boot_status() {
     d2=$(< "$disk0/disk2/image") || say "cannot read the image name for disk 2"
   fi
   if ec2-install-boot self status "$word" "$boot" "$d1" "$d2"; then
-    [ -n "$flag" ] && : >"$flag" || :
+    if [ -n "$flag" ]; then
+      : >"$flag" || say "cannot write $flag, going on"
+    fi
   else
     say "cannot write the status to S3, going on"
   fi

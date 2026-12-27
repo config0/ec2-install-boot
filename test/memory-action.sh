@@ -72,7 +72,7 @@ reset_run() {
   rm -rf "${disk0:?}"/*
   mkdir -p "$disk0"
   : > "$work/log"
-  rm -f "$work/runs-published" "$work/preflight-done"
+  rm -f "$work/runs-published"
   base_state
 }
 
@@ -186,10 +186,25 @@ reset_run
 patch_state DISK1_INSTALL yes
 act
 expect_rc install_publishes_initial_runs 0 test "${status_calls[0]#runs disk0}" '!=' "${status_calls[0]}"
-status_calls=()
+
+reset_run
+fill_complete disk2 img-two
 memory_mount_disk0
-memory_status runs
-expect_rc install_action_skips_redundant_runs 0 test "${#status_calls[@]}" = 0
+memory_status runs yes
+expect_rc disk2_only_status 0 test "${status_calls[0]}" = 'runs disk0  img-two'
+
+reset_run
+fill_complete disk1 same-img
+memory_mount_disk0
+: >"$work/runs-published"
+memory_status runs yes
+expect_rc completion_runs_forced 0 test "${status_calls[0]}" = 'runs disk0 same-img '
+
+reset_run
+patch_state DISK1_INSTALL yes
+: >"$work/runs-published"
+act
+expect_rc retry_still_preflights 0 test "$steps" = checkinstall
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

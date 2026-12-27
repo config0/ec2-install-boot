@@ -77,11 +77,12 @@ preflight_installs() {
   next=$(value NEXTBOOT)
   if [ -n "$next" ]; then
     check_install_disk "$next"
-    if ! disk_install_requested "$next" && ! complete_os "$next"; then
-      die "nextboot is $next but that disk has no complete OS and is not being installed"
-    fi
-    if ! disk_install_requested "$next" && complete_os "$next"; then
-      require_nextboot_os_volume "$next"
+    if ! disk_install_requested "$next"; then
+      if complete_os "$next"; then
+        require_nextboot_os_volume "$next"
+      else
+        die "nextboot is $next but that disk has no complete OS and is not being installed"
+      fi
     fi
   fi
 
