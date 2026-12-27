@@ -14,7 +14,7 @@ set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-blue-green 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
-  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install'
+  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install 24-bad-second-image'
 
 if [ $# = 0 ]; then
   mkdir -p $s3/definitions $switches/i-{1..30}
@@ -1218,5 +1218,31 @@ $built_in"
     [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during the resume install on disk 2"
     to_stage2
     echo "PASS: workflow setup with a bad disk 2 image stops after disk 1, state 9 keeps the request, and workflow resume finishes disk 2 without wiping disk 1"
+    ;;
+  24-bad-second-image)
+    # Workflow setup on both disks, then disk 2 stage 2 is pointed at a missing image before the memory OS runs.
+    request_dual_setup
+    cli instance set "$id" --disk 2 --stage2-image "$registry/gone"
+    refuses "disk 2: the registry does not give the image $registry/gone" instance install "$id" --disk 1,2 --boot 1 --yes
+    check_fields "$(show)" STATE=12 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 \
+      DISK1=unknown DISK2=unknown
+    keep_install_disks
+    sum_os2=$(sha256sum < "$dir/os2")
+    boot
+    stays "looking up $stage1_image and $stage2_image for disk1" \
+      "looking up $stage1_image and $registry/gone for disk2" \
+      "the registry does not give the image $registry/gone"
+    refuse "writing the stage 1 files"
+    refuse "installing"
+    unchanged_install_disks "missing disk 2 registry image"
+    [ "$(sha256sum < "$dir/os2")" = "$sum_os2" ] || fail "disk 2 changed: missing disk 2 registry image"
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    [ -e "$s3/instances/$id/disk2/install" ] || fail "disk2/install was deleted"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+    [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3"
+    [ ! -e "$s3/instances/$id/disk2/nextboot" ] || fail "disk2/nextboot must not be set"
+    reports stays STATE=12 CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 \
+      DISK1= DISK2=
+    echo "PASS: a missing disk 2 registry image after workflow setup is refused by the CLI, then the memory OS looks up both disks and stays without installing either"
     ;;
 esac
