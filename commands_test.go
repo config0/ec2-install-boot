@@ -1058,6 +1058,31 @@ func TestCheck(t *testing.T) {
 	w.refused("check", "ERROR instance i-1", "no STAGE1_IMAGE")
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=gone.sh\n")
 	w.refused("check", "ERROR instance i-1", "scripts/gone.sh does not exist")
+
+	t.Run("conflicting boot markers during denied EC2 describe", func(t *testing.T) {
+		w := newWorld(t)
+		w.Fail = func(call string) (int, string) {
+			if call == "ec2:DescribeInstances" {
+				return 403, "UnauthorizedOperation"
+			}
+			return 0, ""
+		}
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/boot/disk2", "")
+		out, err := w.run("check", []string{
+			"ERROR instance i-1",
+			"boot/ has more than one file",
+			"boot/disk1, boot/disk2",
+			"WARNING EC2: the instances are not checked",
+			"1 errors in the bucket",
+		})
+		if err == nil {
+			t.Fatalf("check must exit 1 when E1 is present during EC2 outage\n%s", out)
+		}
+		if strings.Contains(out, "forget") {
+			t.Errorf("check must not suggest forget when EC2 describe is denied:\n%s", out)
+		}
+	})
 }
 
 func TestCheckOperatorFindings(t *testing.T) {

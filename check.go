@@ -260,8 +260,8 @@ func check(ctx context.Context, c *call) error {
 		byID := folders(entries)
 		for _, id := range slices.Sorted(maps.Keys(byID)) {
 			if validID.MatchString(id) {
-				_, _, warns := classifyRequest(slices.Sorted(maps.Keys(byID[id])))
-				appendOperatorFindings(find, "instance "+id, nil, warns)
+				_, opErrs, opWarns := classifyRequest(slices.Sorted(maps.Keys(byID[id])))
+				appendOperatorFindings(find, "instance "+id, opErrs, opWarns)
 			}
 		}
 	}
