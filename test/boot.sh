@@ -431,6 +431,7 @@ empty_boot_areas() {
     [ "$files" = '. ..' ] || fail "disk 0 /$d should be empty: $files"
   done
 }
+
 empty_boot_areas
 
 # data_disk <file> [mkfs.ext4 option]...: a 1 GB disk with an ext4 filesystem that holds the file /marker
@@ -879,60 +880,83 @@ $built_in"
     echo "PASS: STAGE2_SCRIPTS go from S3 to disk 1, and stage 2 runs them once, as root, sorted by name. Stage 1 has nothing that runs them"
     ;;
   20-no-data)
-    # Disk 1 has an older system. The registry has both images, and at first it sends no data of stage 2.
-    data_disk "$dir/disk1" -L TARGET_ROOT
-    sum1=$(sha256sum < "$dir/disk1")
+    # Disk 1 has an older filesystem labelled DISK1. The registry has both images, and at first it sends no stage 2 data.
+    data_disk "$dir/disk1" -L DISK1
+    keep_install_disks
     pair local
     touch "$switches/$id/NO-DATA"
     orders install
+    predicts install
     boot
-    wait_log "wrote the stage 1 files of $stage1_image"
+    wait_log "wrote the stage 1 files of $stage1_image to disk1 on disk 0"
     wait_log "installing $stage2_image on /dev/nvme"
     wait_log "$unreachable"
-    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 was written before the first bytes of its image came"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] ||
+      fail "disk 1 was written before the first bytes of the stage 2 image arrived"
     rm "$switches/$id/NO-DATA"
     installs
-    in_order "installing" "$unreachable" "installing" "installed $stage2_image" || fail "the log has no '$missing' after the patterns before it"
-    echo "PASS: a registry that has the stage 2 image and sends no data: disk 1 stays byte-identical, stage 0 tries again, and installs when the data comes"
+    in_order "installing" "$unreachable" "installing" "installed $stage2_image on /dev/nvme" ||
+      fail "the log has no '$missing' after the patterns before it"
+    echo "PASS: a registry that has the stage 2 image and sends no data: disk 1 stays byte-identical until the pull works, then the memory OS finishes install, sets GRUB on disk 1, and clears disk1/install"
     ;;
   14-no-init)
+    failed_install_keeps_request() {
+      ! disk0_has disk1/image || fail "disk 0 has disk1/image after a failed install"
+      ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB selected an OS after a failed install"
+      [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+      [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+      reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1= DISK1_INSTALL=yes NEXTBOOT=disk1
+    }
     pair local
     stage2 "$registry/empty"
     orders install
+    predicts install
     boot
-    stays "$stage2_image has no init: /sbin/init is missing on disk 1"
-    [ -e "$s3/instances/$id/install" ] && on_disk0 stage0.true || fail "install or the flag is gone"
-    echo "PASS: a stage 2 without an init: the install fails before the flag goes, install stays in S3"
+    stays "$stage2_image has no init: /sbin/init is missing. Stage 2 needs /sbin/init and /usr/lib/systemd/systemd"
+    failed_install_keeps_request
+    echo "PASS: a stage 2 without an init: install stays in S3 with nextboot, disk 0 has no completion marker or GRUB OS choice, and status stays"
     pair local kexec
+    predicts install
     boot
-    stays "nokernel cannot be booted by kexec: /boot has no vmlinuz"
-    [ -e "$s3/instances/$id/install" ] && on_disk0 stage0.true || fail "install or the flag is gone"
-    echo "PASS: TRANSITION=kexec and a stage 2 without a kernel: the install fails, install stays in S3"
+    stays "nokernel cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
+    failed_install_keeps_request
+    echo "PASS: TRANSITION=kexec and a stage 2 without a kernel: install stays in S3, disk 0 has no completion marker or GRUB OS choice, and status stays"
     ;;
   15-which-disk)
     pair local
     orders install
+    predicts install
     truncate -s 1G "$dir/disk2"
-    keep_disks
+    sum2=$(sha256sum < "$dir/disk2")
+    keep_install_disks
     boot -drive "file=$dir/disk2,if=none,id=d2,format=raw" -device nvme,drive=d2,serial=disk2
     stays "cannot tell which disk is disk 1"
-    same_disks "there are two blank disks"
-    echo "PASS: two blank disks without EBS device names: it refuses to choose one to wipe, and writes nothing"
+    unchanged_install_disks "there are two blank disks"
+    [ "$(sha256sum < "$dir/disk2")" = "$sum2" ] || fail "the extra blank disk changed"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes NEXTBOOT=disk1
+    echo "PASS: two blank disks without EBS device names: the memory OS refuses to choose one to wipe, OS disks and both boot slots on disk 0 stay untouched"
     ;;
   16-data-disks)
+    data_disk "$dir/persistent" -L PERSISTENT
     pair local
     orders install
-    # refused <what>: disk 1 has <what> and no label TARGET_ROOT. The install must leave it as it is.
+    # refused <what>: disk 1 has <what> and no label DISK1. The install must leave disk 1, PERSISTENT and boot areas as they are.
     refused() {
-      keep_disks
+      keep_install_disks
+      sum_persistent=$(sha256sum < "$dir/persistent")
+      predicts install
       boot
-      stays "no disk to install on: /dev/nvme[0-9]n1 has data and not the label TARGET_ROOT"
-      same_disks "disk 1 has $1"
-      [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-      echo "PASS: a disk 1 with $1 and without the label TARGET_ROOT is refused, and both disks stay byte-identical"
+      stays "no disk 1 to install on: .*has data and not the label DISK1. It is never wiped."
+      unchanged_install_disks "disk 1 has $1"
+      [ "$(sha256sum < "$dir/persistent")" = "$sum_persistent" ] || fail "the PERSISTENT disk changed when disk 1 has $1"
+      [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+      reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes NEXTBOOT=disk1
+      echo "PASS: a disk 1 with $1 and without the label DISK1 is refused, and disk 1, PERSISTENT and boot files on disk 0 stay untouched"
     }
     data_disk "$dir/disk1"
     refused "a filesystem"
+    [ "$(debugfs -R 'cat /marker' "$dir/disk1" 2>/dev/null)" = "the data" ] ||
+      fail "disk 1 filesystem data changed"
     rm "$dir/disk1"
     truncate -s 1G "$dir/disk1"
     echo 'type=83' | sfdisk -q "$dir/disk1"
