@@ -62,6 +62,8 @@ ec2-install-boot() {
       has_marker "$3" || die "unexpected delete: $3"
       rm "$bucket/$3" ;;
     "self boot")
+      [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = 1 ] ||
+        die "self boot without install-complete guard"
       rm -f "$bucket/instances/i-test/boot/disk0"
       valid_state || die "invalid state while changing the boot target"
       touch_marker "instances/i-test/boot/$3" ;;

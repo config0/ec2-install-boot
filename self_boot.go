@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -24,9 +25,6 @@ func installCompleteSelfBootOK(names []string, target string) error {
 	if req.disk1Install || req.disk2Install {
 		return fmt.Errorf("install-complete self boot: install is still set")
 	}
-	if req.nextboot != "" {
-		return fmt.Errorf("install-complete self boot: nextboot is still set")
-	}
 	switch req.boot {
 	case "disk0", target:
 		return nil
@@ -35,6 +33,20 @@ func installCompleteSelfBootOK(names []string, target string) error {
 	default:
 		return fmt.Errorf("install-complete self boot: boot/ is %q", req.boot)
 	}
+}
+
+// competingBootOSMarker returns true when boot/ names an OS disk that was not in checkedNames.
+func competingBootOSMarker(keys []entry, prefix string, checkedNames []string) bool {
+	for _, entry := range keys {
+		rel, ok := strings.CutPrefix(entry.key, prefix)
+		if !ok || (rel != "disk1" && rel != "disk2") {
+			continue
+		}
+		if !slices.Contains(checkedNames, "boot/"+rel) {
+			return true
+		}
+	}
+	return false
 }
 
 // selfBoot removes every object under boot/ except the target and writes that marker (section 9).
@@ -47,26 +59,39 @@ func selfBoot(ctx context.Context, disk string) error {
 	if err != nil {
 		return err
 	}
-	if os.Getenv(envSelfBootInstallComplete) != "" {
-		names, err := t.listRequestNames(ctx)
+	guarded := os.Getenv(envSelfBootInstallComplete) != ""
+	var checkedNames []string
+	if guarded {
+		checkedNames, err = t.listRequestNames(ctx)
 		if err != nil {
 			return fmt.Errorf("install-complete self boot: %w", err)
 		}
-		if err := installCompleteSelfBootOK(names, disk); err != nil {
+		if err := installCompleteSelfBootOK(checkedNames, disk); err != nil {
 			return err
 		}
 	}
 	prefix := instanceFile(t.id, "boot/")
 	want := prefix + disk
-	keys, err := t.bucket.list(ctx, prefix)
-	if err != nil {
-		return fmt.Errorf("list boot/: %w", err)
-	}
-	for _, entry := range keys {
-		k := entry.key
-		if k == want {
-			continue
+
+	var toDelete []string
+	if guarded {
+		if slices.Contains(checkedNames, "boot/disk0") {
+			toDelete = append(toDelete, prefix+"disk0")
 		}
+	} else {
+		keys, err := t.bucket.list(ctx, prefix)
+		if err != nil {
+			return fmt.Errorf("list boot/: %w", err)
+		}
+		for _, entry := range keys {
+			k := entry.key
+			if k == want {
+				continue
+			}
+			toDelete = append(toDelete, k)
+		}
+	}
+	for _, k := range toDelete {
 		if err := t.bucket.delete(ctx, k); err != nil {
 			return fmt.Errorf("could not clear %s before setting %s: %w", k, want, err)
 		}
@@ -74,18 +99,23 @@ func selfBoot(ctx context.Context, disk string) error {
 	if err := t.bucket.put(ctx, want, nil, nil); err != nil {
 		return fmt.Errorf("could not write %s: %w", want, err)
 	}
-	keys, err = t.bucket.list(ctx, prefix)
+	keys, err := t.bucket.list(ctx, prefix)
 	if err != nil {
 		return fmt.Errorf("wrote %s but could not list boot/ again: %w", want, err)
 	}
-	if len(keys) != 1 || keys[0].key != want {
-		var got []string
-		for _, entry := range keys {
-			got = append(got, entry.key)
-		}
-		return fmt.Errorf("wrote %s but boot/ after readback contains [%s]", want, strings.Join(got, ", "))
+	if len(keys) == 1 && keys[0].key == want {
+		return nil
 	}
-	return nil
+	if guarded && competingBootOSMarker(keys, prefix, checkedNames) {
+		if err := t.bucket.delete(ctx, want); err != nil {
+			return fmt.Errorf("wrote %s but could not undo after competing boot/: %w", want, err)
+		}
+	}
+	var got []string
+	for _, entry := range keys {
+		got = append(got, entry.key)
+	}
+	return fmt.Errorf("wrote %s but boot/ after readback contains [%s]", want, strings.Join(got, ", "))
 }
 
 func runSelfBoot(args []string, _ io.Writer) error {
