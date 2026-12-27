@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -88,6 +90,40 @@ func (c *call) printWorkflowWatchChanges(m machine, watchCtx workflowWatchContex
 	seen.ready = true
 }
 
+func workflowWatchHandoverGap(files map[string]time.Time, m machine, now time.Time) bool {
+	for _, k := range []string{bootDisk0, bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot"} {
+		if filePresent(files, k) {
+			return false
+		}
+	}
+	statusAt := files["status"]
+	return m.status.word == runs && !statusAt.IsZero() && now.Sub(statusAt) < workflowWatchHearTimeout
+}
+
+func workflowWatchInferFail(id string) error {
+	return fmt.Errorf("%s: could not infer a single workflow request from S3, run ec2-install-boot instance show %s", id, id)
+}
+
+func workflowWatchResolveContext(id string, files map[string]time.Time, fixed *workflowWatchContext, seen *workflowWatchSeen, m machine, now time.Time) (workflowWatchContext, error) {
+	if fixed != nil {
+		return *fixed, nil
+	}
+	ctx := seen.request
+	if ctx.GoalDisk > 0 || ctx.Repair {
+		if inferred, ok := inferWorkflowWatch(files); ok && inferred.GoalDisk > 0 && inferred.RequestAt.After(ctx.RequestAt) {
+			ctx.RequestAt = inferred.RequestAt
+		}
+	} else if inferred, ok := inferWorkflowWatch(files); ok {
+		ctx = inferred
+	} else if _, errs, _ := classifyRequest(slices.Collect(maps.Keys(files))); len(errs) > 0 {
+		return workflowWatchContext{}, workflowWatchInferFail(id)
+	} else if !workflowWatchHandoverGap(files, m, now) {
+		return workflowWatchContext{}, workflowWatchInferFail(id)
+	}
+	seen.request = ctx
+	return ctx, nil
+}
+
 func (c *call) sayWorkflowWatchFinish(r workflowWatchResult, m machine) {
 	switch r.Verdict {
 	case workflowWatchDone:
@@ -111,17 +147,6 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 		return workflowWatchResult{}, err
 	}
 	files := folders(entries)[id]
-	watchCtx := seen.request
-	if fixed != nil {
-		watchCtx = *fixed
-	} else if watchCtx.RequestAt.IsZero() {
-		var ok bool
-		watchCtx, ok = inferWorkflowWatch(files)
-		if !ok {
-			return workflowWatchResult{}, fmt.Errorf("%s: could not infer a single workflow request from S3, run ec2-install-boot instance show %s", id, id)
-		}
-		seen.request = watchCtx
-	}
 	// Status must be read after SSM. Stage 1 can fail after writing starts and the memory OS can write stays while SSM answers.
 	pings, err := fresh.pings(ctx, id)
 	if err != nil {
@@ -131,6 +156,13 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 	m, err := workflowWatchMachine(ctx, fresh, id, files)
 	if err != nil {
 		return workflowWatchResult{}, err
+	}
+	watchCtx, err := workflowWatchResolveContext(id, files, fixed, seen, m, now)
+	if err != nil {
+		return workflowWatchResult{}, err
+	}
+	if watchCtx.RequestAt.IsZero() && fixed == nil {
+		return workflowWatchResult{Verdict: workflowWatchPending}, nil
 	}
 	c.printWorkflowWatchChanges(m, watchCtx, seen)
 	r := evaluateWorkflowWatch(id, m, ssm, watchCtx, prog, now)

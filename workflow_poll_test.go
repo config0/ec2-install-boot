@@ -332,40 +332,88 @@ func TestPollWorkflowStatusReplacedBetweenListAndGet(t *testing.T) {
 	}
 }
 
-func TestPollWorkflowRetainsGoalDuringHandoff(t *testing.T) {
-	w := newWorld(t)
-	for _, key := range []string{bootDisk0, "disk2/install", "disk2/nextboot"} {
-		w.aged("instances/i-1/"+key, "", 5*time.Minute)
+func TestPollWorkflowWatchHandover(t *testing.T) {
+	allMarkers := []string{bootDisk0, "disk2/install", "disk2/nextboot"}
+	afterNextbootGone := []string{bootDisk0, "disk2/install"}
+	tests := []struct {
+		name    string
+		start   []string
+		wantOut []string
+	}{
+		{
+			name:  "all markers",
+			start: allMarkers,
+			wantOut: []string{
+				"the memory OS runs", "disk 2 install is gone", "OS disk 2 is installed", "boot/ says disk2", "done",
+			},
+		},
+		{
+			name:    "after nextboot gone",
+			start:   afterNextbootGone,
+			wantOut: []string{"boot/ says disk2", "done"},
+		},
 	}
-	w.aged("instances/i-1/status", statusBody(runs, "disk0", "old", ""), 4*time.Minute)
-	w.Instances["i-1"].Ping = time.Now()
-	old := workflowPollWait
-	t.Cleanup(func() { workflowPollWait = old })
-	round := 0
-	workflowPollWait = func(context.Context, time.Duration) error {
-		round++
-		switch round {
-		case 1:
-			for _, key := range []string{"disk2/nextboot", "disk2/install", bootDisk0} {
-				if err := os.Remove(filepath.Join(w.Dir, "instances/i-1", key)); err != nil {
-					t.Fatal(err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			for _, key := range tc.start {
+				w.aged("instances/i-1/"+key, "", 5*time.Minute)
+			}
+			w.aged("instances/i-1/status", statusBody(runs, "disk0", "old", ""), 4*time.Minute)
+			w.Instances["i-1"].Ping = time.Now()
+			old := workflowPollWait
+			t.Cleanup(func() { workflowPollWait = old })
+			round := 0
+			workflowPollWait = func(context.Context, time.Duration) error {
+				round++
+				switch round {
+				case 1:
+					for _, key := range []string{"disk2/nextboot", "disk2/install", bootDisk0} {
+						_ = os.Remove(filepath.Join(w.Dir, "instances/i-1", key))
+					}
+				case 2:
+					w.aged("instances/i-1/boot/disk2", "", 2*time.Minute)
+					w.aged("instances/i-1/status", statusBody(starts, "disk2", "old", "new"), time.Minute)
+					w.Instances["i-1"].Ping = time.Now()
+				default:
+					t.Fatal("watch did not finish")
+				}
+				return nil
+			}
+			r, err, out := pollCall(t, w, nil, false)
+			if err != nil || r.Verdict != workflowWatchDone || round != 2 {
+				t.Fatalf("handover: %v %+v %q", err, r, out)
+			}
+			for _, line := range tc.wantOut {
+				if strings.Count(out, line) != 1 {
+					t.Errorf("want %q once in %q", line, out)
 				}
 			}
-		case 2:
-			w.aged("instances/i-1/boot/disk2", "", 2*time.Minute)
-			w.aged("instances/i-1/status", statusBody(starts, "disk2", "old", "new"), time.Minute)
-		default:
-			t.Fatal("watch did not finish")
-		}
-		return nil
+		})
 	}
-	r, err, out := pollCall(t, w, nil, false)
-	if err != nil || r.Verdict != workflowWatchDone || round != 2 {
-		t.Fatalf("watch lost its goal: %v %+v %q", err, r, out)
+}
+
+func TestPollWorkflowWatchHandoverGapPending(t *testing.T) {
+	w := newWorld(t)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "old", ""), time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	r, err, _ := pollCall(t, w, nil, true)
+	if err != nil {
+		t.Fatalf("handover gap must not exit 2: %v", err)
 	}
-	for _, line := range []string{"the memory OS runs", "disk 2 install is gone", "OS disk 2 is installed", "boot/ says disk2", "done"} {
-		if strings.Count(out, line) != 1 {
-			t.Errorf("want %q once in %q", line, out)
-		}
+	if r.Verdict != workflowWatchPending {
+		t.Fatalf("verdict %v", r.Verdict)
+	}
+}
+
+func TestPollWorkflowWatchBadBootStillErrors(t *testing.T) {
+	w := newWorld(t)
+	w.aged("instances/i-1/boot/disk1", "", 5*time.Minute)
+	w.aged("instances/i-1/boot/disk2", "", 5*time.Minute)
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "", ""), time.Minute)
+	w.Instances["i-1"].Ping = time.Now()
+	_, err, _ := pollCall(t, w, nil, true)
+	if err == nil {
+		t.Fatal("want infer/classify error with conflicting boot markers")
 	}
 }
