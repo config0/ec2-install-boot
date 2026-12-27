@@ -698,17 +698,29 @@ case $1 in
     # Stage 1 of Rocky Linux 10 and stage 2 Ubuntu: the kernels differ, so the transition is kexec.
     pair rocky10 kexec
     stage2 "$UBUNTU"
+    kopts='eib.test=kexec eib.color=blue'
+    cli instance set "$id" --disk 1 --kernel-options "$kopts"
     install_in_stage0
     predicts stage2
     inject_probe
     boot
     expect "$stage1" "booting stage 2, $stage2_image, by kexec" "kexec_core: Starting new kernel" \
-      "Command line: root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0" "Welcome to .*Ubuntu" "PROBE done"
+      "Command line: root=LABEL=DISK1 ro console=ttyS0 selinux=0 systemd.tty.term.console=dumb $kopts" \
+      "Welcome to .*Ubuntu" "PROBE done"
     refuse "$switched"
+    grep -a 'Command line: BOOT_IMAGE=/disk1/stage1-vmlinuz' "$log" | grep -F -- "eib.disk=1 $kopts" > /dev/null ||
+      fail "stage 1 GRUB command line missing disk 1 kernel options"
+    cmdline=" $(probe cmdline) "
+    [[ $cmdline = *" $kopts "* && $cmdline = *" systemd.tty.term.console=dumb "* ]] ||
+      fail "stage 2 kexec cmdline missing options or dumb: $cmdline"
     check_probe Ubuntu net
+    on_disk0 grub-disk1 || fail "disk 0 lost grub-disk1 before stage 2 ran"
+    expect_os_on_disk0 1
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 after stage 2 ran"
+    reports starts CURRENT_BOOT=disk1 REQUESTED_BOOT=disk1 "DISK1=$stage2_image"
     first=$(clean | grep -ao 'Linux version [^ ]*' | head -n 1)
     [ "${first#Linux version }" != "$(probe kernel)" ] || fail "the kernel did not change"
-    echo "PASS: TRANSITION=kexec: stage 1 on ${first#Linux version } loads the kernel of stage 2, $(probe kernel), and Ubuntu runs on it"
+    echo "PASS: TRANSITION=kexec: kernel options reach stage 1 and kexec, stage 1 on ${first#Linux version } loads the kernel of stage 2, $(probe kernel), and Ubuntu runs on DISK1"
     ;;
   11-memory)
     # Stage 2 is nokernel with 3 GB of random data more: more than the RAM of the instance.
@@ -726,16 +738,19 @@ case $1 in
     # A disk 1 of 2 GB is too small.
     rm "$dir/disk1"
     truncate -s 2G "$dir/disk1"
-    orders install
-    hands_over "install is in S3"
+    orders install --yes
+    hands_over
     boot
     # Thousands of tar errors delay the journal's copy of the lines of boot.sh on the console, so
     # multi-user.target can come before them.
     wait_log "Reached target multi-user.target"
     expect "$stage0" "installing $stage2_image" "disk 1 (/dev/nvme[0-9]n1) is too small for $stage2_image" \
       "FAILED, staying in the memory OS"
-    [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-    reports "stage 0 stays" "disk 1 (/dev/nvme[0-9]n1) is too small for $stage2_image"
+    ! disk0_has disk1/image || fail "disk 0 has disk1/image after a failed reinstall"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB selected an OS after a failed reinstall"
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1= DISK1_INSTALL=yes NEXTBOOT=disk1 "disk 1 (/dev/nvme[0-9]n1) is too small for $stage2_image"
     echo "PASS: an image larger than disk 1 fails and says that disk 1 is too small"
     ;;
   12-free)
@@ -749,9 +764,14 @@ case $1 in
     refuse "writing the stage 1 files"
     rm "$switches/$id/LIMIT"
     installs
+    in_order "$stage0" "status code 429" "$unreachable" "looking up" || fail "the log has no '$missing' after the 429 retry"
     refuse "FAILED"
     echo "PASS: a pull limit that is used up: stage 0 writes nothing, tries again, and installs when the registry answers"
     to_stage2
+    for mark in disk1/install disk1/nextboot boot/disk0; do
+      [ ! -e "$s3/instances/$id/$mark" ] || fail "$mark is still in S3 after the install finished"
+    done
+    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 after stage 2 ran"
     read -r _ total _ used _ free _ available _ <<< "$(probe free)"
     [ "$available" -gt $((total * 80 / 100)) ] || fail "only $available of $total MB are available: $(probe free)"
     echo "PASS: free -m in stage 2 after the switch root, on 2048 MB of RAM: $(probe free). Stage 1 is gone from RAM"
