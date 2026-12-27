@@ -293,8 +293,8 @@ completion_self_boot() {
     else
       guard=$install_request_at
     fi
-    EIB_SELF_BOOT_INSTALL_COMPLETE=$guard ec2-install-boot self boot "$target"
-    rc=$?
+    rc=0
+    EIB_SELF_BOOT_INSTALL_COMPLETE=$guard ec2-install-boot self boot "$target" || rc=$?
     if [ "$rc" = 0 ]; then
       unset EIB_HANDOVER_FAILED
       return 0

@@ -113,7 +113,11 @@ ec2-install-boot() {
       self_boot_calls=$((self_boot_calls + 1))
       [ "${EIB_HANDOVER_FAILED:-}" = yes ] || die "final self boot without handover marker env"
       case ${EIB_SELF_BOOT_INSTALL_COMPLETE:-} in
-        "$request_at" | absent) ;;
+        "$request_at") ;;
+        absent)
+          [ -n "${partial_self_boot:-}" ] && [ "$self_boot_calls" -ge 2 ] ||
+            die "self boot without install-complete guard"
+          ;;
         *) die "self boot without install-complete guard" ;;
       esac
       if [ -n "${partial_self_boot:-}" ] && [ "$self_boot_calls" = 1 ]; then
@@ -239,12 +243,13 @@ for partial in disk0_deleted after_write; do
   reset_bucket disk1 disk1
   partial_self_boot=$partial
   begin_completion
-  expect_rc "partial self boot $partial" 0 complete_install_request disk1
+  complete_install_request disk1
   assert_state_unchanged
+  [ -z "${EIB_HANDOVER_FAILED:-}" ] || die "EIB_HANDOVER_FAILED still set after partial $partial retry"
   partial_self_boot=
   expect_out "partial $partial" "$(completion_boot_want)" cat "$bucket/calls"
   has_marker instances/i-test/boot/disk1 || die "partial $partial missed boot target"
-  echo "PASS: partial self boot $partial"
+  echo "PASS: partial self boot $partial under errexit"
   pass=$((pass + 1))
 done
 
