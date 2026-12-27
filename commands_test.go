@@ -225,7 +225,7 @@ func TestWrongCommandLines(t *testing.T) {
 		"instance local i-1":                              `unknown command "instance local"`,
 		"instance clear-local i-1":                        `unknown command "instance clear-local"`,
 		"instance clear-install i-1":                      `unknown command "instance clear-install"`,
-		"self report done":                                "the report is runs, stays or left",
+		"self status done":                                "the status is runs, stays or starts",
 	} {
 		w.refused(line, want)
 	}
@@ -1243,35 +1243,31 @@ func TestOnTheInstance(t *testing.T) {
 	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
 	journal = func(context.Context) ([]byte, error) { return []byte("line 1\nline 2\n"), nil }
 
-	w.write("instances/i-1/install", "")
+	w.write("instances/i-1/disk1/install", "")
 	w.write("scripts/fix.sh", "#!/bin/sh\n")
-	w.ok("self show", "INSTANCE_ID=i-1\nHOLD=no\nLOCAL=no\nINSTALL=yes\n", "STAGE2_IMAGE="+w.two)
+	w.ok("self show", "INSTANCE_ID=i-1\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\nDISK1_INSTALL=yes\nDISK1_BROKEN=\n", "DISK1_STAGE2_IMAGE="+w.two)
 	// Stage 0 gets the scripts in the order in which they run. A mistake in a list keeps it from starting, except with hold.
-	w.write("instances/i-1/definition.env", "STAGE0_SCRIPTS=50-b.sh,10-a.sh\nSTAGE2_SCRIPTS=2.sh,1.sh\n")
-	w.ok("self show", "\nSTAGE0_SCRIPTS=10-a.sh,50-b.sh\nSTAGE2_SCRIPTS=1.sh,2.sh\n")
+	for _, name := range []string{"10-a.sh", "50-b.sh", "1.sh", "2.sh"} {
+		w.write("scripts/"+name, "#!/bin/sh\n")
+	}
+	w.write(ownDisk1, "STAGE0_SCRIPTS=50-b.sh,10-a.sh\nSTAGE2_SCRIPTS=2.sh,1.sh\n")
+	w.ok("self show", "\nDISK1_STAGE0_SCRIPTS=10-a.sh,50-b.sh\nDISK1_STAGE2_SCRIPTS=1.sh,2.sh\n")
 	for _, list := range []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS"} {
-		w.write("instances/i-1/definition.env", list+"=1.sh,,2.sh\n")
-		w.refused("self show", "instances/i-1/definition.env: "+list+` is "1.sh,,2.sh": "" is not the name of a script`)
+		w.write(ownDisk1, list+"=1.sh,,2.sh\n")
+		w.ok("self show", "DISK1_BROKEN="+ownDisk1+": "+list+` is "1.sh,,2.sh": "" is not the name of a script`)
 	}
 	w.write("instances/i-1/hold", "")
-	w.ok("self show", "HOLD=yes\n")
+	w.ok("self show", "HOLD=yes\nBOOT=disk0\n", "DISK1_INSTALL=no\nDISK1_BROKEN=\n")
 	w.ok("self get instances/i-1/hold")
-	w.write("instances/i-1/definition.env", "")
+	w.write(ownDisk1, "")
 	if got := w.ok("self get scripts/fix.sh"); got != "#!/bin/sh\n" {
 		t.Errorf("self get is %q", got)
 	}
 	w.refused("self get scripts/gone.sh", "scripts/gone.sh does not exist")
-	w.ok("self report stays")
-	r := parseReport([]byte(w.bucket()["instances/i-1/report"]))
-	if at, err := time.Parse(time.RFC3339, r.time); err != nil || time.Since(at) > time.Minute || r.word != stays || r.commit != "unknown" ||
-		!slices.Equal(r.lines, []string{"line 1", "line 2"}) {
-		t.Errorf("the report is %+v", r)
-	}
-
 	w.write("instances/i-1/status", "2026-01-01T00:00:00Z old runs\nBOOT=disk0\nDISK1=keep1\nDISK2=keep2\n")
 	w.ok("self status stays")
 	st := parseStatus([]byte(w.bucket()["instances/i-1/status"]))
-	if st.word != stays || st.boot != "disk0" || st.disk1 != "keep1" || st.disk2 != "keep2" ||
+	if at, err := time.Parse(time.RFC3339, st.time); err != nil || time.Since(at) > time.Minute || st.commit != "unknown" || st.word != stays || st.boot != "disk0" || st.disk1 != "keep1" || st.disk2 != "keep2" ||
 		!slices.Equal(st.lines, []string{"line 1", "line 2"}) {
 		t.Errorf("status hold forward: %+v", st)
 	}
@@ -1306,9 +1302,10 @@ func TestOnTheInstance(t *testing.T) {
 	if got := w.bucket()["instances/i-1/status"]; !strings.Contains(got, "starts") || !strings.Contains(got, "disk2") {
 		t.Errorf("failed stays must not change status: %q", got)
 	}
-	w.ok("self delete instances/i-1/install")
-	w.has("instances/i-1/install", false)
+	w.ok("self delete instances/i-1/disk1/install")
+	w.has("instances/i-1/disk1/install", false)
 	// The role has no other rights, and a machine never uses the commands of the operator.
+	w.refused("self delete instances/i-1/install", "AccessDenied")
 	w.refused("self delete "+defaultFile, "AccessDenied")
 	w.ok("lookup " + w.one + " " + w.two)
 	w.refused("lookup "+w.one+" "+w.two+"x", w.two+"x")

@@ -120,19 +120,17 @@ func (s setting) scripts(key string) ([]string, error) {
 	return names, err
 }
 
-func init() {
-	sortScripts = func(found map[string]setting) error {
-		for _, key := range scriptKeys {
-			names, err := found[key].scripts(key)
-			if err != nil {
-				return err
-			}
-			if names != nil {
-				found[key] = setting{strings.Join(names, ","), found[key].from}
-			}
+func sortScripts(found map[string]setting) error {
+	for _, key := range scriptKeys {
+		names, err := found[key].scripts(key)
+		if err != nil {
+			return err
 		}
-		return nil
+		if names != nil {
+			found[key] = setting{strings.Join(names, ","), found[key].from}
+		}
 	}
+	return nil
 }
 
 func definitionList(ctx context.Context, c *call) error { return c.printNames(ctx, "definitions") }

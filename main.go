@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -122,17 +121,5 @@ func selfShow(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	r, err := resolve(ctx, t.bucket, t.id, t.group)
-	if err == nil {
-		err = sortScripts(r.found)
-	}
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, r)
-	return err
+	return t.twoDiskSelfShow(ctx, out)
 }
-
-// sortScripts gives stage 0 the lists of scripts in the order in which the scripts run. A list that is not valid is
-// a mistake. Stage 1 ignores both lists, so its build does nothing here.
-var sortScripts = func(map[string]setting) error { return nil }

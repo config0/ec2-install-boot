@@ -41,25 +41,6 @@ func sanitizeLogText(data []byte) string {
 	}, string(bytes.ToValidUTF8(data, []byte("?"))))
 }
 
-// selfReport writes the report. Its time limit is short: a boot does not wait long for a report.
-func selfReport(ctx context.Context, word string) error {
-	if word != runs && word != stays && word != left {
-		return fmt.Errorf("the report is %s, %s or %s, not %q", runs, stays, left, word)
-	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	lines, err := journal(ctx)
-	if err != nil {
-		lines = fmt.Appendf(nil, "the journal cannot be read: %v\n", err)
-	}
-	t, err := openThisInstance(ctx)
-	if err != nil {
-		return err
-	}
-	first := fmt.Sprintf("%s %s %s\n", time.Now().UTC().Format(time.RFC3339), version, word)
-	return t.bucket.put(ctx, instanceFile(t.id, "report"), append([]byte(first), lines...), nil)
-}
-
 // report is a report as the operator reads it. The zero value means that there is none.
 type report struct {
 	word, time, commit string

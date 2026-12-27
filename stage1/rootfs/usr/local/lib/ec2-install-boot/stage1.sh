@@ -1,17 +1,11 @@
 # Stage 1, sourced by boot.sh: a small memory OS of the target system, with the kernel of stage 2.
 # shellcheck source=/dev/null
 . "$lib/boot-disk.sh"
-# GRUB boots it while /stage0.true is missing on disk 0. It reads S3 and does one of two things:
-#   hold                  hand over to stage 0
-#   else local            boot stage 2. install is left in S3
-#   else install          hand over to stage 0
-#   else                  boot stage 2
-# To hand over, it creates /stage0.true on disk 0 and reboots. Whatever it cannot do itself, such
-# as booting a disk 1 without an OS, also hands over, with the reason in the flag: stage 0 then
-# stays once and says why. Stage 2 is booted by switch root, or by kexec with TRANSITION=kexec.
+# GRUB selects this stage 1. At each boot S3 decides whether to start the OS,
+# select the other disk or return to the memory OS.
 
 give_up() {
-  hand_over ""
+  stage1_handover ""
 }
 
 stage1_disk0_mounted=no
@@ -101,7 +95,7 @@ stage1_action() {
 # Any other failure hands over with the last thing said as the reason.
 on_exit() {
   local rc=$?
-  [ $rc = 0 ] || [ $rc = 75 ] || hand_over "${reason:-the stage 1 script failed with status $rc}"
+  [ $rc = 0 ] || [ $rc = 75 ] || stage1_handover "${reason:-the stage 1 script failed with status $rc}"
 }
 die() {
   reason="$*"
@@ -109,27 +103,11 @@ die() {
   exit 1
 }
 
-# hand_over <reason>: create /stage0.true on disk 0, with the reason stage 1 could not boot stage 2
-# if there is one, and reboot. disk 0 is unmounted before the reboot, so the flag is on the disk
-# when GRUB reads it.
-hand_over() {
-  trap - EXIT
-  umount -q $root 2> /dev/null || true
-  mkdir -p $disk0
-  if mount LABEL=BOOT_CTRL $disk0 && printf '%s' "$1" > $disk0/stage0.true && umount $disk0; then
-    say "handing over to stage 0${1:+ because $1}: rebooting"
-    systemctl reboot
-  else
-    say "cannot create /stage0.true on disk 0: staying in stage 1"
-  fi
-  exit 0
-}
-
-# add_modules: when stage 2 has no modules for the kernel of stage 1, they are copied to disk 1,
-# so that it can load drivers. For a stage 2 with the same kernel as stage 1 this does nothing.
+# add_modules <diskN>: when stage 2 has no modules for the kernel of stage 1, they are copied to
+# that OS disk so that it can load drivers. For a stage 2 with the same kernel as stage 1 this does nothing.
 # The copy gets its name only when it is complete.
 add_modules() {
-  local version dir
+  local diskN=$1 version dir
   version=$(uname -r)
   dir=$root$(in_root /lib/modules)
   [ ! -d "$dir/$version" ] || return 0
@@ -139,58 +117,66 @@ add_modules() {
   cp -a "/lib/modules/$version" "$dir/.$version.part"
   mv "$dir/.$version.part" "$dir/$version"
   mount -o remount,ro $root
-  say "copied the modules of the kernel $version to disk 1"
+  say "copied the modules of the kernel $version to $diskN"
 }
 
-# switch_root: disk 1 is mounted on $root. PID 1 switches root only in an initrd. slim.sh put
+start_os() {
+  local target=$1 label disk transition installed opts cmdline kernel initrd
+  case $target in
+    disk1) label=DISK1 ;;
+    disk2) label=DISK2 ;;
+    *) die "unknown boot target $target" ;;
+  esac
+  udevadm settle
+  disk=$(blkid -L "$label") || die "$target has no OS: no disk has the label $label"
+  mkdir -p $root
+  mount -o ro "$disk" $root
+  [ -e $root/etc/ec2-install-boot.installed ] ||
+    die "$target has no complete install: $disk has no /etc/ec2-install-boot.installed"
+  check_init "the OS on $target"
+  transition=$(< "$disk0/$target/transition") ||
+    die "cannot read $disk0/$target/transition"
+  case $transition in
+    switchroot|kexec) ;;
+    *) die "unknown transition $transition on $target" ;;
+  esac
+  installed=$(< "$root/etc/ec2-install-boot.installed")
+  [ "$installed" = "$(< "$disk0/$target/image")" ] ||
+    die "the image installed on $target does not match disk 0"
+  if [ "$transition" = kexec ]; then
+    read -r kernel initrd < <(find_kernel) ||
+      die "stage 2 cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
+    opts=$(read_kernel_options "$target")
+    cmdline="root=LABEL=$label ro console=ttyS0 selinux=0 systemd.tty.term.console=dumb"
+    [ -n "$opts" ] && cmdline="$cmdline $opts"
+    kexec -l "$kernel" --initrd="$initrd" --command-line="$cmdline"
+    umount "$root"
+  else
+    add_modules "$target"
+  fi
+  boot_status starts "$target"
+  stage1_umount_disk0
+  say "booting stage 2, $installed, by $transition"
+  if [ "$transition" = kexec ]; then
+    systemctl kexec || die "systemd refused kexec"
+    trap - EXIT
+  else
+    switch_root
+  fi
+}
+
+# switch_root: the OS disk is mounted on $root. PID 1 switches root only in an initrd. slim.sh put
 # /etc/initrd-release in the image, a copy of os-release, so PID 1 saw it at startup and drops
 # stage 1 from RAM after the switch. ec2-install-boot-switch-root.target stops stage 1 and switches.
 switch_root() {
-  # Disk 1 stays mounted: it becomes /. A failure of the switch hands over to stage 0.
+  # The OS disk stays mounted: it becomes /. A failure of the switch hands over to stage 0.
   systemctl --no-block isolate ec2-install-boot-switch-root.target ||
     die "systemd refused the switch root"
   trap - EXIT
 }
 
-boot_stage2() {  # boot_stage2 <why>
-  local disk kernel initrd transition
-  transition=$(value TRANSITION)
-  udevadm settle
-  disk=$(blkid -L TARGET_ROOT) || die "disk 1 has no OS: no disk has the label TARGET_ROOT"
-  mkdir -p $root
-  # Read-only: stage 2 checks its root filesystem and mounts it read-write, as at any boot.
-  mount -o ro "$disk" $root
-  [ -e $root/etc/ec2-install-boot.installed ] || die "disk 1 has no complete install: $disk has no /etc/ec2-install-boot.installed"
-  check_init "the OS on disk 1"
-  say "$1: booting stage 2, $(cat $root/etc/ec2-install-boot.installed), by $transition"
-  if [ "$transition" = kexec ]; then
-    read -r kernel initrd < <(find_kernel) ||
-      die "stage 2 cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
-    kexec -l "$kernel" --initrd="$initrd" \
-      --command-line="root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0 systemd.tty.term.console=dumb"
-    umount $root
-    systemctl kexec || die "systemd refused kexec"
-    trap - EXIT
-    return
-  fi
-  add_modules
-  switch_root
-}
-
 main() {
   trap on_exit EXIT
   state=$(ec2-install-boot self show)
-  if [ "$(value HOLD)" = yes ]; then
-    say "hold is in S3"
-    hand_over ""
-  elif [ "$(value LOCAL)" = yes ] && [ "$(value INSTALL)" = yes ]; then
-    boot_stage2 "local is in S3, install is left there"
-  elif [ "$(value LOCAL)" = yes ]; then
-    boot_stage2 "local is in S3"
-  elif [ "$(value INSTALL)" = yes ]; then
-    say "install is in S3"
-    hand_over ""
-  else
-    boot_stage2 "nothing is pending in S3"
-  fi
+  stage1_action "$(cat /proc/cmdline)"
 }

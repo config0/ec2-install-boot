@@ -1,8 +1,7 @@
 #!/bin/bash
 # Runs once at each boot of stage 0 and of stage 1. The stage 0 image has stage0.sh beside this
 # file, the stage 1 image stage1.sh: that is how the script knows where it runs. Each defines
-# main, which reads S3 and acts, and give_up, which runs when the metadata service or S3 cannot
-# be reached for 5 minutes.
+# main, which reads S3 and acts. Only stage 1 gives up after 5 minutes.
 #   usage: boot.sh                    main, run again while it ends with 75
 #          boot.sh --built-in         stage 0 only, for a script of STAGE0_SCRIPTS: the same without the scripts
 #          boot.sh --hand-over WHY    stage 1 only: make stage 0 run at the next boot, and reboot
@@ -18,8 +17,8 @@ if [ -e $lib/stage1.sh ]; then stage=1; else stage=0; fi
 
 value() { sed -n "s/^$1=//p" <<< "$state"; }
 
-# in_root <path>: the path on disk 1, with each link followed inside disk 1. An absolute link means
-# the root of disk 1, never that of the running system.
+# in_root <path>: the path on the OS disk, with each link followed inside the OS disk. An absolute link means
+# the root of the OS disk, never that of the running system.
 in_root() {
   local rest=${1#/} path="" part link hops=0
   while [ -n "$rest" ]; do
@@ -42,16 +41,16 @@ in_root() {
   echo "${path:-/}"
 }
 
-# check_init <what>: stage 2 starts with the systemd on disk 1 as PID 1. It must be there.
+# check_init <what>: stage 2 starts with the systemd on the OS disk as PID 1. It must be there.
 check_init() {
   local init p
   for init in /sbin/init /usr/lib/systemd/systemd; do
     p=$(in_root $init) && [ -f "$root$p" ] && [ -x "$root$p" ] ||
-      die "$1 has no init: $init is missing on disk 1. Stage 2 needs /sbin/init and /usr/lib/systemd/systemd"
+      die "$1 has no init: $init is missing. Stage 2 needs /sbin/init and /usr/lib/systemd/systemd"
   done
 }
 
-# find_kernel: for TRANSITION=kexec, the newest kernel in /boot of disk 1 that has an initrd, as
+# find_kernel: for TRANSITION=kexec, the newest kernel in /boot of the OS disk that has an initrd, as
 # "<kernel> <initrd>". Debian and Ubuntu names, then Red Hat names.
 find_kernel() {
   local k i v found=""
@@ -65,12 +64,12 @@ find_kernel() {
 }
 
 if [ "${1:-}" = --hand-over ]; then
-  hand_over "$2"
+  stage1_handover "$2"
   exit
 fi
 
 # ec2-install-boot exits with 75 when the metadata service, S3 or a registry cannot be reached.
-# The loop then runs the script again from the start, and after 5 minutes of that it gives up.
+# The loop then runs the script again from the start.
 # Each run is a new process, so that errexit holds in it.
 if [ "${1:-}" != --once ]; then
   # Go on as soon as there is a default route and a name server. network-online.target is of no use: with
@@ -86,7 +85,7 @@ if [ "${1:-}" != --once ]; then
     "$0" --once "$@" || rc=$?
     [ "$rc" = 75 ] || exit "$rc"
     since=${since:-$SECONDS}
-    if [ $((SECONDS - since)) -ge "$limit" ]; then
+    if [ "$stage" = 1 ] && [ $((SECONDS - since)) -ge "$limit" ]; then
       say "the metadata service, S3 or the registry was not reachable for $limit seconds"
       give_up
       exit 0

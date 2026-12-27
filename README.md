@@ -640,8 +640,6 @@ On the instance, with the bucket from its tags:
       Write an object of the bucket to stdout.
   self delete KEY
       Delete an object of the bucket.
-  self report runs|stays|left
-      Write instances/<id>/report, with the last lines of the boot service.
   self status runs|stays|starts [BOOT DISK1 DISK2]
       Write instances/<id>/status, with the last lines of the boot service.
   self boot disk1|disk2

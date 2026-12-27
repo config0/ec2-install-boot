@@ -19,9 +19,6 @@ type reader interface {
 // the file of an instance. The others are looked up, each on its own and as a whole: lists are not merged.
 var keys = []string{"DEFINITION", "STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION", "KERNEL_OPTIONS"}
 
-// selfShowKeys are what resolve prints for the boot scripts until self show is disk-aware.
-var selfShowKeys = []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION"}
-
 // definition is the content of a definition.env file: the keys that have a value.
 type definition map[string]string
 
@@ -345,48 +342,4 @@ func noImage(found map[string]setting, files []file) string {
 		searched = append(searched, f.key)
 	}
 	return fmt.Sprintf("no %s in %s", strings.Join(missing, " and no "), strings.Join(searched, ", "))
-}
-
-// resolved is everything that the boot scripts read from S3.
-type resolved struct {
-	hold    bool // the hold file exists: nothing else counts
-	local   bool // the local file exists: boot stage 2, install or not
-	install bool // the install file exists
-	found   map[string]setting
-	problem string // why stage 0 cannot install: a missing image
-}
-
-func (r resolved) String() string {
-	yes := map[bool]string{true: "yes", false: "no"}
-	s := fmt.Sprintf("HOLD=%s\nLOCAL=%s\nINSTALL=%s\n", yes[r.hold], yes[r.local], yes[r.install])
-	for _, key := range selfShowKeys {
-		s += key + "=" + r.found[key].value + "\n"
-	}
-	return s + "PROBLEM=" + r.problem + "\n"
-}
-
-// resolve applies the lookup order of the S3 convention to one instance.
-func resolve(ctx context.Context, s reader, id, group string) (resolved, error) {
-	var r resolved
-	// The three files come first: with hold nothing else is read, so a broken definition.env
-	// cannot keep an instance from holding. A failed read is an error, never a missing file.
-	for _, f := range []struct {
-		name string
-		to   *bool
-	}{{"hold", &r.hold}, {"local", &r.local}, {"install", &r.install}} {
-		var err error
-		if _, *f.to, err = s.get(ctx, instanceFile(id, f.name)); err != nil {
-			return r, err
-		}
-	}
-	if r.hold {
-		return r, nil
-	}
-	files, err := filesOf(ctx, s, instanceFile(id, "definition.env"), group)
-	if err != nil {
-		return r, err
-	}
-	r.found = settings(files)
-	r.problem = noImage(r.found, files)
-	return r, nil
 }

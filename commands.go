@@ -81,10 +81,6 @@ func init() {
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error { return selfDelete(ctx, args[0]) })
 			}},
-		{"self report", "runs|stays|left", "Write instances/<id>/report, with the last lines of the boot service.", "", nil,
-			func(args []string, _ io.Writer) error {
-				return onInstance(func(ctx context.Context) error { return selfReport(ctx, args[0]) })
-			}},
 		{"self status", "runs|stays|starts [BOOT DISK1 DISK2]", "Write instances/<id>/status, with the last lines of the boot service.", "", nil,
 			runSelfStatus},
 		{"self boot", "disk1|disk2", "Remove the other boot/ files and write this one.", "", nil,

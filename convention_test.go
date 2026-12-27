@@ -54,7 +54,7 @@ func TestParseDefinition(t *testing.T) {
 }
 
 func TestResolve(t *testing.T) {
-	const own, install = "instances/i-1/definition.env", "instances/i-1/install"
+	const own = "instances/i-1/disk1/definition.env"
 	const def, web, db = "definitions/default/definition.env", "definitions/web/definition.env", "definitions/db/definition.env"
 	const none = "(the default)"
 	base := fakeS3{
@@ -85,28 +85,32 @@ func TestResolve(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := maps.Clone(base)
 			maps.Copy(s, tt.extra)
-			r, err := resolve(t.Context(), s, "i-1", tt.group)
+			found, err := diskSettings(t.Context(), s, "i-1", tt.group, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for i, key := range keys[1:] {
-				if r.found[key] != tt.want[i] {
-					t.Errorf("%s: got %q, want %q", key, r.found[key], tt.want[i])
+				if found[key] != tt.want[i] {
+					t.Errorf("%s: got %q, want %q", key, found[key], tt.want[i])
 				}
-			}
-			if r.problem != "" {
-				t.Errorf("problem %q", r.problem)
 			}
 		})
 	}
 
-	// A missing image is no error until stage 0 installs: then it is the reason it fails.
-	r, err := resolve(t.Context(), fakeS3{install: "", web: "STAGE2_IMAGE=web-2"}, "i-1", "web")
-	if err != nil || !r.install || r.problem != "no STAGE1_IMAGE in "+own+", "+web {
-		t.Errorf("no STAGE1_IMAGE: got %+v, %v", r, err)
-	}
-	if r, err = resolve(t.Context(), fakeS3{}, "i-1", ""); err != nil || r.problem != "no STAGE1_IMAGE and no STAGE2_IMAGE in "+own {
-		t.Errorf("an empty bucket: got %+v, %v", r, err)
+	for _, tt := range []struct {
+		files       fakeS3
+		group, want string
+	}{
+		{fakeS3{web: "STAGE2_IMAGE=web-2"}, "web", "no STAGE1_IMAGE in " + own + ", " + web},
+		{fakeS3{}, "", "no STAGE1_IMAGE and no STAGE2_IMAGE in " + own},
+	} {
+		files, err := filesOf(t.Context(), tt.files, own, tt.group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := noImage(settings(files), files); got != tt.want {
+			t.Errorf("missing images: got %q, want %q", got, tt.want)
+		}
 	}
 
 	// A mistake is an error, never a reason to go on to the next file.
@@ -117,43 +121,15 @@ func TestResolve(t *testing.T) {
 		"DEFINITION in a definition":      {def: "DEFINITION=web"},
 		"a wrong TRANSITION, default":     {def: "TRANSITION=halt"},
 	} {
-		if _, err := resolve(t.Context(), s, "i-1", "web"); !errors.As(err, new(mistake)) {
+		if _, err := diskSettings(t.Context(), s, "i-1", "web", 1); !errors.As(err, new(mistake)) {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}
 
-	// An S3 failure must never look like a missing file: stage 0 wipes a disk, and hold must
-	// never turn into an install.
-	for _, key := range []string{own, install, "instances/i-1/hold", "instances/i-1/local", def} {
-		if _, err := resolve(t.Context(), fakeS3{key: "S3 IS DOWN"}, "i-1", ""); err == nil || errors.As(err, new(mistake)) {
+	// A failed definition read must never fall back to a default.
+	for _, key := range []string{own, web, def} {
+		if _, err := diskSettings(t.Context(), fakeS3{key: "S3 IS DOWN"}, "i-1", "web", 1); err == nil || errors.As(err, new(mistake)) {
 			t.Errorf("S3 is down for %s: got %v", key, err)
-		}
-	}
-	// Stage 1 ignores both lists. A mistake in one, or a script that is not there, must not keep it from booting stage 2.
-	if _, err := resolve(t.Context(), fakeS3{def: "STAGE0_SCRIPTS=x,,y z\nSTAGE2_SCRIPTS=x", "scripts/x": "S3 IS DOWN"}, "i-1", ""); err != nil {
-		t.Errorf("the lookup reads the scripts: %v", err)
-	}
-}
-
-// stage0.sh and stage1.sh compare whole lines of this output. A change here is a change there.
-func TestSelfShowIsFrozen(t *testing.T) {
-	files := fakeS3{"instances/i-1/install": "", "instances/i-1/local": "",
-		"definitions/default/definition.env": "STAGE0_SCRIPTS=10-a,20-b\nSTAGE2_SCRIPTS=c\nSTAGE1_IMAGE=a:1-stage1\nSTAGE2_IMAGE=a:1"}
-	const installLocal = "HOLD=no\nLOCAL=yes\nINSTALL=yes\nSTAGE0_SCRIPTS=10-a,20-b\nSTAGE2_SCRIPTS=c\nSTAGE1_IMAGE=a:1-stage1\nSTAGE2_IMAGE=a:1\n" +
-		"TRANSITION=switchroot\nPROBLEM=\n"
-	// hold wins over everything, and nothing else is read: not even a broken definition.env.
-	held := maps.Clone(files)
-	held["instances/i-1/hold"], held["instances/i-1/definition.env"] = "", "TRANSITION=halt"
-	const hold = "HOLD=yes\nLOCAL=yes\nINSTALL=yes\nSTAGE0_SCRIPTS=\nSTAGE2_SCRIPTS=\nSTAGE1_IMAGE=\nSTAGE2_IMAGE=\nTRANSITION=\nPROBLEM=\n"
-	const empty = "HOLD=no\nLOCAL=no\nINSTALL=no\nSTAGE0_SCRIPTS=\nSTAGE2_SCRIPTS=\nSTAGE1_IMAGE=\nSTAGE2_IMAGE=\nTRANSITION=switchroot\n" +
-		"PROBLEM=no STAGE1_IMAGE and no STAGE2_IMAGE in instances/i-1/definition.env\n"
-	for want, s := range map[string]fakeS3{installLocal: files, hold: held, empty: {}} {
-		r, err := resolve(t.Context(), s, "i-1", "")
-		if err != nil || r.String() != want {
-			t.Errorf("got\n%s%v\nwant\n%s", r, err, want)
-		}
-		if strings.Count(r.String(), "\n") != 9 {
-			t.Errorf("want one line for each key: %q", r)
 		}
 	}
 }

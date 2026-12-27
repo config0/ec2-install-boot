@@ -96,9 +96,9 @@ func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bo
 		own = own && s.Instances[id] != nil && path.Clean(object) == object
 		allowed = action == "s3:ListBucket" ||
 			action == "s3:GetObject" && (match(object, "definitions/*/*", "scripts/*") || own) ||
-			own && action == "s3:PutObject" && match(rel, "report", "status", "boot/disk1", "boot/disk2") ||
+			own && action == "s3:PutObject" && match(rel, "status", "boot/disk1", "boot/disk2") ||
 			own && action == "s3:DeleteObject" && (strings.HasPrefix(rel, "boot/") ||
-				match(rel, "install", "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot"))
+				match(rel, "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot"))
 	case strings.Contains(auth, "Credential="+OperatorKey+"/"):
 		allowed = !strings.HasPrefix(action, "s3:") || action == "s3:ListBucket" ||
 			match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/boot/*", "instances/*/disk1/*", "instances/*/disk2/*")
