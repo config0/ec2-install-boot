@@ -14,7 +14,7 @@ set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-blue-green 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
-  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup'
+  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install'
 
 if [ $# = 0 ]; then
   mkdir -p $s3/definitions $switches/i-{1..30}
@@ -305,6 +305,35 @@ pair() {
   esac
   transition=${2:-switchroot}
   cli instance set "$id" --disk 1 --stage1-image "$stage1_image" --stage2-image "$stage2_image" --transition="$transition"
+}
+
+# Use an optional different image for disk 2 to exercise a partial failure.
+request_dual_setup() {
+  attach_disk2
+  pair local
+  cli instance set "$id" --disk 2 --stage1-image "$stage1_image" --stage2-image "${1:-$stage2_image}" --transition="$transition"
+  rm -f "$switches/$id/rebooted"
+  cli workflow setup "$id" --no-wait
+  check_fields "$(show)" STATE=12 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 SYNC=
+  [ -e "$switches/$id/rebooted" ] || fail "workflow setup did not ask EC2 for a reboot"
+  [ -e "$s3/instances/$id/disk1/install" ] && [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] ||
+    fail "workflow setup did not write both install markers and disk1/nextboot"
+  [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3 after workflow setup"
+  [ ! -e "$s3/instances/$id/disk2/nextboot" ] || fail "disk2/nextboot must not be set for setup"
+}
+
+# On success both disks are ready and only disk 1 is selected, even after a resume.
+check_dual_setup() {
+  [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install is still in S3"
+  [ ! -e "$s3/instances/$id/disk2/install" ] || fail "disk2/install is still in S3"
+  [ ! -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot is still in S3"
+  [ ! -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is still in S3"
+  [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
+  on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB did not select disk 1 alone after installing both disks"
+  expect_os_on_disk0 1
+  expect_os_on_disk0 2
+  reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no DISK2_INSTALL=no NEXTBOOT= \
+    "DISK1=$stage2_image" "DISK2=$stage2_image" STATE=3
 }
 
 # stage2 <image>: give this instance another stage 2.
@@ -1090,18 +1119,7 @@ $built_in"
     ;;
   22-dual-setup)
     # Workflow setup on a fresh machine with disk 2 attached: both OS disks, boot disk 1, switch, repair hold.
-    attach_disk2
-    pair local
-    cli instance set "$id" --disk 2 --stage1-image "$stage1_image" --stage2-image "$stage2_image" --transition="$transition"
-    rm -f "$switches/$id/rebooted"
-    cli workflow setup "$id" --no-wait
-    shown=$(show)
-    check_fields "$shown" STATE=12 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 SYNC=
-    [ -e "$switches/$id/rebooted" ] || fail "workflow setup did not ask EC2 for a reboot"
-    [ -e "$s3/instances/$id/disk1/install" ] && [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] ||
-      fail "workflow setup did not write both install markers and disk1/nextboot"
-    [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3 after workflow setup"
-    [ ! -e "$s3/instances/$id/disk2/nextboot" ] || fail "disk2/nextboot must not be set for setup"
+    request_dual_setup
 
     boot
     rebooted "$stage0" "looking up $stage1_image and $stage2_image for disk1" \
@@ -1114,16 +1132,7 @@ $built_in"
       "wrote the stage 1 files of $stage1_image to disk2 on disk 0" \
       "installing $stage2_image on /dev/nvme" "installed $stage2_image on /dev/nvme" \
       "finished install on disk2: $stage2_image" "rebooting into stage 1 of disk1"
-    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install is still in S3"
-    [ ! -e "$s3/instances/$id/disk2/install" ] || fail "disk2/install is still in S3"
-    [ ! -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot is still in S3"
-    [ ! -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is still in S3"
-    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
-    on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB did not select disk 1 alone after setup"
-    expect_os_on_disk0 1
-    expect_os_on_disk0 2
-    reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no DISK2_INSTALL=no NEXTBOOT= \
-      "DISK1=$stage2_image" "DISK2=$stage2_image" STATE=3
+    check_dual_setup
 
     to_stage2
     sum_disk1=$(sha256sum < "$dir/disk1")
@@ -1163,5 +1172,51 @@ $built_in"
     [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3 during hold"
     reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" "DISK2=$stage2_image" HOLD=yes "SYNC=in sync"
     echo "PASS: workflow setup installs both OS disks in one memory OS boot, boots disk 1, switches to disk 2 without the memory OS, and repair hold leaves both OS disks and boot/disk2 unchanged"
+    ;;
+  23-partial-install)
+    # Workflow setup on both disks, disk 2 has an empty stage 2 image: disk 1 finishes, disk 2 fails, resume installs disk 2 only.
+    s2_empty=$registry/empty
+    no_init="$s2_empty has no init: /sbin/init is missing. Stage 2 needs /sbin/init and /usr/lib/systemd/systemd"
+    request_dual_setup "$s2_empty"
+
+    boot
+    stays "$no_init"
+    in_order "looking up $stage1_image and $stage2_image for disk1" \
+      "looking up $stage1_image and $s2_empty for disk2" \
+      "writing the stage 1 files of $stage1_image to disk1 on disk 0" \
+      "finished install on disk1: $stage2_image" \
+      "writing the stage 1 files of $stage1_image to disk2 on disk 0" \
+      "installing $s2_empty on /dev/nvme" "$no_init" ||
+      fail "the log has no '$missing' after the patterns before it"
+    expect_os_on_disk0 1
+    ! disk0_has disk2/image || fail "disk 0 has disk2/image after a failed install on disk 2"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB selected an OS after the partial install failure"
+    [ -e "$s3/instances/$id/boot/disk0" ] || fail "boot/disk0 is not in S3"
+    [ -e "$s3/instances/$id/disk2/install" ] || fail "disk2/install was deleted"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install is still in S3"
+    reports stays STATE=9 CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1_INSTALL=no DISK2_INSTALL=yes NEXTBOOT=disk1 \
+      "DISK1=$stage2_image" DISK2=
+
+    sum_disk1=$(sha256sum < "$dir/disk1")
+    cli instance set "$id" --disk 2 --stage2-image "$stage2_image"
+    rm -f "$switches/$id/rebooted"
+    cli workflow resume "$id" --yes --no-wait
+    [ -e "$switches/$id/rebooted" ] || fail "workflow resume did not ask EC2 for a reboot"
+    [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] && [ -e "$s3/instances/$id/boot/disk0" ] ||
+      fail "workflow resume did not keep the partial install request in S3"
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "workflow resume wrote disk1/install"
+
+    boot
+    rebooted "$stage0" "looking up $stage1_image and $stage2_image for disk2" \
+      "writing the stage 1 files of $stage1_image to disk2 on disk 0" \
+      "wrote the stage 1 files of $stage1_image to disk2 on disk 0" \
+      "installing $stage2_image on /dev/nvme" "installed $stage2_image on /dev/nvme" \
+      "finished install on disk2: $stage2_image" "rebooting into stage 1 of disk1"
+    refuse "finished install on disk1:"
+    check_dual_setup
+    [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during the resume install on disk 2"
+    to_stage2
+    echo "PASS: workflow setup with a bad disk 2 image stops after disk 1, state 9 keeps the request, and workflow resume finishes disk 2 without wiping disk 1"
     ;;
 esac
