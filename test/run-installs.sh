@@ -41,10 +41,12 @@ write_invoke_lib() {
   cat > "$work/invoke-lib.sh" <<EOF
 set -euo pipefail
 disk0='$disk0'
-work='$work'
 say() { :; }
 die() { echo "die: \$*" >&2; exit 1; }
 value() { sed -n "s/^\$1=//p" <<< "\$state"; }
+# shellcheck source=/dev/null
+. '$lib/stage0.sh'
+work='$work'
 memory_status() { :; }
 stopping() { [ -f "\$work/stopping" ]; }
 ec2-install-boot() {
@@ -154,8 +156,11 @@ reset_fixture() {
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
   printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
-  rm -f "$work/s3-log" "$work/calls-log" "$work/status-log" "$work/sentinel-ran" \
+  : >"$work/s3-log"
+  : >"$work/calls-log"
+  rm -f "$work/status-log" "$work/sentinel-ran" \
     "$work/runs-published" "$work/runs-since-log" "$work/show-75-once" "$work/supersede-on-show"
+  memory_reset_install_cancel_observed
   commit_show
 }
 
@@ -405,7 +410,8 @@ install_builtin() {
   commit_show
 }
 expect_rc cancel_before_cleanup 0 run_installs
-if [ ! -s "$work/s3-log" ] && [ -s "$disk0/disk1/image" ]; then
+if [ ! -s "$work/s3-log" ] && [ -s "$disk0/disk1/image" ] &&
+  [ -f "$work/install-cancel-observed" ]; then
   echo "PASS: cancellation before cleanup leaves S3 untouched"
   pass=$((pass + 1))
 else
@@ -426,7 +432,8 @@ install_builtin() {
 expect_rc cancel_before_disk2 0 run_installs
 if [ -s "$disk0/disk1/image" ] && [ ! -e "$disk0/disk2/image" ] &&
   grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
-  ! grep -Fq 'begin_install disk2' "$work/calls-log"; then
+  ! grep -Fq 'begin_install disk2' "$work/calls-log" &&
+  [ -f "$work/install-cancel-observed" ]; then
   echo "PASS: cancellation before disk2 leaves disk2 untouched"
   pass=$((pass + 1))
 else
@@ -445,7 +452,8 @@ write_script disk1 cancel.sh "sed -i 's/^REQUEST_AT=.*/REQUEST_AT=$request_at_ne
 write_script disk1 99-sentinel.sh "touch '$work/sentinel-ran'"
 expect_rc cancel_in_stage0_script 0 run_installs
 if [ ! -s "$work/s3-log" ] && ! grep -Fq 'begin_install disk2' "$work/calls-log" &&
-  [ ! -e "$work/active-disk" ] && [ ! -e "$work/sentinel-ran" ]; then
+  [ ! -e "$work/active-disk" ] && [ ! -e "$work/sentinel-ran" ] &&
+  [ -f "$work/install-cancel-observed" ]; then
   echo "PASS: cancel in stage0 script stops before disk2"
   pass=$((pass + 1))
 else
@@ -474,7 +482,8 @@ install_builtin() {
 CHILD_STUB
 expect_die cancel_during_builtin_child "ended with status 1" run_installs
 if [ ! -s "$work/s3-log" ] && ! [ -e "$work/sentinel-ran" ] &&
-  ! grep -Fq complete_install_request "$work/calls-log"; then
+  ! grep -Fq complete_install_request "$work/calls-log" &&
+  [ -f "$work/install-cancel-observed" ]; then
   echo "PASS: cancel during builtin child stops before completion"
   pass=$((pass + 1))
 else
@@ -606,7 +615,8 @@ s3_fail_at="self delete instances/i-test/disk1/install"
 cancel_on_completion_retry=yes
 expect_rc cancel_during_completion_s3 0 run_installs
 if [ -s "$disk0/disk1/image" ] && ! grep -Fq 'self boot' "$work/s3-log" &&
-  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ]; then
+  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ] &&
+  [ -f "$work/install-cancel-observed" ]; then
   echo "PASS: cancel during completion retry leaves one install"
   pass=$((pass + 1))
 else
@@ -625,7 +635,8 @@ boundary_status_fail_remaining=1
 expect_rc superseded_status_recheck 0 run_installs
 if [ ! -e "$disk0/disk2/image" ] &&
   ! grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
-  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ]; then
+  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ] &&
+  [ -f "$work/install-cancel-observed" ]; then
   echo "PASS: superseded status recheck stops before disk2"
   pass=$((pass + 1))
 else

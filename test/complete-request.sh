@@ -3,7 +3,8 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-install_disk_sh=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot/install-disk.sh
+lib=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot
+install_disk_sh=$lib/install-disk.sh
 bucket=$(mktemp -d)
 pass=0
 failures=0
@@ -14,7 +15,7 @@ cancel_on_completion_retry=
 partial_self_boot=
 self_boot_calls=0
 supersede_on_self_boot_retry=
-trap 'rm -rf "$bucket"' EXIT
+trap 'rm -rf "$bucket" "$work"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
 sleep() { :; }
@@ -32,6 +33,9 @@ assert_state_unchanged() {
 
 value() { sed -n "s/^$1=//p" <<< "$state"; }
 
+# shellcheck source=/dev/null
+. "$lib/stage0.sh"
+work=$(mktemp -d)
 # shellcheck source=/dev/null
 . "$install_disk_sh"
 
@@ -56,6 +60,7 @@ reset_bucket() {
   partial_self_boot=
   self_boot_calls=0
   supersede_on_self_boot_retry=
+  memory_reset_install_cancel_observed
   state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\n'
   state+="REQUEST_AT=$request_at"$'\n'
   state+="NEXTBOOT=$next"$'\n'
@@ -223,6 +228,7 @@ begin_completion
 expect_rc cancel_during_completion_retry 0 complete_install_request disk1
 cancel_on_completion_retry=
 if grep -Fq 'self boot' "$bucket/calls"; then die "boot ran after cancellation"; fi
+[ -f "$work/install-cancel-observed" ] || die "cancel marker missing after completion retry cancellation"
 echo "PASS: cancel during completion retry"
 pass=$((pass + 1))
 
@@ -263,6 +269,7 @@ for case_name in new_disk0 hold other_os; do
   partial_self_boot=
   boot_count=$(grep -c '^self boot' "$bucket/calls" || true)
   [ "$boot_count" = 1 ] || die "expected one self boot after $case_name supersede, got $boot_count"
+  [ -f "$work/install-cancel-observed" ] || die "cancel marker missing after $case_name supersede"
   echo "PASS: self boot retry superseded on $case_name"
   pass=$((pass + 1))
 done
