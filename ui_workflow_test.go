@@ -218,4 +218,21 @@ func TestUIWorkflowBadRequests(t *testing.T) {
 	u.want(u.call("POST", u.workflowPOST("setup", ""), `{"disk":"1"}`), http.StatusBadRequest, "disk is only for boot and deploy")
 	u.want(u.call("POST", u.workflowPOST("repair", ""), `{"disk":"1"}`), http.StatusBadRequest, "disk is only for boot and deploy")
 	u.want(u.call("POST", u.workflowPOST("setup", ""), `{"definition":"a/b"}`), http.StatusBadRequest, "not a valid definition name")
+	u.badRequestNoSideEffects("POST", u.workflowPOST("deploy", ""), `{"disk":"","definition":"web"}`, "disk cannot be empty")
+	u.badRequestNoSideEffects("POST", u.workflowPOST("deploy", ""), `{"disk":null,"definition":"web"}`, "disk cannot be null")
+	u.badRequestNoSideEffects("POST", u.workflowPOST("setup", ""), `{"definition":""}`, "definition cannot be empty")
+	u.badRequestNoSideEffects("POST", u.workflowPOST("deploy", ""), `{"boot":null,"disk":"1"}`, "boot cannot be null")
+}
+
+func TestUIWorkflowDeployRejectsEmptyDiskBeforeWrite(t *testing.T) {
+	u := newUI(t)
+	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
+	u.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
+	path := u.workflowPOST("deploy", "")
+	u.badRequestNoSideEffects("POST", path, `{"disk":"","definition":"web","yes":true}`, "disk cannot be empty")
+	u.badRequestNoSideEffects("POST", path, `{"disk":null,"yes":true}`, "disk cannot be null")
+	u.has("instances/i-1/disk2/install", false)
+	u.workflowNoWait("deploy", `{"definition":"web","boot":"1","yes":true}`, "disk 2")
+	u.has("instances/i-1/disk2/install", true)
 }

@@ -138,6 +138,22 @@ func (u ui) needsYes(path, body string, words ...string) {
 	u.rebooted(path)
 }
 
+// badRequestNoSideEffects checks HTTP 400 and that nothing was written or rebooted.
+func (u ui) badRequestNoSideEffects(method, path, body string, words ...string) {
+	u.t.Helper()
+	before := u.bucket()
+	u.Calls()
+	u.want(u.call(method, path, body), http.StatusBadRequest, words...)
+	if !maps.Equal(before, u.bucket()) {
+		u.t.Errorf("%s %s changed the bucket", method, path)
+	}
+	for _, call := range u.Calls() {
+		if strings.HasPrefix(call, "ec2:RebootInstances ") {
+			u.t.Fatalf("%s %s rebooted: %s", method, path, call)
+		}
+	}
+}
+
 // refuses checks that the API refuses and that "yes": true does not go on.
 func (u ui) refuses(path, body string, words ...string) {
 	u.t.Helper()
@@ -317,6 +333,10 @@ func TestUIInstanceActions(t *testing.T) {
 		t.Errorf("disk 1 settings are %q", got)
 	}
 	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"TRANSITION":"kexec"}}`), 200, "TRANSITION")
+	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"KERNEL_OPTIONS":""}}`), 200)
+	if strings.Contains(u.bucket()[ownDisk1], "KERNEL_OPTIONS=") {
+		t.Errorf("empty keys value should remove KERNEL_OPTIONS: %q", u.bucket()[ownDisk1])
+	}
 	if got := u.bucket()[ownDisk1]; !strings.Contains(got, "TRANSITION=kexec") {
 		t.Errorf("disk 1 settings are %q", got)
 	}
@@ -448,6 +468,11 @@ func TestUIBadRequests(t *testing.T) {
 	// A key that no command knows is refused, and nothing is written.
 	before := u.bucket()
 	u.want(u.call("PUT", "/api/instances", `{"ids":["i-1"],"keys":{"STAGE0_SCRIPT":"x.sh"}}`), 400, "STAGE0_SCRIPT", "is not a key of this file")
+	u.badRequestNoSideEffects("PUT", "/api/instances", `{"ids":["i-1"],"disk":"","keys":{"KERNEL_OPTIONS":"x"}}`, "disk cannot be empty")
+	u.badRequestNoSideEffects("PUT", "/api/instances", `{"ids":["i-1"],"disk":null,"keys":{"KERNEL_OPTIONS":"x"}}`, "disk cannot be null")
+	u.badRequestNoSideEffects("POST", "/api/instances/install", `{"ids":["i-1"],"disk":""}`, "disk cannot be empty")
+	u.badRequestNoSideEffects("POST", "/api/instances/boot", `{"ids":["i-1"],"disk":null}`, "disk cannot be null")
+	u.badRequestNoSideEffects("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","boot":""}`, "boot cannot be empty")
 	u.want(u.call("POST", "/api/definitions/new", `{"keys":{"STAGE0_SCRIPT":"x.sh"}}`), 400, "STAGE0_SCRIPT", "is not a key of this file")
 	u.want(u.call("POST", "/api/definitions/new", `{"keys":{"DEFINITION":"default"}}`), 400, "DEFINITION", "is not a key of this file")
 	etag, _ := u.want(u.call("GET", "/api/definitions/default", ""), 200).json()["ETAG"].(string)

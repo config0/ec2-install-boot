@@ -16,10 +16,10 @@ type apiWorkflowWatch struct {
 }
 
 type workflowBody struct {
-	Yes        bool   `json:"yes"`
-	Disk       string `json:"disk"`
-	Boot       string `json:"boot"`
-	Definition string `json:"definition"`
+	Yes        bool           `json:"yes"`
+	Disk       jsonDisk       `json:"disk"`
+	Boot       jsonBoot       `json:"boot"`
+	Definition jsonDefinition `json:"definition"`
 }
 
 var workflowVerbs = map[string]func(context.Context, *call) error{
@@ -40,14 +40,14 @@ var workflowTakesDefinition = map[string]bool{"setup": true, "deploy": true}
 
 func workflowActionTyped(verb, id string, body workflowBody) string {
 	s := fmt.Sprintf("ec2-install-boot workflow %s %s", verb, id)
-	if body.Definition != "" {
-		s += " --definition " + body.Definition
+	if !body.Definition.omitted() {
+		s += " --definition " + body.Definition.valueOrEmpty()
 	}
-	if body.Disk != "" {
-		s += " --disk " + body.Disk
+	if !body.Disk.omitted() {
+		s += " --disk " + body.Disk.valueOrEmpty()
 	}
-	if body.Boot != "" {
-		s += " --boot " + body.Boot
+	if !body.Boot.omitted() {
+		s += " --boot " + body.Boot.valueOrEmpty()
 	}
 	if body.Yes && workflowTakesYes[verb] {
 		s += " --yes"
@@ -56,23 +56,23 @@ func workflowActionTyped(verb, id string, body workflowBody) string {
 }
 
 func validateWorkflowAction(verb string, body workflowBody) error {
-	if body.Boot != "" && !workflowTakesBoot[verb] {
+	if !body.Boot.omitted() && !workflowTakesBoot[verb] {
 		return errors.New("boot is only for deploy")
 	}
-	if body.Disk != "" && !workflowTakesDisk[verb] {
+	if !body.Disk.omitted() && !workflowTakesDisk[verb] {
 		return errors.New("disk is only for boot and deploy")
 	}
-	if body.Definition != "" && !workflowTakesDefinition[verb] {
+	if !body.Definition.omitted() && !workflowTakesDefinition[verb] {
 		return errors.New("definition is only for setup and deploy")
 	}
 	if body.Yes && !workflowTakesYes[verb] {
 		return errors.New("yes is not allowed for this action")
 	}
-	if verb == "boot" && body.Disk == "" {
+	if verb == "boot" && body.Disk.omitted() {
 		return fmt.Errorf("workflow boot needs --disk 0, 1 or 2")
 	}
-	if body.Definition != "" {
-		if err := validDefinition(body.Definition); err != nil {
+	if !body.Definition.omitted() {
+		if err := validDefinition(body.Definition.valueOrEmpty()); err != nil {
 			return err
 		}
 	}
@@ -82,17 +82,17 @@ func validateWorkflowAction(verb string, body workflowBody) error {
 func applyWorkflowActionSetters(c *call, verb string, body workflowBody) error {
 	switch verb {
 	case "boot":
-		if err := c.setOperatorBootDisk(body.Disk); err != nil {
+		if err := c.setOperatorBootDisk(body.Disk.valueOrEmpty()); err != nil {
 			return err
 		}
 	case "deploy":
-		if body.Disk != "" {
-			if err := c.setSettingsDisk(body.Disk); err != nil {
+		if !body.Disk.omitted() {
+			if err := c.setSettingsDisk(body.Disk.valueOrEmpty()); err != nil {
 				return err
 			}
 		}
-		if body.Boot != "" {
-			if err := c.setInstallBootTarget(body.Boot); err != nil {
+		if !body.Boot.omitted() {
+			if err := c.setInstallBootTarget(body.Boot.valueOrEmpty()); err != nil {
 				return err
 			}
 		}
@@ -126,7 +126,9 @@ func runWorkflowVerb(ctx context.Context, a *account, id, verb string, body work
 	}, func(c *call) {
 		c.args = []string{id}
 		c.yes = body.Yes
-		c.definition = body.Definition
+		if !body.Definition.omitted() {
+			c.definition = body.Definition.valueOrEmpty()
+		}
 		c.workflowNoWait = true
 		c.typed = workflowActionTyped(verb, id, body)
 	})
