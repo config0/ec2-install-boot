@@ -412,6 +412,26 @@ holds() {
   reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "hold is in S3: staying in the memory OS without touching any disk"
 }
 
+# Hold leaves the installed OS intact. Once stage 1 selects the memory OS, disk 0 must also stay unchanged.
+hold_installed() {
+  local pair=$1 shown sum0 sum1
+  orders hold
+  predicts hold
+  shown=$(show)
+  check_fields "$shown" HOLD=yes "SYNC=needs a reboot"
+  sum1=$(sha256sum < "$dir/disk1")
+  hands_over "hold is in S3"
+  sum0=$(sha256sum < "$dir/disk0")
+  holds
+  [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed with hold"
+  [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] || fail "disk 0 changed during the memory OS hold"
+  [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 during hold"
+  ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "the memory OS hold must not set a GRUB marker"
+  ! disk0_has note || fail "the memory OS hold must not leave /note on disk 0"
+  reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" HOLD=yes "SYNC=in sync"
+  echo "PASS: hold the $pair pair on an installed machine: stage 1 hands over, the memory OS holds, boot/disk1 stays in S3, disk 1 stays byte-identical"
+}
+
 # stays <pattern>...: the memory OS reports the failure on the console and in status.
 stays() {
   expect "$stage0" "$@" "FAILED, staying in the memory OS" "Reached target multi-user.target"
@@ -496,6 +516,7 @@ pair_case() {
   to_stage2
   refuse "copied the modules"
   echo "PASS: install the $1 pair: disk 0 holds stage 1 for disk 1, disk 1 installed, install cleared, GRUB on disk 1, stage 1 switches root to $os on its kernel $(probe kernel)"
+  hold_installed "$1"
 }
 
 memwatch() {  # memwatch <from> <to>: the lowest MemAvailable in kB between two lines of the log
@@ -556,21 +577,7 @@ case $1 in
     pair local
     install_in_stage0
     to_stage2
-    orders hold
-    predicts hold
-    shown=$(show)
-    check_fields "$shown" HOLD=yes "SYNC=needs a reboot"
-    sum1=$(sha256sum < "$dir/disk1")
-    hands_over "hold is in S3"
-    sum0=$(sha256sum < "$dir/disk0")
-    holds
-    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed with hold"
-    [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] || fail "disk 0 changed during the memory OS hold"
-    [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 during hold"
-    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "the memory OS hold must not set a GRUB marker"
-    ! disk0_has note || fail "the memory OS hold must not leave /note on disk 0"
-    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" HOLD=yes "SYNC=in sync"
-    echo "PASS: hold on an installed machine: stage 1 hands over, the memory OS holds, boot/disk1 stays in S3, disk 1 stays byte-identical"
+    hold_installed local
     orders clear-hold
     predicts stage2
     boot
