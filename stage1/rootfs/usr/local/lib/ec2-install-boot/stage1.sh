@@ -61,8 +61,9 @@ add_modules() {
 # stage 1 from RAM after the switch. ec2-install-boot-switch-root.target stops stage 1 and switches.
 switch_root() {
   # Disk 1 stays mounted: it becomes /. A failure of the switch hands over to stage 0.
+  systemctl --no-block isolate ec2-install-boot-switch-root.target ||
+    die "systemd refused the switch root"
   trap - EXIT
-  systemctl --no-block isolate ec2-install-boot-switch-root.target
 }
 
 boot_stage2() {  # boot_stage2 <why>
@@ -79,10 +80,11 @@ boot_stage2() {  # boot_stage2 <why>
   if [ "$transition" = kexec ]; then
     read -r kernel initrd < <(find_kernel) ||
       die "stage 2 cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
-    kexec -l "$kernel" --initrd="$initrd" --command-line="root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0"
+    kexec -l "$kernel" --initrd="$initrd" \
+      --command-line="root=LABEL=TARGET_ROOT ro console=ttyS0 selinux=0 systemd.tty.term.console=dumb"
     umount $root
+    systemctl kexec || die "systemd refused kexec"
     trap - EXIT
-    systemctl kexec
     return
   fi
   add_modules
