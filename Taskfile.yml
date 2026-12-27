@@ -17,7 +17,7 @@ tasks:
       - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
   test:
-    desc: Run the Go unit tests, try the image of the CLI, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
+    desc: Run disk selection and Go unit tests, try the image of the CLI, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
     deps: [unit, cli-image, images]
     cmds:
       - task: boot
@@ -37,7 +37,7 @@ tasks:
       - docker save -o out/images/{{.TAG}}.tar {{.TAG}}
 
   unit:
-    desc: Run the Go unit tests
+    desc: Run disk selection and Go unit tests
     cmds:
       - docker build --progress plain --target unit --output type=cacheonly .
 

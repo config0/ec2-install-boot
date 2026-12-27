@@ -7,7 +7,7 @@
 #   --target cli-image  the CLI alone, for operators, pushed as the tag "cli"
 #   --target stage1     stage 1 made from the boot image STAGE1_BASE: /stage1-vmlinuz,
 #                       /stage1-initrd.img and /stage1.sha256. Its kernel is that of STAGE1_BASE.
-#   --target unit       runs the Go unit tests, of the full build and of the stage 1 build
+#   --target unit       tests disk selection and the full and stage 1 Go builds
 
 ARG STAGE1_BASE=docker.io/config0/ec2-boot-image-ubuntu
 
@@ -33,10 +33,18 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
  && ! grep -E 'aws-sdk-go-v2/service/(ec2|ssm|ecr)$|go-containerregistry' /tmp/deps \
  && touch /ok
 
-# The two run side by side.
+# Use stub block devices only, independent of the Go tests.
+FROM golang:1.27 AS unit-disks
+WORKDIR /src
+COPY stage0/rootfs/usr/local/lib/ec2-install-boot/disks.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
+COPY test/disks.sh test/
+RUN bash test/disks.sh && touch /ok
+
+# The unit tests run side by side.
 FROM scratch AS unit
 COPY --from=unit-full /ok /ok-full
 COPY --from=unit-stage1 /ok /ok-stage1
+COPY --from=unit-disks /ok /ok-disks
 
 # COMMIT is what "version" and the reports of stage 0 say.
 FROM source AS cli
