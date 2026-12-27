@@ -44,8 +44,11 @@ To roll back without reinstalling, boot disk 1. This cancels any pending install
 ec2-install-boot workflow boot i-0abc123 --disk 1
 ```
 
-Without `--disk`, deploy selects the inactive OS disk. With two volumes and no identifiable running OS,
-specify the target explicitly. On a single OS volume, deploy targets disk 1 and can wipe the running OS.
+Without `--disk`, deploy selects the inactive OS disk when the utility can tell which disk runs. With two
+OS volumes attached it refuses an implicit target when status is missing, the memory OS is working, or a
+`boot/` marker newer than the last status could boot either disk, even if that marker names the same OS
+again. Name `--disk 1` or `--disk 2` explicitly. `--yes` is still required when the install would wipe the
+disk that runs now. On a single OS volume, deploy targets disk 1 and can wipe the running OS.
 
 Setup, deploy and boot each write the request and reboot the instance once through EC2.
 `--no-wait` skips waiting for status and SSM after requesting the reboot. Follow progress with
@@ -154,7 +157,9 @@ bootable or be part of this install.
 The memory OS installs disk 1 first if requested, then disk 2. It removes the target's `/diskN/image`
 completion marker on disk 0 before running the built-in installer or custom scripts. Scripts run as
 root with `EIB_DISK=1` or `EIB_DISK=2`. Call the built-in installer from a script to install just that disk.
-The parent process handles S3 cleanup, GRUB selection and reboot.
+The parent process handles S3 cleanup, GRUB selection and reboot. Before each built-in wipe and before it
+clears request markers after a disk finishes, the memory OS reads S3 again. Hold or a superseding request
+stops cleanly. Formatting that has already started is not reversed.
 
 The following example uses `STAGE0_SCRIPTS=10-prepare-data-disk.sh,50-install.sh,90-report.sh`.
 Use the first script only if `/dev/sdf` is reserved for a blank data volume you want to format.
@@ -231,9 +236,13 @@ show all the request objects after removing `hold`. Preserve the settings and st
 | Install disk 2 and boot it | `boot/disk0`, `disk2/install`, `disk2/nextboot` |
 | Install both and boot disk 1 | `boot/disk0`, `disk1/install`, `disk2/install`, `disk1/nextboot` |
 
-S3 changes across several objects are not atomic. Coordinate writers and confirm any wipe before
-editing. To keep a reboot from acting on a partial edit, put an empty `hold` object first.
-This does not interrupt an install already in progress.
+S3 changes across several objects are not atomic and there is no claim that a full request appears
+all at once. Coordinate writers and confirm any wipe before editing. To keep a reboot from acting on a
+partial edit, put an empty `hold` object first. That does not interrupt an install already in progress or
+undo formatting once it has started on an OS volume. While the memory OS deletes request markers at the end
+of a disk, your cancel can race that cleanup. Replacing a marker with the same empty body does not always
+change its modification time, so `REQUEST_AT` from `boot/disk0` may not move and the machine may not treat the
+request as superseded.
 
 ```sh
 aws s3api put-object --bucket "$B" --key "instances/$ID/hold"
@@ -255,7 +264,9 @@ Restrict write access to requests, definitions and scripts as described in [IAM 
 GRUB selects a starting point on disk 0. The boot scripts then read the request in S3.
 [Stage 1](stage1/rootfs/usr/local/lib/ec2-install-boot/stage1.sh) writes status but leaves the
 request files alone. The [memory OS](stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh)
-handles installs and updates the request as each disk finishes.
+handles installs and updates the request as each disk finishes. With `hold` it touches no disk. With
+`boot/disk0` and one or two `install` markers it checks definitions, images and volumes before any wipe,
+installs disk 1 then disk 2 when both are requested, and updates S3 after each disk completes.
 
 | Request | If GRUB started stage 1 | If GRUB started the memory OS |
 |---|---|---|
@@ -287,6 +298,11 @@ with the image name on each OS disk, or empty when none. Then come the last line
 | `runs` | The memory OS is working, often during an install | `disk0` |
 | `stays` | The memory OS waits. The log says why | `disk0` |
 | `starts` | Stage 1 is starting its OS | `disk1` or `disk2` |
+
+On `runs`, the timestamp on the first line is the start of the current install work. The memory OS keeps it
+across retries while the log lines below may change. In a dual install it advances once when disk 1 is done
+and disk 2 is about to start. That header time is not the S3 LastModified of the status object, which moves
+on every upload.
 
 With `hold` the memory OS does not mount the OS disks. `DISK1` and `DISK2` are copied from the previous status.
 
@@ -440,13 +456,16 @@ lists `workflow boot`, `workflow deploy`, or `workflow resume` as next steps.
 
 **Failed or stuck workflow**
 
-`ec2-install-boot workflow watch i-0abc123` follows until the goal is met. It looks for a status
-newer than the request that matches the target, followed by a newer SSM ping. With `--once` it polls once
-and returns `0` for done, `1` for failure, `2` for a read error or `3` for pending.
+`ec2-install-boot workflow watch i-0abc123` follows until the goal is met. It compares S3 modification
+times on the status object to the request time, not the timestamp printed in the status header. Success
+needs a matching body, a newer status upload, then SSM after that upload. With `--once` it polls once and
+returns `0` for done, `1` for failure, `2` for a read error or `3` for pending.
 
 Watch reports failure when an OS boot ends in the memory OS, or an install is still pending when the
 memory OS stops to wait. Repair can leave installs pending under hold. Watch also checks for ten minutes
-without progress and a fifteen-minute deadline per disk during installs.
+without progress and a fifteen-minute install deadline per disk. Disk 1 is measured from the request time.
+Disk 2 in a dual install is measured from the stable `runs` header time after disk 1 completes when status
+shows one.
 
 With `--no-wait`, the workflow writes and verifies the request and asks EC2 to reboot, then exits.
 Run `workflow watch` afterward to follow the same request.
