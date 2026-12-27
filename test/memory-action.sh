@@ -1,0 +1,167 @@
+#!/bin/bash
+# Unit tests for memory_action and memory_status. Temp fixtures only; no devices or reboots.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+lib=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot
+boot_disk_sh=$repo/rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh
+install_disk_sh=$lib/install-disk.sh
+. "$lib/stage0.sh"
+. "$boot_disk_sh"
+. "$install_disk_sh"
+. "$repo/test/disk-assertions.sh"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+disk0=$tmp/disk0
+work=$tmp/work
+mkdir "$work"
+pass=0
+failures=0
+say() { echo "say: $*" >> "$work/log"; }
+die() { say "$*"; exit 1; }
+value() { sed -n "s/^$1=//p" <<< "$state"; }
+
+mount() {
+  [ "$*" = "LABEL=BOOT_CTRL $disk0" ] || die "unexpected mount $*"
+  mount_calls=$((mount_calls + 1))
+}
+
+ec2-install-boot() {
+  [[ $1 = self && $2 = status ]] || die "unexpected command $*"
+  shift 2
+  status_calls+=("$*")
+  if [ "$1" = stays ]; then
+    tail -n 1 "$work/log" > "$work/reason"
+  fi
+  return "$status_rc"
+}
+
+fill_complete() {
+  local diskN=$1 image=$2
+  mkdir -p "$disk0/$diskN"
+  printf '%s\n' "$image" > "$disk0/$diskN/image"
+  printf v > "$disk0/$diskN/stage1-vmlinuz"
+  printf i > "$disk0/$diskN/stage1-initrd.img"
+}
+
+base_state() {
+  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
+  state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
+  state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
+  state+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
+}
+
+patch_state() {
+  local key=$1 val=$2 line out=
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line == "${key}="* ]]; then line="${key}=${val}"; fi
+    out+="$line"$'\n'
+  done <<< "$state"
+  state=${out%$'\n'}
+}
+
+reset_run() {
+  memory_reboot_target=
+  memory_disk0_mounted=no
+  status_calls=()
+  status_rc=0
+  mount_calls=0
+  steps=
+  rm -rf "${disk0:?}"/*
+  mkdir -p "$disk0"
+  : > "$work/log"
+  base_state
+}
+
+preflight_installs() { steps+=check; }
+run_installs() { steps+=install; }
+
+# Include the caller's final status write for successful stays.
+act() {
+  memory_action
+  if [ -z "$memory_reboot_target" ]; then memory_status stays; fi
+}
+
+reset_run
+patch_state HOLD yes
+patch_state DISK1_INSTALL yes
+printf pending > "$disk0/note"
+act
+expect_rc hold_no_mount 0 test "$mount_calls" = 0
+expect_rc hold_no_install 0 test -z "$steps"
+expect_rc hold_preserves_images 0 test "${status_calls[*]}" = stays
+expect_out hold_preserves_note pending cat "$disk0/note"
+
+reset_run
+patch_state BOOT disk1
+patch_state PROBLEM boot/disk9
+printf 'bad switch' > "$disk0/note"
+act
+expect_rc note_before_problem 0 grep -q 'bad switch' "$work/reason"
+expect_rc consumed_note 1 test -e "$disk0/note"
+expect_rc note_prevents_reboot 0 test -z "$memory_reboot_target"
+expect_rc invalid_request 1 memory_action
+expect_rc problem_logged 0 grep -q 'boot/disk9' "$work/log"
+
+reset_run
+patch_state BOOT disk9
+expect_rc invalid_boot 1 memory_action
+
+reset_run
+patch_state BOOT disk1
+expect_rc incomplete_boot 1 memory_action
+expect_rc no_grub_marker 1 test -e "$disk0/grub-disk1"
+
+reset_run
+patch_state BOOT disk1
+fill_complete disk1 web-v1
+patch_state DISK1_KERNEL_OPTIONS 'isolcpus=1'
+act
+expect_rc boot_disk1 0 test "$memory_reboot_target" = disk1
+expect_rc disk1_marker 0 test -f "$disk0/grub-disk1"
+expect_out disk1_options isolcpus=1 read_kernel_options disk1
+
+reset_run
+patch_state BOOT disk2
+fill_complete disk2 web-v2
+write_kernel_options disk2 keep-me
+patch_state DISK2_BROKEN 'lookup failed'
+act
+expect_rc boot_disk2 0 test "$memory_reboot_target" = disk2
+expect_out boot_keep_options keep-me read_kernel_options disk2
+
+reset_run
+patch_state DISK1_INSTALL yes
+act
+expect_rc install_order 0 test "$steps" = checkinstall
+expect_rc install_stay 0 test -z "$memory_reboot_target"
+expect_rc install_reason 0 grep -q 'install is done' "$work/reason"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state NEXTBOOT disk2
+fill_complete disk2 img-two
+act
+expect_rc install_nextboot 0 test "$memory_reboot_target" = disk2
+expect_rc disk2_marker 0 test -f "$disk0/grub-disk2"
+
+reset_run
+fill_complete disk1 one
+fill_complete disk2 two
+memory_mount_disk0
+memory_status runs
+boot_status starts disk2
+expect_rc boot_status_triple 0 test "${status_calls[0]}" = 'runs disk0 one two'
+expect_rc stage1_status_triple 0 test "${status_calls[1]}" = 'starts disk2 one two'
+
+reset_run
+status_rc=75
+patch_state BOOT disk1
+fill_complete disk1 web-v1
+act
+expect_rc status_failure_does_not_block_boot 0 test "$memory_reboot_target" = disk1
+
+echo "memory-action.sh: $pass passed, $failures failed"
+[ "$failures" = 0 ]

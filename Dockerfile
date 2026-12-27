@@ -41,10 +41,10 @@ COPY test/disks.sh test/
 COPY rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh rootfs/usr/local/lib/ec2-install-boot/
 COPY stage0/rootfs/usr/local/lib/ec2-install-boot/install-disk.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
 COPY stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
-COPY test/disk-assertions.sh test/boot-disk.sh test/install-disk.sh test/preflight.sh test/complete-request.sh test/install-builtin.sh test/run-installs.sh test/
+COPY test/disk-assertions.sh test/boot-disk.sh test/install-disk.sh test/preflight.sh test/complete-request.sh test/install-builtin.sh test/run-installs.sh test/memory-action.sh test/
 USER 65534:65534
 RUN bash test/disks.sh && bash test/boot-disk.sh && bash test/install-disk.sh && bash test/preflight.sh \
- && bash test/complete-request.sh && bash test/install-builtin.sh && bash test/run-installs.sh && touch /tmp/ok
+ && bash test/complete-request.sh && bash test/install-builtin.sh && bash test/run-installs.sh && bash test/memory-action.sh && touch /tmp/ok
 
 # The unit tests run side by side.
 FROM scratch AS unit

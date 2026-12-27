@@ -2,6 +2,19 @@
 # and defines die(). Paths are $disk0/disk1/ and $disk0/disk2/ for stage 1 payloads,
 # and $disk0/grub-disk1 and $disk0/grub-disk2 for which stage 1 GRUB starts.
 
+# boot_status <word> <boot>: write instances/<id>/status with image names read from disk 0.
+boot_status() {
+  local word=$1 boot=$2 d1= d2=
+  if [ -s "$disk0/disk1/image" ]; then
+    d1=$(< "$disk0/disk1/image") || say "cannot read the image name for disk 1"
+  fi
+  if [ -s "$disk0/disk2/image" ]; then
+    d2=$(< "$disk0/disk2/image") || say "cannot read the image name for disk 2"
+  fi
+  ec2-install-boot self status "$word" "$boot" "$d1" "$d2" ||
+    say "cannot write the status to S3, going on"
+}
+
 # Only the memory OS writes image, after the install has succeeded.
 complete_os() {
   local file
