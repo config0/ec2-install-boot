@@ -286,7 +286,7 @@ func TestBootSettingsInstallRejectsCLIFlagImages(t *testing.T) {
 			if bad.found != nil {
 				t.Fatalf("bad disk must not export settings to the shell: %+v", bad.found)
 			}
-			body := formatTwoDiskSelfShow(req, got)
+			body := formatTwoDiskSelfShow(req, got, "absent")
 			if strings.Contains(body, tc.badValue+"\n") && strings.Contains(body, tc.badKey+"="+tc.badValue) {
 				t.Fatalf("self show must not pass flag image to shell:\n%s", body)
 			}

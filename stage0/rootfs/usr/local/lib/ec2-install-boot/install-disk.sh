@@ -55,6 +55,55 @@ disk_install_requested() {
   [ "$(disk_setting "$1" INSTALL)" = yes ]
 }
 
+# The time of boot/disk0 when the install loop started (section 3). A newer value means cancellation.
+install_request_at=
+install_request_hold=
+install_request_problem=
+install_request_nextboot=
+
+begin_install_work() {
+  install_request_at=$(value REQUEST_AT)
+  [ -n "$install_request_at" ] || die "REQUEST_AT is missing"
+  install_request_hold=$(value HOLD)
+  install_request_problem=$(value PROBLEM)
+  install_request_nextboot=$(value NEXTBOOT)
+  [ "$install_request_hold" = no ] || die "hold is in S3: nothing is installed"
+  [ -z "$install_request_problem" ] || die "there is $install_request_problem: nothing is installed"
+  [ "$(value BOOT)" = disk0 ] || die "BOOT is $(value BOOT): expected disk0 for an install"
+}
+
+install_yes_no() {
+  disk_install_requested "$1" && printf yes || printf no
+}
+
+# Fetch a fresh self show and compare it to begin_install_work. want1 and want2 are yes or no.
+stop_install_on_supersession() {
+  say "a newer request is in S3: stopping the install"
+  exit 0
+}
+
+assert_install_request_unchanged() {
+  local want1=$1 want2=$2 saved got1 got2
+  saved=$state
+  state=$(ec2-install-boot self show) || exit $?
+  [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
+  if [ "$(value REQUEST_AT)" != "$install_request_at" ]; then
+    stop_install_on_supersession
+  fi
+  if [ "$(value HOLD)" != "$install_request_hold" ] ||
+    [ "$(value PROBLEM)" != "$install_request_problem" ] ||
+    [ "$(value BOOT)" != disk0 ] ||
+    [ "$(value NEXTBOOT)" != "$install_request_nextboot" ]; then
+    stop_install_on_supersession
+  fi
+  got1=$(install_yes_no disk1)
+  got2=$(install_yes_no disk2)
+  if [ "$got1" != "$want1" ] || [ "$got2" != "$want2" ]; then
+    state=$saved
+    die "install markers in S3 are $got1 and $got2, expected $want1 and $want2"
+  fi
+}
+
 # When disk 0 shows a complete nextboot disk that is not being reinstalled, the
 # OS volume must carry DISK$n. find_os_disk may pick a blank disk for a new
 # install; that is not enough for an OS that already exists.
@@ -134,10 +183,11 @@ finish_install() {
   say "finished install on $diskN: $stage2_image"
 }
 
-# complete_install_request <diskN>: after one disk's install succeeded (section 7).
+# complete_install_request <diskN> <want1> <want2>: after one disk's install succeeded (section 7).
 complete_install_request() {
-  local diskN=$1 id next
+  local diskN=$1 want1=$2 want2=$3 id next
   check_install_disk "$diskN"
+  assert_install_request_unchanged "$want1" "$want2"
   id=$(value INSTANCE_ID)
   [ -n "$id" ] || die "INSTANCE_ID is missing"
   # The first install of a pair leaves nextboot for the second one.
@@ -152,7 +202,7 @@ complete_install_request() {
   fi
   ec2-install-boot self delete "instances/$id/$diskN/install" || exit $?
   if [ -n "$next" ]; then
-    EIB_SELF_BOOT_INSTALL_COMPLETE=1 ec2-install-boot self boot "$next" || exit $?
+    EIB_SELF_BOOT_INSTALL_COMPLETE=$install_request_at ec2-install-boot self boot "$next" || exit $?
   fi
 }
 
@@ -179,9 +229,17 @@ run_script_builtin() {
 }
 
 run_one_disk_install() {
-  local target=$1 name rc list
+  local target=$1 name rc list want1 want2
   check_install_disk "$target"
   [ -n "${install_device[$target]:-}" ] || die "install on $target has no device from preflight"
+  if [ "$target" = disk1 ]; then
+    want1=yes
+    disk_install_requested disk2 && want2=yes || want2=no
+  else
+    want1=no
+    want2=yes
+  fi
+  assert_install_request_unchanged "$want1" "$want2"
   memory_status runs
   begin_install "$target"
   list=$(disk_setting "$target" STAGE0_SCRIPTS)
@@ -207,14 +265,18 @@ run_one_disk_install() {
   # The next boot request is checked against the images in status. Publish
   # the completed image before S3 starts pointing at it, even on a first install.
   memory_status runs yes
-  complete_install_request "$target"
+  complete_install_request "$target" "$want1" "$want2"
 }
 
 # run_installs: disk 1, then disk 2. Stops on the first failure without touching later disks.
 run_installs() {
-  local target
+  local target started=
   for target in disk1 disk2; do
     disk_install_requested "$target" || continue
+    if [ -z "$started" ]; then
+      begin_install_work
+      started=yes
+    fi
     run_one_disk_install "$target"
   done
 }

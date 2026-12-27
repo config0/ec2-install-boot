@@ -20,8 +20,8 @@ func emptyDiskBlock(n int, install bool) string {
 
 func TestFormatTwoDiskSelfShowHold(t *testing.T) {
 	req := bootRequestFromNames([]string{"hold", bootDisk1, "disk1/install"})
-	want := req.twoDiskHeader() + emptyDiskBlock(1, false) + emptyDiskBlock(2, false)
-	if got := formatTwoDiskSelfShow(req, bootSettings{}); got != want {
+	want := req.twoDiskHeader() + emptyDiskBlock(1, false) + emptyDiskBlock(2, false) + "REQUEST_AT=absent\n"
+	if got := formatTwoDiskSelfShow(req, bootSettings{}, "absent"); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
 }
@@ -31,8 +31,8 @@ func TestFormatTwoDiskSelfShowInvalidRequest(t *testing.T) {
 	if req.problem == "" {
 		t.Fatal("want E2")
 	}
-	want := req.twoDiskHeader() + emptyDiskBlock(1, false) + emptyDiskBlock(2, false)
-	if got := formatTwoDiskSelfShow(req, bootSettings{}); got != want {
+	want := req.twoDiskHeader() + emptyDiskBlock(1, false) + emptyDiskBlock(2, false) + "REQUEST_AT=absent\n"
+	if got := formatTwoDiskSelfShow(req, bootSettings{}, "absent"); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
 }
@@ -70,8 +70,9 @@ DISK2_STAGE1_IMAGE=
 DISK2_STAGE2_IMAGE=
 DISK2_TRANSITION=
 DISK2_KERNEL_OPTIONS=on-d2
+REQUEST_AT=absent
 `
-	if got := formatTwoDiskSelfShow(req, set); got != want {
+	if got := formatTwoDiskSelfShow(req, set, "absent"); got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
 	}
 }
@@ -86,7 +87,7 @@ func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := formatTwoDiskSelfShow(req, set)
+	body := formatTwoDiskSelfShow(req, set, "absent")
 	if !strings.Contains(body, "DISK1_BROKEN=instances/i-1/disk1/definition.env: STAGE0_SCRIPTS") {
 		t.Fatalf("disk1 broken: %s", body)
 	}
@@ -95,6 +96,55 @@ func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
 	}
 	if !strings.Contains(body, "DISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=") {
 		t.Fatalf("disk2 broken must be empty: %s", body)
+	}
+}
+
+func TestTwoDiskSelfShowRequestAtFromListing(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := self.listRequestEntries(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAt := bootDisk0RequestAt("i-1", entries)
+	listed := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listed++
+		}
+		return 0, ""
+	}
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if listed != 1 {
+		t.Fatalf("want one instance list, got %d", listed)
+	}
+	if !strings.HasSuffix(buf.String(), "REQUEST_AT="+wantAt+"\n") {
+		t.Fatalf("output:\n%s", buf.String())
+	}
+}
+
+func TestTwoDiskSelfShowRequestAtAbsent(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk1", "")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "REQUEST_AT=absent\n") {
+		t.Fatalf("output:\n%s", buf.String())
 	}
 }
 

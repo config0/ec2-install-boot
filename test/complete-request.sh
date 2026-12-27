@@ -7,6 +7,7 @@ install_disk_sh=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot/install-disk.
 bucket=$(mktemp -d)
 pass=0
 failures=0
+request_at=2026-12-26T12:00:00.123456789Z
 trap 'rm -rf "$bucket"' EXIT
 say() { :; }
 die() { echo "die: $*" >&2; exit 1; }
@@ -25,22 +26,26 @@ touch_marker() {
 
 has_marker() { [ -e "$bucket/$1" ]; }
 
-# Compare each request to the expected writes. The temporary directory is
-# shared with the subshell so a failing command cannot hide later calls.
 reset_bucket() {
+  local next=$1
+  shift
   rm -rf "$bucket/instances"
   : > "$bucket/calls"
   fail_at=
   fail_code=1
-  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\n'
-  state+="NEXTBOOT=$1"$'\n'
-  [ -z "$1" ] || touch_marker "instances/i-test/$1/nextboot"
-  shift
+  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\n'
+  state+="REQUEST_AT=$request_at"$'\n'
+  state+="NEXTBOOT=$next"$'\n'
+  [ -z "$next" ] || touch_marker "instances/i-test/$next/nextboot"
   touch_marker instances/i-test/boot/disk0
   for disk in "$@"; do
     state+="${disk^^}_INSTALL=yes"$'\n'
     touch_marker "instances/i-test/$disk/install"
   done
+  install_request_at=$request_at
+  install_request_hold=no
+  install_request_problem=
+  install_request_nextboot=$next
 }
 
 # Check the ordering rules after every successful mutation, including
@@ -58,11 +63,17 @@ ec2-install-boot() {
   echo "$*" >> "$bucket/calls"
   [ "$*" != "$fail_at" ] || return "$fail_code"
   case "$1 $2" in
+    "self show")
+      printf '%s' "$state" ;;
     "self delete")
-      has_marker "$3" || die "unexpected delete: $3"
-      rm "$bucket/$3" ;;
+      case $3 in
+        */disk1/install) state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$state") ;;
+        */disk2/install) state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$state") ;;
+        */nextboot) state=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' <<< "$state") ;;
+      esac
+      rm -f "$bucket/$3" ;;
     "self boot")
-      [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = 1 ] ||
+      [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = "$install_request_at" ] ||
         die "self boot without install-complete guard"
       rm -f "$bucket/instances/i-test/boot/disk0"
       valid_state || die "invalid state while changing the boot target"
@@ -78,13 +89,18 @@ for next in '' disk1 disk2; do
     reset_bucket "$next" $targets
     want=()
     if [ "$targets" = 'disk1 disk2' ]; then
-      complete_install_request disk1
-      want+=("self delete instances/i-test/disk1/install")
+      complete_install_request disk1 yes yes
+      want+=("self show" "self delete instances/i-test/disk1/install")
       has_marker instances/i-test/disk2/install || die "cleared the second request early"
       [ -z "$next" ] || has_marker "instances/i-test/$next/nextboot" || die "cleared nextboot early"
     fi
     last=${targets##* }
-    complete_install_request "$last"
+    if [ "$last" = disk1 ]; then
+      complete_install_request "$last" yes no
+    else
+      complete_install_request "$last" no yes
+    fi
+    want+=("self show")
     [ -z "$next" ] || want+=("self delete instances/i-test/$next/nextboot")
     want+=("self delete instances/i-test/$last/install")
     [ -z "$next" ] || want+=("self boot $next")
@@ -103,20 +119,32 @@ for fail in "$first" "$clear" "$last" "$boot"; do
   fail_code=75
   disk=disk2
   case $fail in
-    "$first") disk=disk1; want=("$first") ;;
-    "$clear") want=("$clear") ;;
-    "$last") want=("$clear" "$last") ;;
-    "$boot") want=("$clear" "$last" "$boot"); fail_code=1 ;;
+    "$first") disk=disk1; want=("self show" "$first") ;;
+    "$clear") want=("self show" "$clear") ;;
+    "$last") want=("self show" "$clear" "$last") ;;
+    "$boot") want=("self show" "$clear" "$last" "$boot"); fail_code=1 ;;
   esac
   if [ "$disk" = disk2 ]; then
-    complete_install_request disk1
+    complete_install_request disk1 yes yes
     : > "$bucket/calls"
   fi
-  expect_rc "failure at $fail" "$fail_code" complete_install_request "$disk"
+  if [ "$disk" = disk1 ]; then
+    expect_rc "failure at $fail" "$fail_code" complete_install_request disk1 yes yes
+  else
+    expect_rc "failure at $fail" "$fail_code" complete_install_request disk2 no yes
+  fi
   expect_out "stop at $fail" "$(printf '%s\n' "${want[@]}")" cat "$bucket/calls"
   valid_state || die "invalid request left after $fail"
 done
 
-expect_die bad_disk "unknown OS disk" complete_install_request disk0
+# delete on an absent marker succeeds like S3.
+reset_bucket '' disk1
+rm -f "$bucket/instances/i-test/disk1/install"
+state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$state")
+ec2-install-boot self delete instances/i-test/disk1/install
+echo "PASS: self delete on absent install marker"
+pass=$((pass + 1))
+
+expect_die bad_disk "unknown OS disk" complete_install_request disk0 yes no
 echo "complete-request.sh: $pass passed, $failures failed"
 [ "$failures" -eq 0 ]

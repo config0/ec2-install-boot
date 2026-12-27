@@ -65,12 +65,17 @@ func selfBoot(ctx context.Context, disk string) error {
 	guarded := os.Getenv(envSelfBootInstallComplete) != ""
 	var checkedNames []string
 	if guarded {
-		checkedNames, err = t.listRequestNames(ctx)
-		if err != nil {
-			return fmt.Errorf("install-complete self boot: %w", err)
+		checkedEntries, listErr := t.listRequestEntries(ctx)
+		if listErr != nil {
+			return fmt.Errorf("install-complete self boot: %w", listErr)
 		}
+		checkedNames = namesFromListing(t.id, checkedEntries)
 		if err := installCompleteSelfBootOK(checkedNames, disk); err != nil {
 			return err
+		}
+		savedAt := os.Getenv(envSelfBootInstallComplete)
+		if at := bootDisk0RequestAt(t.id, checkedEntries); at != savedAt {
+			return fmt.Errorf("install-complete self boot: boot/disk0 request time is %s, not %s", at, savedAt)
 		}
 	}
 	prefix := instanceFile(t.id, "boot/")

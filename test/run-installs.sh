@@ -22,6 +22,9 @@ value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 calls=()
 s3_calls=()
+request_at=2026-12-26T12:00:00.123456789Z
+request_at_new=2026-12-26T13:00:00.000000000Z
+show_state=
 
 write_invoke_lib() {
   cat > "$work/invoke-lib.sh" <<EOF
@@ -53,6 +56,7 @@ work=$(mktemp -d)
 . "$boot_disk_sh"
 # shellcheck source=/dev/null
 . "$install_disk_sh"
+real_complete_install_request=$(declare -f complete_install_request)
 . "$repo/test/disk-assertions.sh"
 
 stopping() { [ -f "$work/stopping" ]; }
@@ -63,19 +67,30 @@ begin_install() { log_call "begin_install $1"; rm -f "$disk0/$1/image"; }
 complete_os() {
   [ -s "$disk0/$1/image" ]
 }
-complete_install_request() {
+complete_install_request_mock() {
   log_call "complete_install_request $1"
   s3_calls+=("complete_install_request $1")
   echo "complete_install_request $1" >> "$work/s3-log"
+  case $1 in
+    disk1) show_state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$show_state") ;;
+    disk2) show_state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$show_state") ;;
+  esac
 }
+complete_install_request() { complete_install_request_mock "$@"; }
 install_builtin() {
   log_call "install_builtin $1"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
 }
-ec2-install-boot() { die "unexpected ec2-install-boot: $*"; }
+ec2-install-boot() {
+  case "$1 $2" in
+    "self show") printf '%s' "$show_state" ;;
+    *) die "unexpected ec2-install-boot: $*" ;;
+  esac
+}
 
 base_state() {
   state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state+="REQUEST_AT=$request_at"$'\n'
   state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
@@ -84,21 +99,55 @@ base_state() {
 
 patch_state() {
   state=$(sed "s/^${1}=.*/${1}=${2}/" <<< "$state")
+  show_state=$state
 }
 
 reset_fixture() {
   base_state
+  show_state=$state
+  complete_install_request() { complete_install_request_mock "$@"; }
   calls=()
   s3_calls=()
   install_device=()
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
+  rm -f "$work/s3-log" "$work/calls-log"
+}
+
+enable_s3_stub() {
+  cancel_after_disk1_s3=
+  eval "$real_complete_install_request"
+  ec2-install-boot() {
+    case "$1 $2" in
+      "self show") printf '%s' "$show_state" ;;
+      "self delete")
+        case $3 in
+          */disk1/install)
+            show_state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' <<< "$show_state")
+            if [ -n "${cancel_after_disk1_s3:-}" ]; then
+              show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" <<< "$show_state")
+            fi
+            ;;
+          */disk2/install) show_state=$(sed 's/^DISK2_INSTALL=yes/DISK2_INSTALL=no/' <<< "$show_state") ;;
+          */nextboot) show_state=$(sed 's/^NEXTBOOT=.*/NEXTBOOT=/' <<< "$show_state") ;;
+        esac
+        echo "self delete $3" >> "$work/s3-log"
+        ;;
+      "self boot")
+        [ "${EIB_SELF_BOOT_INSTALL_COMPLETE:-}" = "$request_at" ] ||
+          die "self boot without install-complete guard"
+        echo "self boot $3" >> "$work/s3-log"
+        ;;
+      *) die "unexpected ec2-install-boot: $*" ;;
+    esac
+  }
 }
 
 set_requested() {
   local diskN=$1 n
   n=${diskN#disk}
   patch_state "DISK${n}_INSTALL" yes
+  show_state=$state
   install_device[$diskN]=$work/device-$n
   mkdir -p "$work/$diskN/stage0.d"
 }
@@ -254,6 +303,47 @@ fi
 
 bad_builtin() { EIB_DISK=3 run_script_builtin; }
 expect_die builtin_bad_disk "EIB_DISK must be" bad_builtin
+
+# Cancellation just before S3 cleanup: install finished, then a newer boot/disk0 request.
+reset_fixture
+set_requested disk1
+enable_s3_stub
+install_builtin() {
+  log_call "install_builtin $1"
+  printf 'img-%s\n' "$1" > "$disk0/$1/image"
+  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" <<< "$show_state")
+}
+expect_rc cancel_before_cleanup 0 run_installs
+if [ ! -s "$work/s3-log" ] && [ -s "$disk0/disk1/image" ]; then
+  echo "PASS: cancellation before cleanup leaves S3 untouched"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancellation before cleanup"
+  failures=$((failures + 1))
+fi
+
+# Cancellation after disk 1 in a pair: disk 2 never starts, newer request survives.
+reset_fixture
+set_requested disk1
+set_requested disk2
+enable_s3_stub
+cancel_after_disk1_s3=yes
+install_builtin() {
+  log_call "install_builtin $1"
+  printf 'img-%s\n' "$1" > "$disk0/$1/image"
+}
+expect_rc cancel_before_disk2 0 run_installs
+if [ -s "$disk0/disk1/image" ] && [ ! -e "$disk0/disk2/image" ] &&
+  grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
+  ! grep -Fq 'begin_install disk2' "$work/calls-log"; then
+  echo "PASS: cancellation before disk2 leaves disk2 untouched"
+  pass=$((pass + 1))
+else
+  echo "FAIL: cancellation before disk2"
+  echo "s3: $(cat "$work/s3-log" 2>/dev/null || true)"
+  echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
 
 echo "run-installs.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

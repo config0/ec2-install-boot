@@ -4,13 +4,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 )
 
 func TestSelfRequestOutputSingleLine(t *testing.T) {
 	r := bootRequestFromNames([]string{"boot/typo\nDISK1_INSTALL=yes\r\x00\x1b", "disk1/install"})
-	got := formatTwoDiskSelfShow(r, bootSettings{})
-	if strings.Count(got, "\n") != 20 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
+	got := formatTwoDiskSelfShow(r, bootSettings{}, "absent")
+	if strings.Count(got, "\n") != 21 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
 		t.Fatalf("a malformed S3 key changed the request fields: %q", got)
 	}
 }
@@ -94,6 +95,24 @@ func TestBootRequestFromNamesIgnoresUnrelatedKeys(t *testing.T) {
 	r := bootRequestFromNames(names)
 	if r.boot != "disk2" || r.problem != "" {
 		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestBootDisk0RequestAt(t *testing.T) {
+	const id = "i-1"
+	when := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
+	entries := []entry{{key: instanceFile(id, bootDisk0), modified: when}}
+	if got := bootDisk0RequestAt(id, entries); got != when.Format(time.RFC3339Nano) {
+		t.Fatalf("got %q", got)
+	}
+	if bootDisk0RequestAt(id, nil) != "absent" {
+		t.Fatal("no entries")
+	}
+	if bootDisk0RequestAt(id, []entry{{key: instanceFile(id, "hold")}}) != "absent" {
+		t.Fatal("no boot/disk0")
+	}
+	if bootDisk0RequestAt(id, []entry{{key: instanceFile(id, bootDisk0)}}) != "absent" {
+		t.Fatal("zero time")
 	}
 }
 

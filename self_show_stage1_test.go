@@ -37,7 +37,7 @@ func TestStage1TwoDiskSelfShowListsWithoutSettingsReads(t *testing.T) {
 	if !strings.HasPrefix(out, "INSTANCE_ID=i-1\n") || !strings.Contains(out, "BOOT=disk1\n") {
 		t.Fatalf("want request lines from listing only:\n%s", out)
 	}
-	for _, line := range []string{"DISK1_KERNEL_OPTIONS=\n", "DISK2_KERNEL_OPTIONS=\n"} {
+	for _, line := range []string{"DISK1_KERNEL_OPTIONS=\n", "DISK2_KERNEL_OPTIONS=\n", "REQUEST_AT=absent\n"} {
 		if !strings.Contains(out, line) {
 			t.Fatalf("missing %q in\n%s", line, out)
 		}

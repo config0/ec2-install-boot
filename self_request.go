@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -61,13 +62,32 @@ func namesFromListing(id string, entries []entry) []string {
 	return names
 }
 
+// listRequestEntries lists instances/<id>/ in S3 with no cache.
+func (t thisInstance) listRequestEntries(ctx context.Context) ([]entry, error) {
+	return t.bucket.list(ctx, instanceFile(t.id, ""))
+}
+
 // listRequestNames lists instances/<id>/ in S3 with no cache.
 func (t thisInstance) listRequestNames(ctx context.Context) ([]string, error) {
-	entries, err := t.bucket.list(ctx, instanceFile(t.id, ""))
+	entries, err := t.listRequestEntries(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return namesFromListing(t.id, entries), nil
+}
+
+// bootDisk0RequestAt is the S3 LastModified of boot/disk0 in UTC RFC3339Nano, or absent when there is no boot/disk0.
+func bootDisk0RequestAt(id string, entries []entry) string {
+	key := instanceFile(id, bootDisk0)
+	for _, e := range entries {
+		if e.key == key {
+			if e.modified.IsZero() {
+				return "absent"
+			}
+			return e.modified.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return "absent"
 }
 
 // Only pass actionable markers to the boot scripts for a valid unheld request.
@@ -113,23 +133,26 @@ func diskSelfShowLines(n int, install bool, d diskBootSettings) string {
 
 // formatTwoDiskSelfShow is the section 9 self show output, without INSTANCE_ID. Tests and the boot
 // scripts compare whole lines, so the order and keys stay fixed.
-func formatTwoDiskSelfShow(req bootRequest, set bootSettings) string {
+func formatTwoDiskSelfShow(req bootRequest, set bootSettings, requestAt string) string {
 	return req.twoDiskHeader() +
 		diskSelfShowLines(1, req.disk1Install, set.Disk1) +
-		diskSelfShowLines(2, req.disk2Install, set.Disk2)
+		diskSelfShowLines(2, req.disk2Install, set.Disk2) +
+		"REQUEST_AT=" + requestAt + "\n"
 }
 
 // twoDiskSelfShow collects the whole request before writing any lines to the boot script.
 func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error {
-	names, err := t.listRequestNames(ctx)
+	entries, err := t.listRequestEntries(ctx)
 	if err != nil {
 		return err
 	}
+	names := namesFromListing(t.id, entries)
 	req := bootRequestFromNames(names)
 	set, err := bootSettingsForRequest(ctx, t.bucket, t.id, t.group, req)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, set))
+	requestAt := bootDisk0RequestAt(t.id, entries)
+	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, set, requestAt))
 	return err
 }
