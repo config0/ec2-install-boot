@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
@@ -978,13 +979,13 @@ func operatorRequestRefused(id string, errs []string) error {
 	return fmt.Errorf("%s: nothing was written, so do not reboot: %s", id, msg)
 }
 
-func (a *account) putInstanceMark(ctx context.Context, id, rel string) error {
+func (a *account) putInstanceMark(ctx context.Context, id, rel string, body []byte) error {
 	key := instanceFile(id, rel)
 	o, err := a.read(ctx, key)
 	if err != nil {
 		return err
 	}
-	return a.put(ctx, key, nil, &o)
+	return a.put(ctx, key, body, &o)
 }
 
 func (a *account) deleteInstanceMark(ctx context.Context, id, rel string) error {
@@ -1011,7 +1012,13 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 			return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
 		}
 	}
-	if err := a.putInstanceMark(ctx, m.id, wantBoot); err != nil {
+	var disk0RequestID string
+	if wantBoot == bootDisk0 {
+		disk0RequestID = rand.Text()
+		if err := a.putInstanceMark(ctx, m.id, wantBoot, []byte(disk0RequestID)); err != nil {
+			return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
+		}
+	} else if err := a.putInstanceMark(ctx, m.id, wantBoot, nil); err != nil {
 		return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
 	}
 
@@ -1027,7 +1034,7 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		for _, disk := range []string{"disk1/", "disk2/"} {
 			key := disk + action
 			if filePresent(preview.files, key) && !filePresent(m.files, key) {
-				if err := a.putInstanceMark(ctx, m.id, key); err != nil {
+				if err := a.putInstanceMark(ctx, m.id, key, nil); err != nil {
 					return machine{}, fmt.Errorf("%s: could not set %s, so do not reboot: %w", m.id, key, err)
 				}
 			}
@@ -1050,6 +1057,15 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 	}
 	if key := operatorMarkerMismatch(preview.files, out.files); key != "" {
 		return machine{}, fmt.Errorf("%s: %s changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
+	}
+	if disk0RequestID != "" {
+		got, found, err := a.fresh().get(ctx, instanceFile(m.id, bootDisk0))
+		if err != nil {
+			return machine{}, fmt.Errorf("%s: wrote the request but could not read boot/disk0 back, so do not reboot: %w", m.id, err)
+		}
+		if !found || string(got) != disk0RequestID {
+			return machine{}, fmt.Errorf("%s: boot/disk0 changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, m.id)
+		}
 	}
 	return out, nil
 }

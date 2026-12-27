@@ -1623,6 +1623,59 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	}
 }
 
+func TestOperatorBootDisk0RequestID(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
+
+	w.Calls()
+	w.ok("instance install i-1 --disk 1")
+	first := w.bucket()["instances/i-1/boot/disk0"]
+	if first == "" {
+		t.Fatal("boot/disk0 must carry a request id")
+	}
+	for _, key := range []string{
+		"instances/i-1/disk1/install",
+		"instances/i-1/disk1/nextboot",
+		"instances/i-1/disk2/install",
+		"instances/i-1/disk2/nextboot",
+	} {
+		if body, ok := w.bucket()[key]; ok && body != "" {
+			t.Fatalf("%s must be empty, got %q", key, body)
+		}
+	}
+
+	w.Calls()
+	w.ok("instance boot i-1 --disk 0")
+	second := w.bucket()["instances/i-1/boot/disk0"]
+	if second == "" || second == first {
+		t.Fatalf("boot/disk0 ids must differ: %q vs %q", first, second)
+	}
+
+	w.Calls()
+	before := w.bucket()["instances/i-1/boot/disk0"]
+	w.refused("instance install i-1 --disk 1", "may run now", "--yes")
+	if got := w.bucket()["instances/i-1/boot/disk0"]; got != before {
+		t.Fatalf("cancelled install changed boot/disk0: %q -> %q", before, got)
+	}
+
+	w.write("instances/i-1/status", statusBody(starts, "disk1", w.two, ""))
+	w.write("instances/i-1/boot/disk1", "")
+	w.Calls()
+	written := false
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:PutObject instances/i-1/boot/disk0" {
+			written = true
+		}
+		if written && call == "s3:ListBucket" {
+			w.write("instances/i-1/boot/disk0", "replaced")
+		}
+		return 0, ""
+	}
+	w.fails("instance boot i-1 --disk 0 --reboot", "do not reboot")
+	w.rebooted("boot/disk0 replaced during readback")
+	w.Fail = nil
+}
+
 func TestOperatorStaleBootDiskRunsDisk0Uncertain(t *testing.T) {
 	w := newWorld(t)
 	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
@@ -1630,6 +1683,7 @@ func TestOperatorStaleBootDiskRunsDisk0Uncertain(t *testing.T) {
 	w.aged("instances/i-1/boot/disk1", "", 3*time.Hour)
 
 	w.refused("instance install i-1 --disk 1", "may run now", "--yes")
+	w.refused("workflow deploy i-1", "may run now", "--yes")
 
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.refused("workflow deploy i-1", "pick a disk")
