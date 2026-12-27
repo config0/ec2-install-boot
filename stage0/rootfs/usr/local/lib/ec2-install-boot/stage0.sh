@@ -23,29 +23,16 @@ memory_suppress_exit_stays() {
 
 # True when the install snapshot at boot is stale: S3 moved to hold, another boot, or a new request.
 memory_install_request_superseded_at_exit() {
-  local snap hold d1 d2 original_at saved_state fresh
-  saved_state=$state
-  snap=${memory_install_request_state:-}
-  [ -n "$snap" ] || return 1
-  state=$snap
-  hold=$(value HOLD)
-  d1=$(value DISK1_INSTALL)
-  d2=$(value DISK2_INSTALL)
-  if [ "$hold" = yes ] || { [ "$d1" != yes ] && [ "$d2" != yes ]; }; then
-    state=$saved_state
-    return 1
-  fi
+  local state=${memory_install_request_state:-} original_at
+  [ -n "$state" ] || return 1
   original_at=$(value REQUEST_AT)
-  fresh=$(ec2-install-boot self show) || { state=$saved_state; return 1; }
-  state=$fresh
+  state=$(ec2-install-boot self show) || return 1
   if [ "$(value HOLD)" = yes ] ||
      [ "$(value BOOT)" != disk0 ] ||
      [ "$(value REQUEST_AT)" != "$original_at" ] ||
      [ "$(value PROBLEM)" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ]; then
-    state=$saved_state
     return 0
   fi
-  state=$saved_state
   return 1
 }
 

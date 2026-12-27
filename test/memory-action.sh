@@ -130,14 +130,14 @@ act() {
 }
 
 reset_run
-patch_state PROBLEM "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM"
+patch_state PROBLEM 'the install request changed while settings were read'
 memory_action
 expect_rc failclosed_no_mount 0 test "$mount_calls" = 0
 expect_rc failclosed_no_install 0 test -z "$steps"
 : >"$work/status-calls"
 exit_trap 0
 expect_rc failclosed_skips_stays 1 grep -q '^stays ' "$work/status-calls"
-expect_rc failclosed_logged 0 grep -Fq "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" "$work/log"
+expect_rc failclosed_logged 0 grep -Fq 'the install request changed while settings were read' "$work/log"
 
 reset_run
 patch_state PROBLEM boot/disk9
@@ -433,6 +433,19 @@ memory_mount_disk0
 : >"$work/status-calls"
 exit_trap 0
 expect_rc completed_install_still_stays 0 grep -q '^stays ' "$work/status-calls"
+
+reset_run
+patch_state DISK1_INSTALL yes
+patch_state BOOT disk0
+patch_state REQUEST_AT 'snapshot-at-unchanged'
+snapshot_at_bind=$state
+memory_bind_install_request_state
+fresh_show=${snapshot_at_bind//REQUEST_AT=snapshot-at-unchanged/REQUEST_AT=2026-12-27T12:00:00Z "newer-etag"}
+memory_mount_disk0
+: >"$work/status-calls"
+exit_trap 0
+expect_rc request_at_only_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc request_at_only_supersede_keeps_snapshot 0 test "$memory_install_request_state" = "$snapshot_at_bind"
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]
