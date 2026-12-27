@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -189,6 +191,130 @@ func TestTwoDiskSelfShowSettingsFailureNoPartial(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("must not write partial output: %q", buf.Bytes())
+	}
+}
+
+func TestTwoDiskSelfShowInstallRechecksMarkers(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listed++
+		}
+		return 0, ""
+	}
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if listed != 2 {
+		t.Fatalf("want two instance lists for an install request, got %d", listed)
+	}
+	if !strings.Contains(buf.String(), "DISK1_INSTALL=yes\n") {
+		t.Fatalf("unchanged install should stay actionable:\n%s", buf.String())
+	}
+}
+
+func TestTwoDiskSelfShowInstallHoldDuringSettingsRead(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\nKERNEL_OPTIONS=old\n")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listed++
+			if listed == 2 {
+				w.write("instances/i-1/hold", "")
+			}
+		}
+		return 0, ""
+	}
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "HOLD=yes\n") {
+		t.Fatalf("hold must win over a pending install:\n%s", out)
+	}
+	if strings.Contains(out, "DISK1_INSTALL=yes\n") || strings.Contains(out, "KERNEL_OPTIONS=old\n") {
+		t.Fatalf("must not mix hold with the old install settings:\n%s", out)
+	}
+}
+
+func TestTwoDiskSelfShowInstallRollbackDuringDefinitionRead(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\nKERNEL_OPTIONS=was-read\n")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject definitions/default/definition.env" {
+			_ = os.Remove(filepath.Join(w.Dir, "instances/i-1/disk1/install"))
+		}
+		return 0, ""
+	}
+	var buf bytes.Buffer
+	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	wantProblem := failClosedAfterInstallChange().problem
+	if !strings.Contains(out, "PROBLEM="+wantProblem+"\n") {
+		t.Fatalf("want fail-closed problem, got:\n%s", out)
+	}
+	if strings.Contains(out, "DISK1_INSTALL=yes\n") || strings.Contains(out, "KERNEL_OPTIONS=was-read\n") {
+		t.Fatalf("must not act on settings read before the rollback:\n%s", out)
+	}
+	if !strings.Contains(out, "BOOT=disk0\n") {
+		t.Fatalf("want disk0 boot target:\n%s", out)
+	}
+}
+
+func TestTwoDiskSelfShowInstallRecheckListError(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk1/install", "")
+	self, err := openThisInstance(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listed++
+			if listed == 2 {
+				return 403, "AccessDenied"
+			}
+		}
+		return 0, ""
+	}
+	var buf bytes.Buffer
+	err = self.twoDiskSelfShow(t.Context(), &buf)
+	if err == nil {
+		t.Fatal("want error on the second list")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("must not write on recheck list failure: %q", buf.Bytes())
 	}
 }
 

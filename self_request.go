@@ -112,6 +112,23 @@ func (r bootRequest) twoDiskHeader() string {
 		"NEXTBOOT=" + r.nextboot + "\n"
 }
 
+// installRequestNeedsRecheck is true when self show will read install settings (section 9).
+func installRequestNeedsRecheck(req bootRequest) bool {
+	return !req.hold && req.problem == "" && (req.disk1Install || req.disk2Install)
+}
+
+func installActionUnchanged(was, now bootRequest, wasAt, nowAt string) bool {
+	return was == now && wasAt == nowAt
+}
+
+// failClosedAfterInstallChange is emitted when the request markers moved during a settings read.
+func failClosedAfterInstallChange() bootRequest {
+	return bootRequest{
+		boot:    "disk0",
+		problem: sanitizeSelfOutput("the install request changed while settings were read"),
+	}
+}
+
 func diskSelfShowLines(n int, install bool, d diskBootSettings) string {
 	prefix := fmt.Sprintf("DISK%d_", n)
 	s := prefix + "INSTALL=" + yesNo(install) + "\n" +
@@ -139,11 +156,30 @@ func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error 
 	}
 	names := namesFromListing(t.id, entries)
 	req := bootRequestFromNames(names)
+	requestAt := bootDisk0RequestAt(t.id, entries)
 	set, err := bootSettingsForRequest(ctx, t.bucket, t.id, t.group, req)
 	if err != nil {
 		return err
 	}
-	requestAt := bootDisk0RequestAt(t.id, entries)
+	if installRequestNeedsRecheck(req) {
+		entries, err = t.listRequestEntries(ctx)
+		if err != nil {
+			return err
+		}
+		names = namesFromListing(t.id, entries)
+		after := bootRequestFromNames(names)
+		afterAt := bootDisk0RequestAt(t.id, entries)
+		if !installActionUnchanged(req, after, requestAt, afterAt) {
+			set = bootSettings{}
+			switch {
+			case after.hold:
+				req = after
+			default:
+				req = failClosedAfterInstallChange()
+			}
+		}
+		requestAt = afterAt
+	}
 	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, set, requestAt))
 	return err
 }

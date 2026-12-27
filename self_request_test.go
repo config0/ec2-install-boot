@@ -116,6 +116,28 @@ func TestBootDisk0RequestAt(t *testing.T) {
 	}
 }
 
+func TestInstallActionUnchanged(t *testing.T) {
+	a := bootRequest{boot: "disk0", nextboot: "disk2", disk1Install: true, disk2Install: true}
+	b := a
+	if !installActionUnchanged(a, b, "t1", "t1") {
+		t.Fatal("same action")
+	}
+	if installActionUnchanged(a, b, "t1", "t2") {
+		t.Fatal("REQUEST_AT must match")
+	}
+	b.disk1Install = false
+	if installActionUnchanged(a, b, "t1", "t1") {
+		t.Fatal("install flags must match")
+	}
+}
+
+func TestFailClosedAfterInstallChange(t *testing.T) {
+	r := failClosedAfterInstallChange()
+	if r.hold || r.disk1Install || r.disk2Install || r.nextboot != "" || r.boot != "disk0" || r.problem == "" {
+		t.Fatalf("got %+v", r)
+	}
+}
+
 func TestNamesFromListing(t *testing.T) {
 	entries := []entry{
 		{key: "instances/i-1/hold"},
