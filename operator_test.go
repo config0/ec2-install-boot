@@ -725,6 +725,92 @@ func TestReportAfterDefinitionSet(t *testing.T) {
 	})
 }
 
+func TestReportAfterInstanceSet(t *testing.T) {
+	t.Run("disk2 settings", func(t *testing.T) {
+		w := newWorld(t)
+		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+		w.write("instances/i-1/status", statusBody(starts, "disk2", "", "img2"))
+		w.write("instances/i-1/boot/disk2", "")
+		w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+		w.ok("instance set i-1 --disk 2 --kernel-options=quiet", "KERNEL_OPTIONS", "Next boot: boots disk 2")
+	})
+
+	t.Run("unheld invalid after write", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/boot/disk2", "")
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+		w.fails("instance set i-1 --disk 1 --kernel-options=quiet", "the change is already written", "boot/", "instance show i-1")
+		if !strings.Contains(w.bucket()["instances/i-1/disk1/definition.env"], "KERNEL_OPTIONS=quiet") {
+			t.Fatal("settings should be written before readback failure")
+		}
+	})
+
+	t.Run("held invalid becomes warning", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/boot/disk2", "")
+		w.write("instances/i-1/hold", "")
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+		w.ok("instance set i-1 --disk 1 --kernel-options=quiet", "warning:", "disk 1", "Next boot: the memory OS stays (hold)")
+	})
+
+	t.Run("concurrent replacement stops batch", func(t *testing.T) {
+		w := newWorld(t)
+		w.Instances["i-2"] = fakeaws.New("web")
+		wrote := false
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:PutObject "+ownDisk1 {
+				wrote = true
+			}
+			if wrote && call == "s3:ListBucket" {
+				w.write(ownDisk1, "KERNEL_OPTIONS=other\n")
+				wrote = false
+			}
+			return 0, ""
+		}
+		w.fails("instance set i-1 i-2 --kernel-options=quiet", "the change is already written", "instance show i-1", "Not done: i-2")
+		w.has("instances/i-2/disk1/definition.env", false)
+	})
+
+	t.Run("denied list after write", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		lists := 0
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:ListBucket" {
+				lists++
+				if lists >= 2 {
+					return http.StatusForbidden, "AccessDenied"
+				}
+			}
+			return 0, ""
+		}
+		w.fails("instance set i-1 --kernel-options=quiet", "the change is already written", "could not be read back", "AccessDenied")
+	})
+}
+
+func TestCheckOverdueInstall(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"))
+	w.aged("instances/i-1/disk2/install", "", lateInstall+time.Minute)
+	w.write("instances/i-1/boot/disk0", "")
+	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+	w.ok("check", "disk2/install was set", "Last status: runs disk0", "no errors in")
+
+	w.write("instances/i-1/hold", "")
+	w.Calls()
+	out := w.ok("check")
+	if strings.Contains(out, "disk2/install was set") {
+		t.Fatalf("hold should suppress overdue install warning:\n%s", out)
+	}
+}
+
 func TestReportAfterScriptSet(t *testing.T) {
 	t.Run("script change on held machine", func(t *testing.T) {
 		w := newWorld(t)

@@ -392,7 +392,7 @@ func TestScript(t *testing.T) {
 	// An instance's list takes the place of the definition's list.
 	const own = ownDisk1
 	w.ok("definition set default --stage2-scripts fix.sh,10-disk.sh", "the next install")
-	w.ok("instance set i-1 --stage2-scripts 10-disk.sh", "stage 0 runs 10-disk.sh, fix.sh, and stays when none of them calls the built-in flow. The flow boots stage 1")
+	w.ok("instance set i-1 --stage2-scripts 10-disk.sh", "Next boot: stays in the memory OS")
 	show := w.ok("instance show i-1",
 		"DISK1_STAGE0_SCRIPTS=fix.sh,10-disk.sh\nDISK1_STAGE0_SCRIPTS_FROM="+defaultFile+"\nDISK1_STAGE0_SCRIPTS_ORDER=10-disk.sh,fix.sh\n",
 		"DISK1_STAGE2_SCRIPTS=10-disk.sh\nDISK1_STAGE2_SCRIPTS_FROM="+own+"\nDISK1_STAGE2_SCRIPTS_ORDER=10-disk.sh\n", "STATE=2\n")
@@ -764,7 +764,7 @@ func TestInstanceForgetCLI(t *testing.T) {
 func TestInstanceSet(t *testing.T) {
 	w := newWorld(t)
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
-	w.ok("instance set i-1 --definition db --stage2-image "+w.two, "i-1: DEFINITION (not set) -> db", "stage 2 boots by kexec")
+	w.ok("instance set i-1 --definition db --stage2-image "+w.two, "i-1: DEFINITION (not set) -> db", "Next boot: stays in the memory OS")
 	w.ok("instance set i-1 --stage2-image=", "STAGE2_IMAGE "+w.two+" -> (not set)")
 	if got := w.bucket()[ownDisk1]; got != "DEFINITION=db\n" {
 		t.Errorf("%s is %q", ownDisk1, got)
@@ -1567,7 +1567,7 @@ func TestInstanceInstall(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
 	w.Calls()
-	w.ok("instance install i-1 --disk 1", "disk 1 install is set", "after the install stays in the memory OS")
+	w.ok("instance install i-1 --disk 1", "disk 1 install is set", "Next boot: the memory OS installs, then stays")
 	if _, ok := w.bucket()["instances/i-1/disk1/install"]; !ok {
 		t.Fatal("disk1/install missing")
 	}
@@ -1579,7 +1579,7 @@ func TestInstanceInstall(t *testing.T) {
 
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"))
-	w.ok("instance install i-1 --disk 1,2 --boot 2 --reboot --yes", "disk 1 install is set", "disk 2 install is set", "after the install boots disk2")
+	w.ok("instance install i-1 --disk 1,2 --boot 2 --reboot --yes", "disk 1 install is set", "disk 2 install is set", "Next boot: the memory OS installs, then boots disk2")
 	b := w.bucket()
 	for _, key := range []string{
 		"instances/i-1/disk1/install",
@@ -1598,7 +1598,7 @@ func TestInstanceInstall(t *testing.T) {
 
 	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
 	w.refused("instance install i-1 --disk 1 --boot 1", "disk 1 runs now", "--yes")
-	w.ok("instance install i-1 --disk 1 --boot 1 --yes", "after the install boots disk1")
+	w.ok("instance install i-1 --disk 1 --boot 1 --yes", "Next boot: the memory OS installs, then boots disk1")
 	w.has("instances/i-1/disk1/nextboot", true)
 	w.ok("instance install i-1 --disk 2 --boot 1", "disk 2 install is set")
 	w.has("instances/i-1/disk1/install", false)
@@ -1621,7 +1621,7 @@ func TestInstanceBoot(t *testing.T) {
 	w.write("instances/i-1/disk2/nextboot", "")
 	before := w.bucket()
 	w.Calls()
-	w.ok("instance boot i-1 --disk 0", "boot/disk0 is set", "Requested boot: disk0")
+	w.ok("instance boot i-1 --disk 0", "boot/disk0 is set", "Next boot: stays in the memory OS")
 	b := w.bucket()
 	for _, key := range []string{
 		"instances/i-1/hold",
@@ -1666,7 +1666,7 @@ func TestInstanceBoot(t *testing.T) {
 	w.refused("instance boot i-1 --disk 2", "/dev/sdc", "nothing was written")
 	w.Calls()
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
-	w.ok("instance boot i-1 --disk 2", "Requested boot: disk2")
+	w.ok("instance boot i-1 --disk 2", "Next boot: boots disk 2")
 
 	w.Instances["i-2"] = fakeaws.New("web")
 	w.Instances["i-3"] = fakeaws.New("web")

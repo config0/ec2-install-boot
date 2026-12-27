@@ -553,7 +553,6 @@ func instanceSet(ctx context.Context, c *call) error {
 			return fmt.Errorf("nothing was written: %w", err)
 		}
 	}
-	ownName := fmt.Sprintf("disk%d/definition.env", disk)
 	for i, m := range machines {
 		if err := c.put(ctx, edits[i].key, []byte(edits[i].d.String()), &edits[i].old); err != nil {
 			if rest := c.args[i+1:]; len(rest) > 0 {
@@ -561,18 +560,15 @@ func instanceSet(ctx context.Context, c *call) error {
 			}
 			return err
 		}
-		m.files[ownName] = time.Now()
-		if m, err = c.machineOfDisk(ctx, m.id, m.instance, true, m.files, disk); err != nil {
-			return err
-		}
 		for _, change := range edits[i].changes {
 			c.say("%s: %s", m.label(), change)
 		}
-		for _, p := range append(c.problems(m), present(mixedPair(m.found))...) {
-			c.say("%s: warning: %s", m.label(), p)
+		if err := c.reportInstanceSettingsWrite(ctx, m, disk, edits[i].d.String()); err != nil {
+			if rest := c.args[i+1:]; len(rest) > 0 {
+				err = fmt.Errorf("%w\nNot done: %s", err, strings.Join(rest, " "))
+			}
+			return err
 		}
-		_, sentence := m.next()
-		c.say("%s: Next boot: %s", m.label(), sentence)
 	}
 	return nil
 }
@@ -710,7 +706,8 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 		return fmt.Errorf("nothing was written: %w", err)
 	}
 	var refused, cautions []string
-	for _, m := range machines {
+	next := make([]string, len(machines))
+	for i, m := range machines {
 		refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 		switch {
 		case !m.known:
@@ -722,10 +719,11 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 		case c.reboot && m.state != "running":
 			refuse("it is " + m.state + ", so it cannot be rebooted")
 		}
-		_, state, errs, warns, err := c.checkOperatorRequest(ctx, m, req)
+		preview, state, errs, warns, err := c.checkOperatorRequest(ctx, m, req)
 		if err != nil {
 			return fmt.Errorf("nothing was written: %w", err)
 		}
+		next[i] = operatorCurrentNextSentence(preview)
 		for _, w := range warns {
 			c.say("%s: warning: %s", m.label(), w)
 		}
@@ -748,9 +746,9 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	}
 	if cautions != nil && !c.yes {
 		var rows []record
-		for _, m := range machines {
+		for i, m := range machines {
 			rows = append(rows, record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state},
-				{"NEXT_BOOT", installNextSentence(req)}})
+				{"NEXT_BOOT", next[i]}})
 		}
 		if err := c.printTable(rows); err != nil {
 			return err
@@ -763,14 +761,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 		if err != nil {
 			return err
 		}
-		c.say("%s: %s. Requested boot: %s", out.label(), done, requestedBoot(out))
-		if req.install != 0 {
-			if nb := pendingNextboot(out); nb != "" {
-				c.say("%s: after the install boots %s", out.label(), nb)
-			} else {
-				c.say("%s: after the install stays in the memory OS", out.label())
-			}
-		}
+		c.say("%s: %s. Next boot: %s", out.label(), done, operatorCurrentNextSentence(out))
 		return nil
 	}, done)
 }

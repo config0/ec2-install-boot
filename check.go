@@ -106,23 +106,63 @@ func (c *call) reportAffectedLiveMachines(ctx context.Context, affected func(*ac
 		if !ok {
 			continue
 		}
-		state, errs, warns, err := fresh.evaluateOperator(ctx, m)
-		if err != nil {
-			return fmt.Errorf("%s: the change is already written, but the request could not be checked: %w. Run ec2-install-boot instance show %s", m.label(), err, m.id)
-		}
-		for _, w := range warns {
-			c.say("%s: warning: %s", m.label(), w)
-		}
-		if state == 0 {
-			failed = errors.Join(failed, fmt.Errorf("%s: the change is already written, but the request matches no valid state: %s. Run ec2-install-boot instance show %s",
-				m.label(), strings.Join(errs, "; "), m.id))
-			continue
-		}
-		for _, e := range errs {
-			c.say("%s: warning: %s", m.label(), e)
+		if err := c.reportWrittenRequest(ctx, fresh, m); err != nil {
+			failed = errors.Join(failed, err)
 		}
 	}
 	return failed
+}
+
+// The operator has already changed S3. Hold keeps the machine safe even
+// when the request under it is invalid, so report those errors as warnings.
+func (c *call) reportWrittenRequest(ctx context.Context, fresh *account, m machine) error {
+	state, errs, warns, err := fresh.evaluateOperator(ctx, m)
+	if err != nil {
+		return fmt.Errorf("%s: the change is already written, but the request could not be checked: %w. Run ec2-install-boot instance show %s", m.label(), err, m.id)
+	}
+	for _, w := range warns {
+		c.say("%s: warning: %s", m.label(), w)
+	}
+	if state == 0 {
+		return fmt.Errorf("%s: the change is already written, but the request matches no valid state: %s. Run ec2-install-boot instance show %s",
+			m.label(), strings.Join(errs, "; "), m.id)
+	}
+	for _, e := range errs {
+		c.say("%s: warning: %s", m.label(), e)
+	}
+	return nil
+}
+
+// Read the selected disk's settings and the actual request from the same fresh account.
+func (c *call) reportInstanceSettingsWrite(ctx context.Context, m machine, disk int, want string) error {
+	fresh := c.fresh()
+	failed := func(err error) error {
+		return fmt.Errorf("%s: the change is already written, but disk %d settings or request could not be read back: %w. Run ec2-install-boot instance show %s", m.label(), disk, err, m.id)
+	}
+	entries, err := fresh.list(ctx, instanceFile(m.id, ""))
+	if err != nil {
+		return failed(err)
+	}
+	out, err := fresh.machineOfDisk(ctx, m.id, m.instance, m.known, folders(entries)[m.id], disk)
+	if err != nil {
+		return failed(err)
+	}
+	key := instanceDiskDefinitionFile(m.id, disk)
+	data, found, err := fresh.get(ctx, key)
+	if err != nil {
+		return failed(err)
+	}
+	if !found || string(data) != want {
+		return failed(changedError(key))
+	}
+	for _, p := range append(fresh.problems(out), present(mixedPair(out.found))...) {
+		c.say("%s: warning: %s", m.label(), p)
+	}
+	if err := c.reportWrittenRequest(ctx, fresh, out); err != nil {
+		return err
+	}
+	c.say("%s: Next boot: %s", m.label(), operatorCurrentNextSentence(out))
+	return nil
 }
 
 func (c *call) reportMachinesUsingDefinition(ctx context.Context, name string) error {
@@ -251,11 +291,17 @@ func check(ctx context.Context, c *call) error {
 			return err
 		}
 		appendOperatorFindings(find, object, opErrs, opWarns)
-		for disk := 1; disk <= 2; disk++ {
-			key := fmt.Sprintf("disk%d/install", disk)
-			if set, ok := m.files[key]; ok && m.state == "running" && time.Since(set) > lateInstall {
-				now, _ := m.now()
-				find("WARNING", object, fmt.Sprintf("%s was set %s ago and is still there (%s). Its next boot: ec2-install-boot instance show %s", key, age(set), now, m.id))
+		if !filePresent(m.files, "hold") {
+			for disk := 1; disk <= 2; disk++ {
+				key := fmt.Sprintf("disk%d/install", disk)
+				if set, ok := m.files[key]; ok && m.state == "running" && time.Since(set) > lateInstall {
+					last := "no valid status"
+					if m.status.word != "" {
+						last = m.status.word + " " + m.status.boot
+					}
+					find("WARNING", object, fmt.Sprintf("%s was set %s ago and is still there. Last status: %s. Run ec2-install-boot instance show %s",
+						key, age(set), last, m.id))
+				}
 			}
 		}
 		c.checkAnswer(ctx, object, m.answer, find)
