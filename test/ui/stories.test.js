@@ -87,11 +87,16 @@ async function waitForServer() {
     await dialog.locator('#action-boot').selectOption('1');
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
   };
+  const confirmInstallNoNextboot = async okName => {
+    await dialog.getByText('no next boot disk is set').waitFor();
+    await dialog.getByRole('button', { name: okName, exact: true }).click();
+  };
   const queueDisk2Install = async () => {
     await dialog.locator('#action-disk').selectOption('2');
     await dialog.locator('#action-boot').selectOption('');
     await dialog.locator('input[type=checkbox]').uncheck();
     await dialog.getByRole('button', { name: 'Wipe disk 2 and install', exact: true }).click();
+    await confirmInstallNoNextboot('Wipe disk 2 and install');
   };
   const bootDisk1 = async () => {
     await dialog.locator('#action-disk').selectOption('1');
@@ -147,6 +152,7 @@ async function waitForServer() {
     for (const id of [m1, m3, m4]) {
       await open('#/machines/' + id, storyName[id]);
       await page.locator('#s-own-1 summary').click();
+      await page.locator('#own-1-DEFINITION option[value="rocky10"]').waitFor();
       await page.locator('#own-1-DEFINITION').selectOption('rocky10');
       await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
       await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-hello.sh' }).waitFor();
@@ -250,6 +256,7 @@ async function waitForServer() {
     has(disk1Before, `${ROCKY}:${COMMIT}-10-stage2`, 'story 6: disk 1 before the queue');
     await button('Install').click();
     await queueDisk2Install();
+    await machinePill('Queued').waitFor({ timeout: SLOW });
     same(
       await calls(),
       [
@@ -262,10 +269,9 @@ async function waitForServer() {
     const queuedKeys = await keys('instances/' + m1 + '/');
     same(queuedKeys.includes(`instances/${m1}/boot/disk0`), true, 'story 6: fresh boot/disk0');
     same(queuedKeys.includes(`instances/${m1}/disk2/install`), true, 'story 6: disk2/install is set');
-    has(await file(`instances/${m1}/boot/disk0`).length > 0, true, 'story 6: boot/disk0 has a new body');
+    same((await file(`instances/${m1}/boot/disk0`)).length > 0, true, 'story 6: boot/disk0 has a new body');
     same(await disk1Image(m1), disk1Before, 'story 6: disk 1 image unchanged while queued');
     same((await file(`instances/${m1}/status`)).match(/^DISK2=(.*)$/m)?.[1] ?? '', '', 'story 6: disk 2 not installed');
-    await machinePill('OS 1').waitFor();
     await button('Boot').click();
     await bootDisk1();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
@@ -315,7 +321,7 @@ async function waitForServer() {
     await calls();
     done('story 8: disk 1 overrides and install with boot disk 1');
 
-    // Story 9: registry typo and a missing script on a machine. Check finds both, and the operator repairs them.
+    // Story 9: registry typo in a definition. A script that is not in the bucket is refused before any write.
     await open('#/new-definition', 'New definition');
     await page.fill('#dn', 'typo');
     await page.fill('#f-STAGE1_IMAGE', `${ROCKY}:10-stage1`);
@@ -324,34 +330,37 @@ async function waitForServer() {
     await page.locator('main h1', { hasText: 'typo' }).waitFor();
     await open('#/machines/' + m3, 'story-03');
     await page.locator('#s-own-1 summary').click();
+    await calls();
     await page.fill('#own-1-STAGE2_SCRIPTS', 'story-nosuch.sh');
     await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-nosuch.sh' }).waitFor();
+    await page.locator('#s-own-1 .note.bad').waitFor();
+    has(await page.locator('#s-own-1 .note.bad').innerText(), 'does not exist', 'story 9: the refusal names the script');
+    same(await calls(), [], 'story 9: a bad script writes nothing');
+    same(await file(`instances/${m3}/disk1/definition.env`), 'DEFINITION=rocky10\n', 'story 9: disk settings stay as before');
     await open('#/check', 'Bucket check');
     await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).waitFor();
     has(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).innerText(), `${ROCKY}:10-stage3`, 'story 9: the finding names the image');
-    has(await page.locator('.finds li', { hasText: 'story-03' }).innerText(), 'story-nosuch.sh', 'story 9: the finding names the script');
     await open('#/definitions/typo', 'typo');
     await page.fill('#f-STAGE2_IMAGE', `${ROCKY}:10-stage2`);
     await page.getByRole('button', { name: 'Save the definition' }).click();
     await page.locator('.note.is-ok').waitFor();
-    await open('#/machines/' + m3, 'story-03');
-    await page.locator('#s-own-1 summary').click();
-    await page.fill('#own-1-STAGE2_SCRIPTS', '');
-    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-hello.sh' }).waitFor();
     has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');
     await page.getByRole('button', { name: 'Check again' }).click();
     await page.waitForTimeout(1500);
     same(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).count(), 0, 'story 9: no image finding after repair');
-    same(await page.locator('.finds li', { hasText: 'story-nosuch.sh' }).count(), 0, 'story 9: no script finding after repair');
-    done('story 9: registry typo and missing script, found and repaired');
+    done('story 9: registry typo and refused script, found and repaired');
 
     // Story 10: forget with confirm, running refused, gone machines, and deletes.
-    const forgetRun = await page.request.post(BASE + 'api/instances/forget', { data: { ids: [m1], yes: true } });
-    same(forgetRun.status(), 409, 'story 10: running forget refused even with yes');
+    await calls();
+    const forgetRunning = await page.request.post(BASE + 'api/instances/forget', { data: { ids: [m1] } });
+    same(forgetRunning.status(), 409, 'story 10: running forget refused without yes');
+    same((await forgetRunning.json()).need_yes === true, false, 'story 10: running forget is not need_yes');
+    same(await calls(), [], 'story 10: running forget touches no file');
     same((await keys('instances/' + m1 + '/')).length > 0, true, 'story 10: the running folder stays');
+    const forgetBadYes = await page.request.post(BASE + 'api/instances/forget', { data: { ids: [m1], yes: true } });
+    same(forgetBadYes.status(), 400, 'story 10: forget rejects yes');
+    has(await forgetBadYes.text(), 'yes is not allowed', 'story 10: forget names the bad field');
     const m6 = await launch('story-06');
     await control(`state?id=${m6}&state=terminated`, 'POST');
     await open('#/machines', 'Machines');
@@ -364,7 +373,11 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Delete the folder' }).click();
     await row('story-06').waitFor({ state: 'detached' });
     same(await keys('instances/' + m6 + '/'), [], 'story 10: the folder is deleted');
-    same((await calls()).some(c => c.startsWith('s3:DeleteObject instances/' + m6 + '/')), true, 'story 10: forget deletes from S3');
+    same(
+      (await calls()).filter(c => c.startsWith('s3:')).slice(0, 5),
+      [`s3:DeleteObject instances/${m6}/boot/disk0`, `s3:DeleteObject instances/${m6}/status`],
+      'story 10: forget deletes from S3',
+    );
     // A definition and a script that are in use are refused with the reason. Unused ones go.
     await open('#/definitions/rocky10', 'rocky10');
     await button('Delete rocky10').click();
