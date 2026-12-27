@@ -102,17 +102,10 @@ func decodeBody(r *http.Request, v any) error {
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
 	}
-	switch v := v.(type) {
-	case *instanceBody:
-		return decodeStrictJSON(data, v)
-	case *instanceSetBody:
-		return decodeStrictJSON(data, v)
-	default:
-		if err := json.Unmarshal(data, v); err != nil {
-			return fmt.Errorf("bad JSON: %w", err)
-		}
-		return nil
+	if len(bytes.TrimSpace(data)) == 0 {
+		data = []byte("{}")
 	}
+	return decodeStrictJSON(data, v)
 }
 
 func decodeStrictJSON(data []byte, v any) error {
