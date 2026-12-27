@@ -560,6 +560,54 @@ func TestOperatorWriteFailedPutPreservesBootMarker(t *testing.T) {
 			t.Fatalf("must not delete boot markers before a successful put: %v", w.Calls())
 		}
 	}
+	w.Fail = nil
+	w.refused("workflow deploy i-1 --definition default", "pick a disk")
+	w.refused("workflow deploy i-1 --definition default --yes", "pick a disk")
+	w.refused("instance install i-1 --disk 2", "--yes")
+}
+
+func TestOperatorStrayReportListedDeniedGetObject(t *testing.T) {
+	reportTrap := func(w *world) {
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:GetObject instances/i-1/report" {
+				w.t.Fatalf("operator paths must not read report: %s", call)
+			}
+			return 0, ""
+		}
+	}
+	setup := func(w *world) {
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/report", "2026-01-01T00:00:00Z abc left\n")
+	}
+	t.Run("show warns E7 and does not read report", func(t *testing.T) {
+		w := newWorld(t)
+		setup(w)
+		reportTrap(w)
+		out := w.ok("instance show i-1", "report:", "nothing reads")
+		if strings.Count(out, "nothing reads an object with this name") != 1 {
+			t.Fatalf("want 1 E7 warning for report in:\n%s", out)
+		}
+	})
+	t.Run("workflow boot no-wait does not read report", func(t *testing.T) {
+		w := newWorld(t)
+		setup(w)
+		reportTrap(w)
+		w.Calls()
+		w.ok("workflow boot i-1 --disk 1 --no-wait", "workflow watch")
+	})
+	t.Run("denied status read fails loud", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:GetObject instances/i-1/status" {
+				return http.StatusForbidden, "AccessDenied"
+			}
+			return 0, ""
+		}
+		w.fails("instance show i-1", "AccessDenied")
+	})
 }
 
 func TestOperatorWriteFailedPutTransientDualBootFailsSafe(t *testing.T) {

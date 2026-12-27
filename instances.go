@@ -336,7 +336,7 @@ func safer(name string, set bool) func(context.Context, *call) error {
 		var why []string // why nothing is rebooted
 		passable := true // "yes" does not pass a machine that cannot be rebooted
 		noEffect := false
-		for _, m := range machines {
+		for i, m := range machines {
 			if !m.known {
 				c.say("%s: %s, but %s: this has no effect on that machine", m.label(), done, "EC2 does not know it")
 				noEffect = true
@@ -344,6 +344,11 @@ func safer(name string, set bool) func(context.Context, *call) error {
 				c.say("%s: %s, but %s: this has no effect on that machine", m.label(), done, b)
 				noEffect = true
 			} else {
+				m, err = c.loadReportIfListed(ctx, m)
+				if err != nil {
+					return fmt.Errorf("the files are written, but the next boot could not be read: %w", err)
+				}
+				machines[i] = m
 				_, sentence := m.next()
 				c.say("%s: %s. Next boot: %s", m.label(), done, sentence)
 				if c.reboot && m.state != "running" {
@@ -436,6 +441,11 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 		}
 		var refused, cautions []string
 		for i, m := range machines {
+			var err error
+			m, err = c.loadReportIfListed(ctx, m)
+			if err != nil {
+				return fmt.Errorf("nothing was written: %w", err)
+			}
 			after := m.with(name, set)
 			refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 			caution := func(why string) { cautions = append(cautions, m.label()+": "+why) }
@@ -521,7 +531,11 @@ func riskier(name string, set bool) func(context.Context, *call) error {
 				err = c.delete(ctx, instanceFile(m.id, name))
 			}
 			if err == nil {
-				_, sentence := m.next()
+				loaded, loadErr := c.loadReportIfListed(ctx, m)
+				if loadErr != nil {
+					return loadErr
+				}
+				_, sentence := loaded.next()
 				c.say("%s: %s. Next boot: %s", m.label(), done, sentence)
 			}
 			return err

@@ -122,13 +122,6 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	if _, ok := files[ownName]; !ok {
 		a.objects[own] = object{} // the listing says so already
 	}
-	if _, ok := files["report"]; ok {
-		data, _, err := a.get(ctx, instanceFile(id, "report"))
-		if err != nil {
-			return m, err
-		}
-		m.report = parseReport(data)
-	}
 	if _, ok := files["status"]; ok {
 		data, _, err := a.get(ctx, instanceFile(id, "status"))
 		if err != nil {
@@ -142,6 +135,20 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	}
 	m.definition, err = a.definitionOf(ctx, own, i.group)
 	return m, err
+}
+
+// loadReportIfListed reads instances/<id>/report when the listing shows it. Operator show, workflow,
+// and check use machineOf without this; safer and riskier handlers call it before m.next().
+func (a *account) loadReportIfListed(ctx context.Context, m machine) (machine, error) {
+	if _, ok := m.files["report"]; !ok {
+		return m, nil
+	}
+	data, _, err := a.get(ctx, instanceFile(m.id, "report"))
+	if err != nil {
+		return m, err
+	}
+	m.report = parseReport(data)
+	return m, nil
 }
 
 // disk2DeviceNames are how EC2 can attach disk 2 (section 4). Data disks use other names.
