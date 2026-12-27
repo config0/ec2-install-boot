@@ -585,6 +585,27 @@ func TestOperatorInstallBothDisks(t *testing.T) {
 	}
 }
 
+func TestOperatorInstallMissingStatusBootRequestNeedsYes(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/boot/disk1", "")
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	before := w.bucket()
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	err := operatorInstallCall(t, []string{"i-1"}, req, false, false)
+	if err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("want --yes refusal, err=%v", err)
+	}
+	if !maps.Equal(w.bucket(), before) {
+		t.Fatal("bucket changed without --yes")
+	}
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "ec2:RebootInstances") {
+			t.Fatalf("rebooted on refusal: %v", w.Calls())
+		}
+	}
+}
+
 func TestOperatorInstallNeedsYesWipeRunning(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))

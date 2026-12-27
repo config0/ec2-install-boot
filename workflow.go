@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -77,11 +78,8 @@ func deployImplicitRefusal(id string) string {
 	return fmt.Sprintf("pick a disk: %s or %s", workflowDeployAdvice(id, 1), workflowDeployAdvice(id, 2))
 }
 
-func deployWipeConfirmReasons(m machine, installDisk int) []string {
-	if m.runningOSDisk() == installDisk {
-		return []string{fmt.Sprintf("disk %d runs now, and the install wipes it", installDisk)}
-	}
-	return nil
+func deployWipeConfirmReasons(m machine, installDisk, nextboot int) []string {
+	return operatorInstallWipeCautions(m, 1<<(installDisk-1), nextboot)
 }
 
 func resolveDeployInstallDisk(m machine, explicit int) (disk int, refusal string) {
@@ -94,14 +92,14 @@ func resolveDeployInstallDisk(m machine, explicit int) (disk int, refusal string
 	if !disk2Attached(m.instance) {
 		return 1, ""
 	}
-	switch m.runningOSDisk() {
-	case 1:
-		return 2, ""
-	case 2:
-		return 1, ""
-	default:
+	run := operatorRunningOS(m)
+	if !run.Certain || run.Disk == 0 {
 		return 0, deployImplicitRefusal(m.id)
 	}
+	if run.Disk == 1 {
+		return 2, ""
+	}
+	return 1, ""
 }
 
 func workflowMustBeRunning(m machine) string {
@@ -125,17 +123,14 @@ func workflowInterruptInstallReason(m machine, req operatorRequest) string {
 }
 
 func setupWipeConfirmReasons(m machine, mask int) []string {
-	var reasons []string
-	run := m.runningOSDisk()
+	reasons := operatorInstallWipeCautions(m, mask, 1)
 	for _, disk := range []int{1, 2} {
-		if mask&(1<<(disk-1)) == 0 {
+		if mask&(1<<(disk-1)) == 0 || !diskHasInstalledOS(m, disk) {
 			continue
 		}
-		if diskHasInstalledOS(m, disk) {
-			reasons = append(reasons, fmt.Sprintf("disk %d has %s", disk, installedDiskImage(m, disk)))
-		}
-		if run == disk {
-			reasons = append(reasons, fmt.Sprintf("disk %d runs now, and the install wipes it", disk))
+		line := fmt.Sprintf("disk %d has %s", disk, installedDiskImage(m, disk))
+		if !slices.Contains(reasons, line) {
+			reasons = append(reasons, line)
 		}
 	}
 	return reasons
@@ -229,7 +224,7 @@ func planWorkflowDeploy(ctx context.Context, m machine, in workflowDeployInput, 
 	if plan.Refusal != "" {
 		return plan
 	}
-	plan.ConfirmReasons = deployWipeConfirmReasons(m, installDisk)
+	plan.ConfirmReasons = deployWipeConfirmReasons(m, installDisk, nextboot)
 	plan.confirm(m, in.Yes)
 	return plan
 }

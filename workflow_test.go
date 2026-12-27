@@ -22,6 +22,14 @@ func testMachineRunning(t *testing.T) machine {
 
 func withStatus(m machine, body string) machine {
 	m.status = parseStatus([]byte(body))
+	if m.status.time != "" {
+		if t, err := time.Parse(time.RFC3339, m.status.time); err == nil {
+			if m.files == nil {
+				m.files = map[string]time.Time{}
+			}
+			m.files["status"] = t
+		}
+	}
 	return m
 }
 
@@ -651,5 +659,60 @@ func TestPlanWorkflowResumeInputImmutable(t *testing.T) {
 	_ = planWorkflowResume(ctx, m, false, workflowTestAccount().evaluateOperator)
 	if !maps.Equal(before, m.files) {
 		t.Fatalf("files changed: before %v after %v", before, m.files)
+	}
+}
+
+func machineStatusBootMismatch(t *testing.T, statusBoot, requestedBoot string) machine {
+	t.Helper()
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, statusBoot, "one", "two")))
+	statusAt := m.files["status"]
+	m.files[requestedBoot] = statusAt.Add(time.Hour)
+	return m
+}
+
+func TestOperatorRunningOSStaleBootMismatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		statusBoot, reqBoot string
+	}{
+		{"disk1", bootDisk2},
+		{"disk2", bootDisk1},
+	} {
+		m := machineStatusBootMismatch(t, tc.statusBoot, tc.reqBoot)
+		run := operatorRunningOS(m)
+		if run.Certain {
+			t.Fatalf("%s vs %s: want ambiguous run, got %+v", tc.statusBoot, tc.reqBoot, run)
+		}
+	}
+}
+
+func TestPlanWorkflowDeployImplicitStaleStatusRefusedEvenWithYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := machineStatusBootMismatch(t, "disk1", bootDisk2)
+
+	for _, yes := range []bool{false, true} {
+		plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Yes: yes}, workflowTestAccount().evaluateOperator)
+		if plan.Refusal == "" || !strings.Contains(plan.Refusal, "--disk 1") || !strings.Contains(plan.Refusal, "--disk 2") {
+			t.Fatalf("yes=%v: want implicit refusal, got %q", yes, plan.Refusal)
+		}
+		if strings.Contains(plan.Refusal, "confirmation needed") {
+			t.Fatalf("yes=%v: ambiguous implicit must not be a yes prompt: %q", yes, plan.Refusal)
+		}
+	}
+}
+
+func TestPlanWorkflowDeployExplicitStaleStatusNeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := machineStatusBootMismatch(t, "disk1", bootDisk2)
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") {
+		t.Fatalf("want wipe confirm, got %q", plan.Refusal)
+	}
+	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2, Yes: true}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("with yes: %s", plan.Refusal)
 	}
 }

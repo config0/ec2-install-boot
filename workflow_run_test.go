@@ -34,6 +34,24 @@ func startWorkflowCall(t *testing.T, w *world, action string, fn func(*call)) (w
 	return plan, when, buf.String(), err
 }
 
+func TestStartWorkflowImplicitDeployStaleStatusNoWriteEvenWithYes(t *testing.T) {
+	w := newWorld(t)
+	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
+	w.write("instances/i-1/boot/disk2", "")
+
+	_, _, _, err := startWorkflowCall(t, w, "deploy", func(c *call) { c.yes = true })
+	if err == nil || !strings.Contains(err.Error(), "pick a disk") {
+		t.Fatalf("want implicit refusal with --yes, got %v", err)
+	}
+	for _, c := range w.Calls() {
+		if strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "ec2:RebootInstances") {
+			t.Fatalf("ambiguous deploy must not write or reboot: %v", w.Calls())
+		}
+	}
+}
+
 func TestStartWorkflowImplicitDeployRefused(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "a", "b"))

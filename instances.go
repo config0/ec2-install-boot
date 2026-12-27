@@ -809,14 +809,8 @@ func installNextSentence(req operatorRequest) string {
 }
 
 func cautionsForInstall(m machine, req operatorRequest, caution func(string)) {
-	run := m.runningOSDisk()
-	for _, disk := range []int{1, 2} {
-		if req.install&(1<<(disk-1)) != 0 && run == disk {
-			caution(fmt.Sprintf("disk %d runs now, and the install wipes it", disk))
-		}
-	}
-	if req.nextboot == 0 && run != 0 {
-		caution("no next boot disk is set, so after the install the machine stays in the memory OS while an OS runs now")
+	for _, reason := range operatorInstallWipeCautions(m, req.install, req.nextboot) {
+		caution(reason)
 	}
 }
 
