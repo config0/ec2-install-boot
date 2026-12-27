@@ -245,7 +245,7 @@ func TestDefinition(t *testing.T) {
 	w.refused("definition create web --transition kexec", "definition set web")
 	w.write(web, w.bucket()[web]+"# by hand\n")
 	w.ok("definition set web --stage1-image "+w.one, "STAGE1_IMAGE (not set) -> "+w.one)
-	w.ok("definition set web --transition=", "TRANSITION kexec -> (not set)", "the next boot")
+	w.ok("definition set web --transition=", "TRANSITION kexec -> (not set)", "the next install")
 	if got, want := w.bucket()[web], "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n"; got != want {
 		t.Errorf("%s is\n%s, want\n%s", web, got, want)
 	}
@@ -307,11 +307,14 @@ func TestKernelOptions(t *testing.T) {
 		return out.String()
 	}
 	w.ok("definition create web --stage2-image "+w.two, "web:")
-	runArgv("KERNEL_OPTIONS (not set) -> "+opts, "definition", "set", "web", "--kernel-options", opts)
+	setOut := runArgv("KERNEL_OPTIONS (not set) -> "+opts, "definition", "set", "web", "--kernel-options", opts)
+	if !strings.Contains(setOut, "when the memory OS next selects the disk") {
+		t.Fatalf("definition set --kernel-options: no timing line:\n%s", setOut)
+	}
 	if got := w.bucket()[web]; got != "STAGE2_IMAGE="+w.two+"\nKERNEL_OPTIONS="+opts+"\n" {
 		t.Errorf("%s is\n%s", web, got)
 	}
-	w.ok("definition set web --kernel-options=", "KERNEL_OPTIONS "+opts+" -> (not set)")
+	w.ok("definition set web --kernel-options=", "KERNEL_OPTIONS "+opts+" -> (not set)", "when the memory OS next selects the disk")
 	if strings.Contains(w.bucket()[web], "KERNEL_OPTIONS") {
 		t.Errorf("empty --kernel-options should remove the key: %s", w.bucket()[web])
 	}
@@ -374,10 +377,10 @@ func TestScript(t *testing.T) {
 	const v1, v2 = "#!/bin/sh\necho 1\n", "#!/bin/sh\necho 2\n"
 	w.refused("script set fix.sh "+local(" \n"), "is empty")
 	w.refused("script set fix.sh "+local("#!/bin/sh\r\necho\r\n"), "Windows line ends")
-	w.ok("script set fix.sh "+local(v1), "written to scripts/fix.sh. It is named by: no file", "Stage 2 gets it only at the next install")
+	w.ok("script set fix.sh "+local(v1), "written to scripts/fix.sh. It is named by: no file", "at the next install of each disk that names it")
 	w.ok("script set fix.sh "+local(v1), "has this content already")
 	w.write("scripts/10-disk.sh", v1)
-	w.ok("definition set default --stage0-scripts fix.sh,10-disk.sh", "the next boot of stage 0")
+	w.ok("definition set default --stage0-scripts fix.sh,10-disk.sh", "the next install")
 	w.refused("definition set default --stage0-scripts fix.sh,", `--stage0-scripts: "" is not the name of a script`)
 	w.refused("definition set default --stage0-scripts fix.sh,gone.sh", "scripts/gone.sh does not exist")
 	w.refused("script set fix.sh "+local(v2), "has other content, and is named by: "+defaultFile+" (STAGE0_SCRIPTS)", "--yes")
