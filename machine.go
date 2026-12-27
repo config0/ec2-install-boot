@@ -552,36 +552,28 @@ type runningOSEvidence struct {
 
 // operatorRunningOS is the single decision for implicit deploy target and wipe confirmation (sections 8 and 11).
 func operatorRunningOS(m machine) runningOSEvidence {
-	_, h1 := m.files[bootDisk1]
-	_, h2 := m.files[bootDisk2]
-	if h1 && h2 {
-		return runningOSEvidence{}
-	}
-	mk := ""
-	if h1 {
-		mk = "disk1"
-	} else if h2 {
-		mk = "disk2"
-	}
 	w := m.status.word
-	if w == "" {
-		if mk != "" {
-			return runningOSEvidence{}
-		}
-		return runningOSEvidence{Disk: 0, Certain: true}
+	statusAt := m.files["status"]
+	actualBoot := m.status.boot
+	if w == runs || w == stays {
+		actualBoot = "disk0"
 	}
-	if mk != "" {
-		mt := m.files[bootDisk1]
-		if h2 {
-			mt = m.files[bootDisk2]
+	for _, marker := range []struct {
+		key, disk string
+	}{{bootDisk1, "disk1"}, {bootDisk2, "disk2"}} {
+		mt, ok := m.files[marker.key]
+		if !ok {
+			continue
 		}
-		want := m.status.boot
-		if w == runs || w == stays {
-			want = "disk0"
-		}
-		if st := m.files["status"]; !st.IsZero() && !mt.Before(st) && mk != want {
+		if w == "" {
 			return runningOSEvidence{}
 		}
+		if marker.disk != actualBoot && !statusAt.IsZero() && !mt.Before(statusAt) {
+			return runningOSEvidence{}
+		}
+	}
+	if w == "" {
+		return runningOSEvidence{Disk: 0, Certain: true}
 	}
 	if w == runs || w == stays {
 		return runningOSEvidence{Disk: 0, Certain: true}

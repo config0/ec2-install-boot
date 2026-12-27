@@ -735,12 +735,68 @@ func TestPlanWorkflowDeployHoldWhileOS1RunsNeedsYes(t *testing.T) {
 func TestPlanWorkflowDeployConflictingBootUnderHoldNeedsYes(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	staleBoot := statusAt.Add(time.Hour)
 	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", "b")))
-	m.files = map[string]time.Time{"hold": time.Now(), bootDisk1: time.Now(), bootDisk2: time.Now()}
+	m.files = map[string]time.Time{
+		"status": statusAt, "hold": staleBoot, bootDisk1: staleBoot, bootDisk2: staleBoot,
+	}
 
 	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
 	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") || !strings.Contains(plan.Refusal, "may run now") {
-		t.Fatalf("conflicting boot markers under hold must confirm: %q", plan.Refusal)
+		t.Fatalf("stale conflicting boot markers must confirm: %q", plan.Refusal)
+	}
+}
+
+func TestOperatorRunningOSStaysDisk0OlderConflictingBootMarkers(t *testing.T) {
+	t.Parallel()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	staleBoot := statusAt.Add(-time.Hour)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(stays, "disk0", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk1: staleBoot, bootDisk2: staleBoot}
+
+	run := operatorRunningOS(m)
+	if !run.Certain || run.Disk != 0 {
+		t.Fatalf("newer status wins over older boot markers: %+v", run)
+	}
+}
+
+func TestPlanWorkflowDeployExplicitInactiveStaysDisk0OlderConflictingBoot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	staleBoot := statusAt.Add(-time.Hour)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(stays, "disk0", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk1: staleBoot, bootDisk2: staleBoot}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("deploy inactive OS with confirmed memory OS must not confirm: %q", plan.Refusal)
+	}
+}
+
+func TestOperatorRunningOSSameSecondBootDisagreement(t *testing.T) {
+	t.Parallel()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk2: statusAt}
+
+	run := operatorRunningOS(m)
+	if run.Certain {
+		t.Fatalf("same-second boot marker disagreement must be ambiguous: %+v", run)
+	}
+}
+
+func TestPlanWorkflowDeploySameSecondBootDisagreementNeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(starts, "disk1", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk2: statusAt}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") {
+		t.Fatalf("same-second disagreement must confirm deploy: %q", plan.Refusal)
 	}
 }
 
