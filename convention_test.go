@@ -174,3 +174,229 @@ func TestWarnOnceAtTheSameTime(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func filesForRequest(hold, bootEmpty, bootDisk0, bootDisk1, bootDisk2, bootMultiple, install1, install2, next1, next2 bool) []string {
+	var names []string
+	if hold {
+		names = append(names, "hold")
+	}
+	switch {
+	case bootMultiple:
+		names = append(names, "boot/disk0", "boot/disk1")
+	case bootDisk0:
+		names = append(names, "boot/disk0")
+	case bootDisk1:
+		names = append(names, "boot/disk1")
+	case bootDisk2:
+		names = append(names, "boot/disk2")
+	case bootEmpty:
+	}
+	if install1 {
+		names = append(names, "disk1/install")
+	}
+	if install2 {
+		names = append(names, "disk2/install")
+	}
+	if next1 {
+		names = append(names, "disk1/nextboot")
+	}
+	if next2 {
+		names = append(names, "disk2/nextboot")
+	}
+	return names
+}
+
+// wantRequest is section 2: the state and whether E1–E3 apply for one of the 160 file combinations.
+func wantRequest(hold, bootEmpty, bootDisk0, bootDisk1, bootDisk2, bootMultiple, install1, install2, next1, next2 bool) (state int, wantErr bool) {
+	if hold {
+		return 1, bootMultiple || (bootDisk1 || bootDisk2) && (install1 || install2) ||
+			(next1 || next2) && !(install1 || install2) || next1 && next2
+	}
+	if bootMultiple {
+		return 0, true
+	}
+	boot := 0
+	switch {
+	case bootDisk1:
+		boot = 1
+	case bootDisk2:
+		boot = 2
+	}
+	if (boot == 1 || boot == 2) && (install1 || install2) {
+		return 0, true
+	}
+	if (next1 || next2) && !(install1 || install2) {
+		return 0, true
+	}
+	if next1 && next2 {
+		return 0, true
+	}
+	if boot == 1 {
+		return 3, false
+	}
+	if boot == 2 {
+		return 4, false
+	}
+	if !install1 && !install2 {
+		return 2, false
+	}
+	if install1 && !install2 && !next1 && !next2 {
+		return 5, false
+	}
+	if install1 && !install2 && next1 && !next2 {
+		return 6, false
+	}
+	if install1 && !install2 && !next1 && next2 {
+		return 7, false
+	}
+	if !install1 && install2 && !next1 && !next2 {
+		return 8, false
+	}
+	if !install1 && install2 && next1 && !next2 {
+		return 9, false
+	}
+	if !install1 && install2 && !next1 && next2 {
+		return 10, false
+	}
+	if install1 && install2 && !next1 && !next2 {
+		return 11, false
+	}
+	if install1 && install2 && next1 && !next2 {
+		return 12, false
+	}
+	if install1 && install2 && !next1 && next2 {
+		return 13, false
+	}
+	return 0, true
+}
+
+func TestClassifyRequest160(t *testing.T) {
+	var count int
+	for _, hold := range []bool{false, true} {
+		for _, boot := range []struct {
+			empty, disk0, disk1, disk2, multiple bool
+		}{
+			{true, false, false, false, false},
+			{false, true, false, false, false},
+			{false, false, true, false, false},
+			{false, false, false, true, false},
+			{false, false, false, false, true},
+		} {
+			for _, install1 := range []bool{false, true} {
+				for _, install2 := range []bool{false, true} {
+					installNeither := !install1 && !install2
+					installOne := (install1 && !install2) || (!install1 && install2)
+					installBoth := install1 && install2
+					if !installNeither && !installOne && !installBoth {
+						continue
+					}
+					for _, next1 := range []bool{false, true} {
+						for _, next2 := range []bool{false, true} {
+							nextNeither := !next1 && !next2
+							nextOne := (next1 && !next2) || (!next1 && next2)
+							nextBoth := next1 && next2
+							if !nextNeither && !nextOne && !nextBoth {
+								continue
+							}
+							count++
+							names := filesForRequest(hold, boot.empty, boot.disk0, boot.disk1, boot.disk2, boot.multiple,
+								install1, install2, next1, next2)
+							want, wantErr := wantRequest(hold, boot.empty, boot.disk0, boot.disk1, boot.disk2, boot.multiple,
+								install1, install2, next1, next2)
+							got, errs, _ := classifyRequest(names)
+							if got != want {
+								t.Errorf("hold=%v boot=%+v install=%v,%v next=%v,%v: state got %d want %d",
+									hold, boot, install1, install2, next1, next2, got, want)
+							}
+							if (len(errs) > 0) != wantErr {
+								t.Errorf("hold=%v boot=%+v install=%v,%v next=%v,%v: errs %v wantErr %v",
+									hold, boot, install1, install2, next1, next2, errs, wantErr)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if count != 160 {
+		t.Fatalf("enumerated %d combinations, want 160", count)
+	}
+}
+
+func TestClassifyRequestHoldKeepsErrors(t *testing.T) {
+	names := []string{"hold", "boot/disk1", "disk1/install"}
+	state, errs, _ := classifyRequest(names)
+	if state != 1 || len(errs) == 0 {
+		t.Fatalf("hold=%d errs=%v", state, errs)
+	}
+	if !strings.Contains(errs[0], "disk1/install") || !strings.Contains(errs[0], "boot/disk1") {
+		t.Fatalf("got %q", errs[0])
+	}
+}
+
+func TestClassifyRequestBootUnknown(t *testing.T) {
+	_, errs, warns := classifyRequest([]string{"boot/typo"})
+	if len(errs) != 1 || len(warns) != 0 {
+		t.Fatalf("errs=%v warns=%v", errs, warns)
+	}
+	if !strings.Contains(errs[0], "boot/typo") {
+		t.Fatalf("got %q", errs[0])
+	}
+}
+
+func TestClassifyRequestUnknownWarns(t *testing.T) {
+	state, errs, warns := classifyRequest([]string{"local", "boot/disk1"})
+	if state != 3 || len(errs) != 0 || len(warns) != 1 {
+		t.Fatalf("state=%d errs=%v warns=%v", state, errs, warns)
+	}
+	if !strings.Contains(warns[0], "local") {
+		t.Fatalf("got %q", warns[0])
+	}
+}
+
+func TestClassifyRequestValidWithoutHold(t *testing.T) {
+	var valid int
+	for _, hold := range []bool{false} {
+		for _, boot := range []struct {
+			empty, disk0, disk1, disk2, multiple bool
+		}{
+			{true, false, false, false, false},
+			{false, true, false, false, false},
+			{false, false, true, false, false},
+			{false, false, false, true, false},
+			{false, false, false, false, true},
+		} {
+			for _, install1 := range []bool{false, true} {
+				for _, install2 := range []bool{false, true} {
+					installNeither := !install1 && !install2
+					installOne := (install1 && !install2) || (!install1 && install2)
+					installBoth := install1 && install2
+					if !installNeither && !installOne && !installBoth {
+						continue
+					}
+					for _, next1 := range []bool{false, true} {
+						for _, next2 := range []bool{false, true} {
+							nextNeither := !next1 && !next2
+							nextOne := (next1 && !next2) || (!next1 && next2)
+							nextBoth := next1 && next2
+							if !nextNeither && !nextOne && !nextBoth {
+								continue
+							}
+							names := filesForRequest(hold, boot.empty, boot.disk0, boot.disk1, boot.disk2, boot.multiple,
+								install1, install2, next1, next2)
+							_, wantErr := wantRequest(hold, boot.empty, boot.disk0, boot.disk1, boot.disk2, boot.multiple,
+								install1, install2, next1, next2)
+							if !wantErr {
+								valid++
+							}
+							_ = names
+						}
+					}
+				}
+			}
+		}
+	}
+	if valid != 22 {
+		t.Fatalf("section 2 gives %d valid combinations without hold, want 22", valid)
+	}
+}

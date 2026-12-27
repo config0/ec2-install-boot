@@ -36,6 +36,143 @@ func definitionFile(name string) string   { return "definitions/" + name + "/def
 func instanceFile(id, name string) string { return "instances/" + id + "/" + name }
 func scriptFile(name string) string       { return "scripts/" + name }
 
+// allowedInstanceObject is a name under instances/<id>/ that the convention knows. Request files and
+// settings are checked for state; the rest are ignored except E7 warnings.
+var allowedInstanceObject = map[string]bool{
+	"hold": true, "status": true, "definition.env": true,
+	"boot/disk0": true, "boot/disk1": true, "boot/disk2": true,
+	"disk1/definition.env": true, "disk1/install": true, "disk1/nextboot": true,
+	"disk2/definition.env": true, "disk2/install": true, "disk2/nextboot": true,
+}
+
+const (
+	bootDisk0 = "boot/disk0"
+	bootDisk1 = "boot/disk1"
+	bootDisk2 = "boot/disk2"
+)
+
+// classifyRequest takes the relative names of objects in one instance folder. It returns the state of
+// section 2, hard errors E1–E3, and warnings E7. hold wins: the state is always 1 when hold is
+// present, but operator mistakes E1–E3 are still reported. E4–E6 need status, definitions, or EC2.
+func classifyRequest(names []string) (state int, errs, warns []string) {
+	var hold, install1, install2, next1, next2 bool
+	var boot []string
+	seen := map[string]bool{}
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		switch name {
+		case "hold":
+			hold = true
+		case bootDisk0, bootDisk1, bootDisk2:
+			boot = append(boot, name)
+		case "disk1/install":
+			install1 = true
+		case "disk2/install":
+			install2 = true
+		case "disk1/nextboot":
+			next1 = true
+		case "disk2/nextboot":
+			next2 = true
+		default:
+			if strings.HasPrefix(name, "boot/") {
+				boot = append(boot, name)
+			} else if !allowedInstanceObject[name] {
+				warns = append(warns, fmt.Sprintf("%s: nothing reads an object with this name", name))
+			}
+		}
+	}
+	slices.Sort(boot)
+
+	for _, name := range boot {
+		if name != bootDisk0 && name != bootDisk1 && name != bootDisk2 {
+			errs = append(errs, fmt.Sprintf("%s is not a valid boot file: the name must be disk0, disk1, or disk2", name))
+		}
+	}
+	if len(boot) > 1 && len(errs) == 0 {
+		errs = append(errs, fmt.Sprintf("boot/ has more than one file: %s", strings.Join(boot, ", ")))
+	}
+
+	bootDisk := 0
+	if len(errs) == 0 && len(boot) == 1 {
+		switch boot[0] {
+		case bootDisk1:
+			bootDisk = 1
+		case bootDisk2:
+			bootDisk = 2
+		}
+	}
+
+	if len(errs) == 0 && (bootDisk == 1 || bootDisk == 2) && (install1 || install2) {
+		var bad []string
+		if install1 {
+			bad = append(bad, "disk1/install")
+		}
+		if install2 {
+			bad = append(bad, "disk2/install")
+		}
+		errs = append(errs, fmt.Sprintf("%s is not allowed while %s is set",
+			strings.Join(bad, " and "), boot[0]))
+	}
+
+	if len(errs) == 0 {
+		switch {
+		case (next1 || next2) && !install1 && !install2:
+			var bad []string
+			if next1 {
+				bad = append(bad, "disk1/nextboot")
+			}
+			if next2 {
+				bad = append(bad, "disk2/nextboot")
+			}
+			errs = append(errs, fmt.Sprintf("%s is not allowed without an install", strings.Join(bad, " and ")))
+		case next1 && next2:
+			errs = append(errs, "disk1/nextboot and disk2/nextboot are not allowed together")
+		}
+	}
+
+	if hold {
+		return 1, errs, warns
+	}
+	if len(errs) > 0 {
+		return 0, errs, warns
+	}
+
+	switch bootDisk {
+	case 1:
+		return 3, nil, warns
+	case 2:
+		return 4, nil, warns
+	}
+	// Empty boot/ is the same as boot/disk0.
+	switch {
+	case !install1 && !install2:
+		return 2, nil, warns
+	case install1 && !install2 && !next1 && !next2:
+		return 5, nil, warns
+	case install1 && !install2 && next1 && !next2:
+		return 6, nil, warns
+	case install1 && !install2 && !next1 && next2:
+		return 7, nil, warns
+	case !install1 && install2 && !next1 && !next2:
+		return 8, nil, warns
+	case !install1 && install2 && next1 && !next2:
+		return 9, nil, warns
+	case !install1 && install2 && !next1 && next2:
+		return 10, nil, warns
+	case install1 && install2 && !next1 && !next2:
+		return 11, nil, warns
+	case install1 && install2 && next1 && !next2:
+		return 12, nil, warns
+	case install1 && install2 && !next1 && next2:
+		return 13, nil, warns
+	default:
+		return 0, nil, warns
+	}
+}
+
 // mistake is an error in the files of the bucket, which the operator fixes, as opposed to a failed read.
 type mistake string
 
