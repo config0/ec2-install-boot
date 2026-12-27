@@ -62,8 +62,6 @@ const (
 	api1, api2, db1        = "i-09d3a7c5e1f8b2640", "i-03f6b8d2a4e917c5d", "i-0c18e5f3d7a9b4262"
 )
 
-const installRequestChanged = "the install request changed while settings were read: stopping without touching disks"
-
 func must[T any](v T, err error) T {
 	if err != nil {
 		log.Fatal(err)
@@ -264,16 +262,12 @@ func main() {
 	write("scripts/30-agent.sh", "#!/bin/bash\nset -euo pipefail\nsystemctl enable --now amazon-ssm-agent\n", 30*time.Hour)
 	write("scratch/notes.txt", "to delete\n", 72*time.Hour)
 
-	logLines := func(one, two string) []string {
-		lines := installedLog(1, one, two)
-		lines = append(lines, "install is done: rebooting into stage 1")
-		return lines
-	}
+	doneIntoStage1 := "install is done: rebooting into stage 1"
 
 	// web-01: OS 1 running, second volume attached, Rocky 9 on disk 1 and Rocky 10 on disk 2 (deploy / rollback demo).
-	writeStarts(web1, "disk1", "disk1", rocky9s2, rocky10s2, 3*time.Hour, logLines(rocky9s1, rocky9s2)...)
+	writeStarts(web1, "disk1", "disk1", rocky9s2, rocky10s2, 3*time.Hour, append(installedLog(1, rocky9s1, rocky9s2), doneIntoStage1)...)
 
-	writeStarts(web2, "disk1", "disk1", rocky9s2, "", 26*time.Hour, logLines(rocky9s1, rocky9s2)...)
+	writeStarts(web2, "disk1", "disk1", rocky9s2, "", 26*time.Hour, append(installedLog(1, rocky9s1, rocky9s2), doneIntoStage1)...)
 
 	write("instances/"+web3+"/hold", "", 21*time.Minute)
 	writeBootDisk0(web3, 22*time.Minute)
@@ -281,12 +275,12 @@ func main() {
 
 	writeBootDisk0(web4, 4*time.Minute)
 	write("instances/"+web4+"/disk1/install", "", 3*time.Minute)
-	writeStatus(web4, "runs", "disk0", rocky9s2, "", 90*time.Second, installedLog(rocky9s1, rocky9s2)[:2]...)
+	writeStatus(web4, "runs", "disk0", rocky9s2, "", 90*time.Second, installedLog(1, rocky9s1, rocky9s2)[:2]...)
 
-	writeStarts(api2, "disk1", "disk1", ubuntu26s2, "", 5*24*time.Hour, logLines(ubuntu26s1, ubuntu26s2)...)
+	writeStarts(api2, "disk1", "disk1", ubuntu26s2, "", 5*24*time.Hour, append(installedLog(1, ubuntu26s1, ubuntu26s2), doneIntoStage1)...)
 
 	write("instances/"+db1+"/disk1/definition.env", "TRANSITION=kexec\n", 40*time.Hour)
-	writeStarts(db1, "disk1", "disk1", rocky10s2, "", 40*time.Hour, logLines(rocky10s1, rocky10s2)...)
+	writeStarts(db1, "disk1", "disk1", rocky10s2, "", 40*time.Hour, append(installedLog(1, rocky10s1, rocky10s2), doneIntoStage1)...)
 
 	api1Status := time.Now().Add(-12 * time.Minute)
 	writeBootMarkerAt(api1, "disk1", api1Status.Add(-3*time.Minute))
@@ -342,11 +336,8 @@ func main() {
 		if jsonBool(show, "HOLD") || !installPending(show) || readBootDisk0(id) != disk0Before {
 			return
 		}
-		d1, d2 := statusDisks(id)
-		d1, d2 = afterInstallDiskImages(show, d1, d2)
 		lines := installLogLines(show)
 		if readBootDisk0(id) != disk0Before {
-			writeStatusAt(id, "stays", "disk0", d1, d2, at, installRequestChanged)
 			return
 		}
 		if jsonBool(show, "DISK1_INSTALL") {
@@ -363,9 +354,10 @@ func main() {
 			_ = os.Remove(instPath(id, "disk2/nextboot"))
 		}
 		if readBootDisk0(id) != disk0Before {
-			writeStatusAt(id, "stays", "disk0", d1, d2, at, installRequestChanged)
 			return
 		}
+		d1, d2 := statusDisks(id)
+		d1, d2 = afterInstallDiskImages(show, d1, d2)
 		word, boot := "stays", "disk0"
 		tail := "the install is done: staying in the memory OS"
 		if next == "disk1" || next == "disk2" {
@@ -450,9 +442,6 @@ func main() {
 					return
 				}
 				if readBootDisk0(id) != disk0Before {
-					d1, d2 = statusDisks(id)
-					d1, d2 = afterInstallDiskImages(show, d1, d2)
-					writeStatusAt(id, "stays", "disk0", d1, d2, time.Now(), installRequestChanged)
 					pingSSM(id)
 					return
 				}
@@ -476,9 +465,10 @@ func main() {
 		disk2 := r.URL.Query().Get("disk2") == "1"
 		m := machine(r.URL.Query().Get("name"), r.URL.Query().Get("group"), 0, disk2)
 		srv.Edit(func(all map[string]*fakeaws.Instance) { all[id] = m })
-		writeBootDisk0(id, 0)
+		at := time.Now()
+		writeBootDisk0At(id, at.Add(-time.Second))
 		msg := "nothing is pending in S3, and disk 0 has no stage 1: staying in the memory OS. Put disk1/install in S3 to install disk 1"
-		writeStatus(id, "stays", "disk0", "", "", 0, msg)
+		writeStatusAt(id, "stays", "disk0", "", "", at, msg)
 		fmt.Fprint(w, id)
 	})
 	mux.HandleFunc("POST /control/state", func(w http.ResponseWriter, r *http.Request) {
