@@ -1074,3 +1074,57 @@ func TestReportAfterScriptSet(t *testing.T) {
 		w.ok("script set need.sh "+local+" --yes", "written", "warning:", "disk 1")
 	})
 }
+
+func TestScriptIgnoresStrayDefinitionEnv(t *testing.T) {
+	scriptLocal := func(t *testing.T, content string) string {
+		t.Helper()
+		name := filepath.Join(t.TempDir(), "x")
+		if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	const v1 = "#!/bin/sh\necho 1\n"
+	const strayDef = "instances/i-1/notes/definition.env"
+
+	t.Run("malformed stray does not block script delete", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("scripts/fix.sh", v1)
+		w.write(strayDef, "what\n")
+		w.ok("script delete fix.sh", "deleted")
+		w.has("scripts/fix.sh", false)
+	})
+
+	t.Run("denied get on stray does not block script set", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("scripts/fix.sh", v1)
+		w.write(strayDef, "STAGE2_SCRIPTS=fix.sh\n")
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:GetObject "+strayDef {
+				return http.StatusForbidden, "AccessDenied"
+			}
+			return 0, ""
+		}
+		const v2 = "#!/bin/sh\necho 2\n"
+		w.ok("script set fix.sh "+scriptLocal(t, v2)+" --yes", "written")
+	})
+
+	t.Run("check still warns E7 for stray definition path", func(t *testing.T) {
+		w := newWorld(t)
+		w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write(strayDef, "DEFINITION=default\n")
+		out := w.ok("check", "notes/definition.env", "nothing reads")
+		if strings.Count(out, "notes/definition.env") < 1 {
+			t.Fatalf("want E7 for stray definition path:\n%s", out)
+		}
+	})
+
+	t.Run("malformed disk definition still blocks script delete", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("scripts/fix.sh", v1)
+		w.write(ownDisk1, "what\n")
+		w.refused("script delete fix.sh", "cannot be read", ownDisk1)
+	})
+}

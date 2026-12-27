@@ -225,12 +225,7 @@ func check(ctx context.Context, c *call) error {
 	for _, e := range entries {
 		parts := strings.Split(e.key, "/")
 		switch {
-		case len(parts) == 3 && parts[0] == "definitions" && parts[2] == "definition.env":
-			if err := c.checkFile(ctx, e.key, find); err != nil {
-				return err
-			}
-		case len(parts) == 4 && parts[0] == "instances" && validID.MatchString(parts[1]) &&
-			(parts[2] == "disk1" || parts[2] == "disk2") && parts[3] == "definition.env":
+		case recognizedDefinitionKey(e.key):
 			if err := c.checkFile(ctx, e.key, find); err != nil {
 				return err
 			}

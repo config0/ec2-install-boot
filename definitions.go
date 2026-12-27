@@ -307,6 +307,21 @@ func definitionDelete(ctx context.Context, c *call) error {
 	return nil
 }
 
+// recognizedDefinitionKey is true only for definitions/<name>/definition.env and
+// instances/<id>/disk1|disk2/definition.env with a valid instance id.
+func recognizedDefinitionKey(key string) bool {
+	parts := strings.Split(key, "/")
+	switch {
+	case len(parts) == 3 && parts[0] == "definitions" && parts[2] == "definition.env":
+		return true
+	case len(parts) == 4 && parts[0] == "instances" && validID.MatchString(parts[1]) &&
+		(parts[2] == "disk1" || parts[2] == "disk2") && parts[3] == "definition.env":
+		return true
+	default:
+		return false
+	}
+}
+
 // scriptUsers returns the files that name the script. A broken file could name it too, so it is an error.
 func (a *account) scriptUsers(ctx context.Context, script string) (users []string, broken error, err error) {
 	for _, folder := range []string{"definitions/", "instances/"} {
@@ -315,7 +330,7 @@ func (a *account) scriptUsers(ctx context.Context, script string) (users []strin
 			return nil, nil, err
 		}
 		for _, e := range entries {
-			if !strings.HasSuffix(e.key, "/definition.env") {
+			if !recognizedDefinitionKey(e.key) {
 				continue
 			}
 			f, _, err := readFile(ctx, a, e.key)
