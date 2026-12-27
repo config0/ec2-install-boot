@@ -679,6 +679,11 @@ func TestFailureInTheMiddle(t *testing.T) {
 	w.fails(all, "disk 1 install is set and i-3 was NOT rebooted", "instance show i-3", "Not done: i-4 i-5")
 	installed("i-1", "i-2", "i-3")
 
+	w.Instances["i-3"].Volumes = append(w.Instances["i-3"].Volumes, "/dev/sdc")
+	w.fails("instance install i-3 --disk 2 --reboot --yes", "disk 2 install is set and i-3 was NOT rebooted", "instance show i-3")
+	w.has("instances/i-3/disk2/install", true)
+	w.has("instances/i-3/disk1/install", false)
+
 	// forget deletes install first and hold last.
 	for _, name := range []string{"hold", "install", "definition.env", "report"} {
 		w.write("instances/i-99/"+name, "")

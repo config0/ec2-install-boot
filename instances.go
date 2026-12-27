@@ -310,13 +310,8 @@ func (c *call) reboot1by1(ctx context.Context, machines []machine, write func(ma
 		err := write(m)
 		if err == nil && c.reboot {
 			if err = c.account.reboot(ctx, false, m.id); err != nil && strings.Contains(done, "install is set") {
-				if done == "install is set" {
-					err = fmt.Errorf("install is set and %s was NOT rebooted: its next reboot, whoever makes it, wipes disk 1. To cancel: "+
-						"ec2-install-boot instance clear-install %s\n%w", m.id, m.id, err)
-				} else {
-					err = fmt.Errorf("%s and %s was NOT rebooted: the next reboot, whoever makes it, starts the install. Run ec2-install-boot instance show %s\n%w",
-						done, m.id, m.id, err)
-				}
+				err = fmt.Errorf("%s and %s was NOT rebooted: the next reboot, whoever makes it, starts the install. Run ec2-install-boot instance show %s\n%w",
+					done, m.id, m.id, err)
 			} else if err == nil {
 				c.say("%s: rebooted", m.label())
 			}

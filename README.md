@@ -553,7 +553,7 @@ Cancel sends nothing. A second dialog appears when the API answers with `need_ye
 
 **Fleet.** On the list, select several running machines and press Install. One question covers every name. Each selected
 machine gets the same disk and after-install choice. The API processes them one at a time. If one write fails, earlier
-machines keep their new request. Filter the list with `?definition=NAME` to find machines that use a definition on either
+machines keep their new request. Open `#/machines?def=NAME` to find machines that use a definition on either
 OS disk, then try one machine before a batch.
 
 ![A definition](docs/images/definition.png)
