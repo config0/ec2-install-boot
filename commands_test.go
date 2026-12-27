@@ -582,7 +582,8 @@ func TestRiskierCommands(t *testing.T) {
 	w.refused("instance install i-1 i-a1 --disk 1", "this is for 2 instances", "INSTANCE_ID", "--yes")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
 	w.ok("instance boot i-1 --disk 0")
-	w.ok("instance install i-1 i-1 --disk 1") // the same instance
+	w.refused("instance install i-1 i-1 --disk 1", "may run now", "--yes")
+	w.ok("instance install i-1 i-1 --disk 1 --yes") // the same instance twice
 	w.ok("instance boot i-1 --disk 0")
 
 	// An instance that reads another bucket: an install may be pending there, and nobody can see it from here.
@@ -601,7 +602,7 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance set i-1 --stage2-image " + w.two + "x")
 	w.refused("instance install i-1 --disk 1", "the registry does not give the image "+w.two+"x")
 	w.ok("instance set i-1 --stage2-image " + always(t, 429) + "/x:1")
-	w.ok("instance install i-1 --disk 1", "not checked: ", "429")
+	w.ok("instance install i-1 --disk 1 --yes", "not checked: ", "429")
 	w.ok("instance boot i-1 --disk 0")
 	w.write(ownDisk1, "STAGE2_IMAGE=\"quoted\"\n")
 	w.refused("instance install i-1 --disk 1", "could not parse reference")
@@ -615,11 +616,12 @@ func TestRiskierCommands(t *testing.T) {
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\nSTAGE2_SCRIPTS=a.sh b.sh\n")
 	w.refused("instance install i-1 --disk 1 --yes", `STAGE2_SCRIPTS is "a.sh b.sh": "a.sh b.sh" is not the name of a script`)
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n")
-	w.ok("instance install i-1 --disk 1", "disk 1 warning: STAGE1_IMAGE comes from "+ownDisk1+" and STAGE2_IMAGE from "+defaultFile)
+	w.ok("instance install i-1 --disk 1 --yes", "disk 1 warning: STAGE1_IMAGE comes from "+ownDisk1+" and STAGE2_IMAGE from "+defaultFile)
 
 	w.Calls()
 	w.ok("instance install i-1 --disk 1 --reboot --yes", "rebooted")
 	w.ok("instance boot i-1 --disk 0")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
 	w.ok("instance install i-1 --disk 1")
 	w.ok("instance reboot i-1 --yes", "i-1: rebooted")
 
@@ -1653,6 +1655,11 @@ func TestInstanceInstall(t *testing.T) {
 	}
 	w.rebooted("install both with boot 2", "i-1")
 	w.ok("instance boot i-1 --disk 0")
+
+	w.aged("instances/i-1/status", statusBody(runs, "disk0", "img1", "img2"), time.Hour)
+	w.write("instances/i-1/boot/disk0", "")
+	w.refused("instance install i-1 --disk 1", "may run now", "--yes")
+	w.ok("instance install i-1 --disk 1 --yes", "disk 1 install is set")
 
 	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
 	w.refused("instance install i-1 --disk 1 --boot 1", "disk 1 runs now", "--yes")

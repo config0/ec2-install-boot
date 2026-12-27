@@ -570,30 +570,14 @@ type runningOSEvidence struct {
 func operatorRunningOS(m machine) runningOSEvidence {
 	w := m.status.word
 	statusAt := m.files["status"]
-	actualBoot := m.status.boot
-	if w == runs || w == stays {
-		actualBoot = "disk0"
-	}
-	for _, marker := range []struct {
-		key, disk string
-		boot      bool
-	}{
-		{bootDisk0, "disk0", true},
-		{bootDisk1, "disk1", true},
-		{bootDisk2, "disk2", true},
-		{"hold", "disk0", false},
-	} {
-		mt, ok := m.files[marker.key]
-		if !ok {
+	for _, key := range []string{bootDisk0, bootDisk1, bootDisk2, "hold"} {
+		if _, ok := m.files[key]; !ok {
 			continue
 		}
 		if w == "" {
 			return runningOSEvidence{}
 		}
-		if w == starts && marker.boot && !statusAt.IsZero() && !mt.Before(statusAt) {
-			return runningOSEvidence{}
-		}
-		if marker.disk != actualBoot && !statusAt.IsZero() && !mt.Before(statusAt) {
+		if !statusAt.IsZero() && !m.files[key].Before(statusAt) {
 			return runningOSEvidence{}
 		}
 	}

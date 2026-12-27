@@ -805,6 +805,37 @@ func TestPlanWorkflowDeployConflictingBootUnderHoldNeedsYes(t *testing.T) {
 	}
 }
 
+func TestOperatorRunningOSRunsDisk0NewerBootOrHoldAmbiguous(t *testing.T) {
+	t.Parallel()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	newer := statusAt.Add(time.Hour)
+	for _, key := range []string{bootDisk0, "hold"} {
+		m := withDisk2(withStatus(testMachineRunning(t), statusBody(runs, "disk0", "a", "b")))
+		m.files = map[string]time.Time{"status": statusAt, key: newer}
+		run := operatorRunningOS(m)
+		if run.Certain {
+			t.Fatalf("%s newer than status: want ambiguous, got %+v", key, run)
+		}
+	}
+}
+
+func TestPlanWorkflowDeployRunsDisk0NewerBootDisk0ExplicitNeedsYes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	statusAt := mustUTC(2026, 1, 2, 10, 0)
+	m := withDisk2(withStatus(testMachineRunning(t), statusBody(runs, "disk0", "a", "b")))
+	m.files = map[string]time.Time{"status": statusAt, bootDisk0: statusAt.Add(time.Hour)}
+
+	plan := planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal == "" || !strings.Contains(plan.Refusal, "confirmation needed") {
+		t.Fatalf("stale runs with queued disk0 must confirm inactive disk deploy: %q", plan.Refusal)
+	}
+	plan = planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: 2, Yes: true}, workflowTestAccount().evaluateOperator)
+	if plan.Refusal != "" {
+		t.Fatalf("with yes: %s", plan.Refusal)
+	}
+}
+
 func TestOperatorRunningOSStaysDisk0OlderConflictingBootMarkers(t *testing.T) {
 	t.Parallel()
 	statusAt := mustUTC(2026, 1, 2, 10, 0)
