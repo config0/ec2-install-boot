@@ -276,6 +276,8 @@ async function waitForServer() {
     ], 'the requests of the accepted batch');
     page.off('request', record);
     // Pending install is cleared with Boot to the memory OS, which cancels the queued wipe
+    const bootPostOk = () => page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/instances/boot') && r.ok());
+    const disk1InstallRow = () => page.locator('#s-request tr', { hasText: 'disk1/install' });
     for (const id of [WEB1, WEB2]) {
       await open('#/machines/' + id, id === WEB1 ? 'web-01' : 'web-02');
       await page.locator('#machine').waitFor();
@@ -284,8 +286,11 @@ async function waitForServer() {
       await page.selectOption('#action-disk', '0');
       await dialog.getByText('cancels any hold and any queued install').waitFor();
       await dialog.locator('input[type=checkbox]').uncheck();
-      await dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click();
-      await page.locator('.toast').first().waitFor();
+      await Promise.all([
+        bootPostOk(),
+        dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click(),
+      ]);
+      await disk1InstallRow().getByText('not set').waitFor();
       const queued = await instanceApi(id);
       same(queued.REQUESTED_BOOT, 'disk0', 'queued boot clears requested boot');
       same(!!queued.DISK1_INSTALL, false, 'queued boot clears disk1 install');
@@ -315,8 +320,11 @@ async function waitForServer() {
     });
     await page.getByRole('button', { name: 'Hold', exact: true }).click();
     await dialog.locator('input[type=checkbox]').uncheck();
-    const holdDone = page.waitForResponse(r => r.url().includes('/api/instances/hold') && r.ok());
-    await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
+    const holdDone = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/instances/hold') && r.ok());
+    await Promise.all([
+      holdDone,
+      dialog.getByRole('button', { name: 'Hold', exact: true }).click(),
+    ]);
     await page.evaluate(id => { location.hash = '#/machines/' + id; }, DB1);
     await page.locator('main h1', { hasText: 'db-01' }).waitFor();
     await holdDone;
@@ -372,19 +380,24 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
     await dialog.getByText('stays in the memory OS while an OS runs now').waitFor();
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
-    await page.locator('#s-request', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor();
+    await page.locator('#s-request tr', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor();
     same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install is still offered with install pending');
+    const sinceBeforeRebootRefusal = (await instanceApi(WEB2)).STATUS_SINCE;
     await page.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.getByText('pending install').waitFor();
-    same(await dialog.getByRole('button').count(), 1, 'a refusal has only Close');
-    await dialog.getByRole('button', { name: 'Close' }).click();
+    await dialog.getByRole('button', { name: 'Reboot', exact: true }).waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    same((await instanceApi(WEB2)).STATUS_SINCE, sinceBeforeRebootRefusal, 'cancel on need_yes reboot sent no reboot');
     await page.getByRole('button', { name: 'Boot', exact: true }).click();
     await dialog.locator('#action-disk').waitFor();
     await page.selectOption('#action-disk', '0');
     await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click();
-    await page.locator('#s-request', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor({ state: 'detached' });
+    await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/instances/boot') && r.ok()),
+      dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click(),
+    ]);
+    await page.locator('#s-request tr', { hasText: 'disk1/install' }).getByText('not set').waitFor();
     await page.getByRole('button', { name: 'Install', exact: true }).waitFor();
     console.log('ok: refusal of a reboot');
 
@@ -400,10 +413,10 @@ async function waitForServer() {
     await page.locator('#own-1-TRANSITION').selectOption('kexec');
     await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
     await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: `instances/${WEB1}/disk1/definition.env` }).waitFor();
-    await page.locator('#s-own-1 summary').click();
+    same(await page.locator('#own-1-TRANSITION').isVisible(), true, 'disk 1 settings stay open after save');
     await page.locator('#own-1-TRANSITION').selectOption('');
     await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: 'definitions/web/definition.env' }).waitFor();
+    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).first().filter({ hasText: '(the default)' }).waitFor();
     console.log('ok: values of a machine');
 
     // A definition: look, edit, save, a second save over the first, create, delete
@@ -498,7 +511,7 @@ async function waitForServer() {
     // The machine that failed shows its report
     await open('#/machines/' + API1, 'api-01');
     await page.locator('#s-now .mono', { hasText: 'stays' }).first().waitFor();
-    await page.locator('.note', { hasText: 'Reading again' }).waitFor();
+    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'a recovered stays machine does not auto watch');
     await page.locator('.said p', { hasText: 'stage 1 could not boot stage 2' }).waitFor();
     await page.locator('#machine pre.lines.raw', { hasText: 'staying in the memory OS' }).waitFor();
     same(await page.locator('.head .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
