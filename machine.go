@@ -133,21 +133,70 @@ func disk2Counts(i instance, files map[string]time.Time) bool {
 	return ok
 }
 
-// definitionOfDisk is definitionOf for one OS disk when disk 2 may be absent.
-func (a *account) definitionOfDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (string, error) {
+// diskDefinition is the lookup of one OS disk: the name it uses, if it participates, and if a
+// participating disk has a broken own file so the name is not known.
+type diskDefinition struct {
+	name    string
+	counts  bool
+	unknown bool
+}
+
+// definitionOnDisk looks up the definition of one OS disk independently of the other.
+func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (diskDefinition, error) {
+	var d diskDefinition
 	if disk == 2 && !disk2Counts(i, files) {
-		return "", nil
+		return d, nil
 	}
-	return a.definitionOf(ctx, instanceDiskDefinitionFile(id, disk), i.group)
+	d.counts = true
+	ownKey := instanceDiskDefinitionFile(id, disk)
+	own, _, err := readFile(ctx, a, ownKey)
+	if errors.As(err, new(mistake)) {
+		d.unknown = true
+		return d, nil
+	}
+	if err != nil {
+		return d, err
+	}
+	if own.d["DEFINITION"] != "" {
+		d.name = own.d["DEFINITION"]
+		return d, nil
+	}
+	d.name, err = a.definitionInherited(ctx, i.group)
+	return d, err
+}
+
+func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, disk2 diskDefinition, err error) {
+	disk1, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 1)
+	if err != nil {
+		return disk1, disk2, err
+	}
+	disk2, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 2)
+	return disk1, disk2, err
+}
+
+// definitionOfDisk is definitionOnDisk for callers that only need the name.
+func (a *account) definitionOfDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (string, error) {
+	d, err := a.definitionOnDisk(ctx, id, i, files, disk)
+	return d.name, err
 }
 
 // usesDefinition says if a live instance names the definition on disk 1 or on disk 2 when disk 2 counts.
 func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
-	if m.definition == name {
-		return true, nil
+	d1, d2, err := a.definitionsOnDisks(ctx, m)
+	if err != nil {
+		return false, err
 	}
-	d2, err := a.definitionOfDisk(ctx, m.id, m.instance, m.files, 2)
-	return d2 == name, err
+	return d1.name == name || d2.name == name, nil
+}
+
+// definitionInherited is the group-id tag definition, or else the default.
+func (a *account) definitionInherited(ctx context.Context, group string) (string, error) {
+	if group != "" {
+		if _, found, err := a.get(ctx, definitionFile(group)); found || err != nil {
+			return group, err
+		}
+	}
+	return "default", nil
 }
 
 // definitionOf names the definition that an instance uses: that of its file ownKey, or else that of
@@ -160,12 +209,7 @@ func (a *account) definitionOf(ctx context.Context, ownKey, group string) (strin
 	if err != nil || own.d["DEFINITION"] != "" {
 		return own.d["DEFINITION"], err
 	}
-	if group != "" {
-		if _, found, err := a.get(ctx, definitionFile(group)); found || err != nil {
-			return group, err
-		}
-	}
-	return "default", nil
+	return a.definitionInherited(ctx, group)
 }
 
 // look reads the instances named on the command line, in that order.

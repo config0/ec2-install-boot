@@ -84,16 +84,16 @@ func instanceList(ctx context.Context, c *call) error {
 		if (c.definition != "" || c.ids) && !c.uses(m) {
 			continue
 		}
-		if c.definition != "" && m.definition == "" {
-			log.Printf("%s is left out, because its definition is not known: %s", m.id, m.broken)
-			continue
-		}
 		if c.definition != "" {
-			uses, err := c.usesDefinition(ctx, m, c.definition)
+			d1, d2, err := c.definitionsOnDisks(ctx, m)
 			if err != nil {
 				return err
 			}
+			uses := d1.name == c.definition || d2.name == c.definition
 			if !uses {
+				if d1.unknown || d2.unknown {
+					log.Printf("%s is left out, because its definition is not known: %s", m.id, m.broken)
+				}
 				continue
 			}
 		}

@@ -980,6 +980,49 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.write("instances/i-a6/disk2/definition.env", "DEFINITION=onlyd2\n")
 	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
 	w.refused("definition delete onlyd2", "in use by i-a6")
+
+	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
+	// Disk 1 broken but disk 2 names db: filter and delete protection must still see disk 2.
+	w.Instances["i-b1"] = fakeaws.New("web")
+	w.Instances["i-b1"].Volumes = append(w.Instances["i-b1"].Volumes, "/dev/sdc")
+	w.write("instances/i-b1/disk1/definition.env", "broken\n")
+	w.write("instances/i-b1/disk2/definition.env", "DEFINITION=db\n")
+	got := w.ok("instance list --definition db --ids")
+	if !strings.Contains(got, "i-b1") || strings.Count(got, "i-b1\n") != 1 {
+		t.Errorf("malformed disk1, disk2 db --ids must list i-b1 once:\n%s", got)
+	}
+	w.refused("definition delete db", "i-b1")
+
+	// Participating disk 2 with a malformed file blocks delete like a broken disk 1.
+	w.Instances["i-b2"] = fakeaws.New("web")
+	w.Instances["i-b2"].Volumes = append(w.Instances["i-b2"].Volumes, "/dev/sdc")
+	w.write("instances/i-b2/disk2/definition.env", "broken\n")
+	w.refused("definition delete web", "i-b2")
+	w.write("definitions/extra/definition.env", "TRANSITION=kexec\n")
+	w.refused("definition delete extra", "i-b2")
+
+	// Disk 1 overrides group; disk 2 inherits group only once the volume is attached.
+	w.Instances["i-b3"] = fakeaws.New("web")
+	w.write("instances/i-b3/disk1/definition.env", "DEFINITION=db\n")
+	if got := w.ok("instance list --definition web --ids"); strings.Contains(got, "i-b3") {
+		t.Errorf("disk2 not attached, disk1 db: list --definition web must not have i-b3:\n%s", got)
+	}
+	w.Instances["i-b3"].Volumes = append(w.Instances["i-b3"].Volumes, "/dev/sdc")
+	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b3") {
+		t.Errorf("disk2 attached, inherits web:\n%s", got)
+	}
+	count := strings.Count(w.ok("instance list --definition web --ids"), "i-b3\n")
+	if count != 1 {
+		t.Errorf("i-b3 must appear once in --ids, count=%d", count)
+	}
+
+	// Malformed disk 2 must not hide a match on disk 1.
+	w.Instances["i-b4"] = fakeaws.New("web")
+	w.Instances["i-b4"].Volumes = append(w.Instances["i-b4"].Volumes, "/dev/sdc")
+	w.write("instances/i-b4/disk2/definition.env", "broken\n")
+	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b4") || strings.Count(got, "i-b4\n") != 1 {
+		t.Errorf("malformed disk2, disk1 web --ids must list i-b4 once:\n%s", got)
+	}
 }
 
 // A command for a large fleet may take long. Only its single calls have a limit.
