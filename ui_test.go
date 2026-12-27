@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,48 @@ func (u ui) want(r reply, status int, words ...string) reply {
 	return r
 }
 
+func (u ui) jsonList(path string) []map[string]any {
+	u.t.Helper()
+	r := u.want(u.call("GET", path, ""), http.StatusOK)
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(r.body), &rows); err != nil {
+		u.t.Fatalf("GET %s: %v\n%s", path, err, r.body)
+	}
+	return rows
+}
+
+func (u ui) jsonShow(path string) map[string]any {
+	u.t.Helper()
+	r := u.want(u.call("GET", path, ""), http.StatusOK)
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(r.body), &doc); err != nil {
+		u.t.Fatalf("GET %s: %v\n%s", path, err, r.body)
+	}
+	return doc
+}
+
+func uiWantShowFields(t *testing.T, doc map[string]any) {
+	t.Helper()
+	want := instanceShowJSONFieldNames()
+	got := slices.Collect(maps.Keys(doc))
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("instance show fields\ngot  %v\nwant %v", got, want)
+	}
+}
+
+func uiRow(t *testing.T, rows []map[string]any, id string) map[string]any {
+	t.Helper()
+	for _, row := range rows {
+		if row["INSTANCE_ID"] == id {
+			return row
+		}
+	}
+	t.Fatalf("no row for %s", id)
+	return nil
+}
+
 // needsYes checks that the API refuses and says that "yes": true goes on, and that it wrote and rebooted nothing.
 func (u ui) needsYes(path, body string, words ...string) {
 	u.t.Helper()
@@ -150,15 +193,86 @@ func TestUIReads(t *testing.T) {
 	u := newUI(t)
 	u.want(u.call("GET", "/api/bucket", ""), 200, fakeaws.Bucket, "eu-west-1")
 	u.want(u.call("GET", "/api/version", ""), 200, "commit")
-	u.want(u.call("GET", "/api/instances", ""), 200, `"INSTANCE_ID": "i-1"`)
-	u.want(u.call("GET", "/api/instances?definition=default", ""), 200, `"i-1"`)
-	u.want(u.call("GET", "/api/instances/i-1", ""), 200, `"NEXT_BOOT"`, `"STAGE1_IMAGE_FROM"`)
 	u.want(u.call("GET", "/api/definitions", ""), 200, "default")
 	u.want(u.call("GET", "/api/scripts", ""), 200, "[]")
 	r := u.want(u.call("GET", "/api/check", ""), 200, `"FINDINGS"`)
 	if r.json()["INSTANCES"] != float64(1) {
 		t.Errorf("check: %s", r.body)
 	}
+
+	list := u.jsonList("/api/instances")
+	i1 := uiRow(t, list, "i-1")
+	if i1["EC2_STATE"] != "running" || i1["DISK1_DEFINITION"] != "default" || i1["DISK1"] != diskImageUnknown ||
+		i1["DISK2_DEFINITION"] != nil || i1["HOLD"] != false || i1["REQUESTED_BOOT"] != "disk0" {
+		t.Errorf("list row i-1: %v", i1)
+	}
+	filter := u.jsonList("/api/instances?definition=default")
+	if len(filter) != 1 || filter[0]["INSTANCE_ID"] != "i-1" {
+		t.Errorf("definition=default list: %v", filter)
+	}
+
+	show := u.jsonShow("/api/instances/i-1")
+	uiWantShowFields(t, show)
+	if show["DISK1_DEFINITION"] != "default" || show["DISK1_STAGE2_IMAGE"] != u.two ||
+		show["DISK1_STAGE2_IMAGE_FROM"] != defaultFile || show["CURRENT_BOOT"] != diskImageUnknown ||
+		show["SYNC"] != "" || show["STATUS"] != "" {
+		t.Errorf("show i-1 defaults: %v", show)
+	}
+	if errs, _ := show["ERRORS"].([]any); len(errs) != 0 {
+		t.Errorf("show i-1 errors: %v", errs)
+	}
+
+	u.aged("instances/i-1/status", statusBody(stays, "disk0", u.two, ""), 10*time.Minute)
+	u.aged("instances/i-1/boot/disk0", "", 10*time.Minute)
+	u.aged("instances/i-1/disk1/install", "", 5*time.Minute)
+	u.write("instances/i-1/hold", "")
+
+	list = u.jsonList("/api/instances")
+	i1 = uiRow(t, list, "i-1")
+	if i1["DISK1"] != u.two || i1["SYNC"] != "needs a reboot" || i1["STATUS"] != stays ||
+		i1["DISK1_INSTALL"] != true || i1["CURRENT_BOOT"] != "disk0" {
+		t.Errorf("list row i-1 with status: %v", i1)
+	}
+	show = u.jsonShow("/api/instances/i-1")
+	if show["HOLD"] != true || show["REQUESTED_BOOT"] != "disk0" || show["STATE"].(float64) != 5 {
+		t.Errorf("show i-1 hold and state 5: %v", show)
+	}
+	if warns, _ := show["WARNINGS"].([]any); len(warns) != 0 {
+		t.Errorf("show i-1 warnings: %v", warns)
+	}
+
+	u.Instances["i-d2"] = fakeaws.New("web")
+	u.Instances["i-d2"].Volumes = append(u.Instances["i-d2"].Volumes, "/dev/sdc")
+	u.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	u.write("definitions/db/definition.env", "TRANSITION=kexec\n")
+	u.write("instances/i-d2/disk1/definition.env", "DEFINITION=db\nKERNEL_OPTIONS=on-disk1\n")
+	u.write("instances/i-d2/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-disk2\nSTAGE2_IMAGE="+u.two+"\n")
+	u.write("instances/i-d2/status", statusBody(runs, "disk0", "img1", "img2"))
+	d2 := u.jsonShow("/api/instances/i-d2")
+	if d2["DISK1_DEFINITION"] != "db" || d2["DISK2_DEFINITION"] != "web" ||
+		d2["DISK1_KERNEL_OPTIONS_FROM"] != "instances/i-d2/disk1/definition.env" ||
+		d2["DISK2_KERNEL_OPTIONS_FROM"] != "instances/i-d2/disk2/definition.env" ||
+		d2["DISK2_STAGE2_IMAGE_FROM"] != "instances/i-d2/disk2/definition.env" ||
+		d2["DISK1"] != "img1" || d2["DISK2"] != "img2" {
+		t.Errorf("show i-d2 per-disk: %v", d2)
+	}
+	d2row := uiRow(t, u.jsonList("/api/instances?definition=web"), "i-d2")
+	if d2row["DISK2_DEFINITION"] != "web" {
+		t.Errorf("list web keeps disk 2 definition: %v", d2row)
+	}
+
+	u.Instances["i-miss"] = fakeaws.New("web")
+	u.write("instances/i-miss/boot/disk1", "")
+	noStatus := u.jsonShow("/api/instances/i-miss")
+	if noStatus["REQUESTED_BOOT"] != "disk1" || noStatus["DISK1"] != diskImageUnknown ||
+		noStatus["STATE"].(float64) != 3 {
+		t.Errorf("boot disk1 without status: %v", noStatus)
+	}
+	warns, _ := noStatus["WARNINGS"].([]any)
+	if len(warns) != 1 || warns[0] != e4NoStatusWarn {
+		t.Errorf("missing status warning: %v", warns)
+	}
+
 	u.want(u.call("GET", "/api/instances/i-99", ""), 400, "EC2 does not know i-99")
 	u.want(u.call("GET", "/api/instances/x", ""), 400, "not a valid instance id")
 	u.want(u.call("GET", "/api/definitions/nope", ""), 400, "does not exist")
@@ -370,8 +484,21 @@ func TestUICheckFindings(t *testing.T) {
 	}
 }
 
-func TestUIReport(t *testing.T) {
+func TestUIStatus(t *testing.T) {
 	u := newUI(t)
-	u.aged("instances/i-1/report", time.Now().UTC().Format(time.RFC3339)+" "+strings.Repeat("a", 40)+" stays\nline\n", time.Minute)
-	u.want(u.call("GET", "/api/instances/i-1", ""), 200, `"NOW": "stage 0 stays"`, "line")
+	body := statusBody(stays, "disk0", u.two, "") + "ok line\nvisible\x00gone\xff\n"
+	u.write("instances/i-1/status", body)
+	show := u.jsonShow("/api/instances/i-1")
+	if show["STATUS"] != stays || show["CURRENT_BOOT"] != "disk0" || show["STATUS_COMMIT"] != "abc" ||
+		show["DISK1"] != u.two || show["DISK2"] != "" {
+		t.Errorf("status fields: %v", show)
+	}
+	log, ok := show["STATUS_LOG"].([]any)
+	if !ok || len(log) != 2 || log[0] != "ok line" {
+		t.Errorf("STATUS_LOG: %v", show["STATUS_LOG"])
+	}
+	dirty, _ := log[1].(string)
+	if strings.ContainsAny(dirty, "\x00\xff") || !strings.HasPrefix(dirty, "visible") {
+		t.Errorf("STATUS_LOG control characters: %q", dirty)
+	}
 }
