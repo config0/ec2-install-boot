@@ -24,9 +24,6 @@ value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 s3_fail_at=
 s3_fail_once_done=
-completion_show_fail_once=
-completion_show_75_once=
-completion_supersede_pending=
 enable_completion_supersede=
 enable_completion_show_75_after_boundary=
 cancel_on_completion_retry=
@@ -111,8 +108,8 @@ mock_self_status() {
   fi
   if [ "${boundary_status_fail_remaining:-0}" -gt 0 ]; then
     boundary_status_fail_remaining=$((boundary_status_fail_remaining - 1))
-    [ -n "${enable_completion_supersede:-}" ] && completion_supersede_pending=yes
-    [ -n "${enable_completion_show_75_after_boundary:-}" ] && completion_show_75_once=yes
+    [ -n "${enable_completion_supersede:-}" ] && : >"$work/supersede-on-show"
+    [ -n "${enable_completion_show_75_after_boundary:-}" ] && : >"$work/show-75-once"
     return 1
   fi
   return 0
@@ -152,9 +149,6 @@ reset_fixture() {
   boundary_status_fail_remaining=0
   s3_fail_at=
   s3_fail_once_done=
-  completion_show_fail_once=
-  completion_show_75_once=
-  completion_supersede_pending=
   enable_completion_supersede=
   enable_completion_show_75_after_boundary=
   cancel_on_completion_retry=
@@ -162,7 +156,7 @@ reset_fixture() {
   mkdir -p "$disk0/disk1" "$disk0/disk2"
   printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
   rm -f "$work/s3-log" "$work/calls-log" "$work/status-log" "$work/sentinel-ran" \
-    "$work/runs-published" "$work/runs-since-log"
+    "$work/runs-published" "$work/runs-since-log" "$work/show-75-once" "$work/supersede-on-show"
   commit_show
 }
 
@@ -179,20 +173,13 @@ enable_s3_stub() {
     fi
     case "$1 $2" in
       "self show")
-        if [ -n "${completion_supersede_pending:-}" ] &&
-          [ "${install_completion_phase:-}" = yes ]; then
-          completion_supersede_pending=
+        if [ -f "$work/supersede-on-show" ]; then
+          rm -f "$work/supersede-on-show"
           show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" < "$work/show.state")
           commit_show
         fi
-        if [ -n "${completion_show_fail_once:-}" ] && [ "${install_completion_phase:-}" = yes ]; then
-          completion_show_fail_once=
-          echo "self show" >> "$work/s3-log"
-          return 75
-        fi
-        if [ -n "${completion_show_75_once:-}" ] &&
-          [ "${install_completion_phase:-}" = yes ]; then
-          completion_show_75_once=
+        if [ -f "$work/show-75-once" ]; then
+          rm -f "$work/show-75-once"
           echo "self show" >> "$work/s3-log"
           return 75
         fi
@@ -524,6 +511,48 @@ else
   echo "FAIL: disk2 boundary retries status once"
   echo "status: $(cat "$work/status-log" 2>/dev/null || true)"
   echo "since: $(cat "$work/runs-since-log" 2>/dev/null || true)"
+  echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
+  failures=$((failures + 1))
+fi
+
+# Dual install: disk 2 phase status fails once, completion recheck self show fails once with 75, then finishes.
+reset_fixture
+set_requested disk1
+set_requested disk2
+patch_state NEXTBOOT disk1
+show_state=$state
+commit_show
+enable_s3_stub
+enable_completion_show_75_after_boundary=yes
+boundary_status_fail_remaining=1
+run_installs
+if [ "$(grep -c '^self status runs disk0' "$work/status-log")" = 2 ] &&
+  [ "$(grep -c '^self show$' "$work/s3-log")" = 1 ] &&
+  [ "$(grep -c '^begin_install disk1$' "$work/calls-log")" = 1 ] &&
+  [ "$(grep -c '^install_builtin disk1$' "$work/calls-log")" = 1 ] &&
+  [ "$(grep -c '^begin_install disk2$' "$work/calls-log")" = 1 ] &&
+  [ "$(grep -c '^install_builtin disk2$' "$work/calls-log")" = 1 ] &&
+  [ -f "$work/disk2-since" ] &&
+  [ "$(sed -n '2p' "$work/runs-since-log")" = "$(<"$work/disk2-since")" ] &&
+  [ -f "$work/runs-published" ] &&
+  grep -Fq 'self delete instances/i-test/disk1/install' "$work/s3-log" &&
+  grep -Fq 'self delete instances/i-test/disk1/nextboot' "$work/s3-log" &&
+  grep -Fq 'self delete instances/i-test/disk2/install' "$work/s3-log" &&
+  grep -Fq 'self boot disk1' "$work/s3-log" &&
+  awk '/self delete instances\/i-test\/disk1\/install/ {d1=NR}
+       /self delete instances\/i-test\/disk1\/nextboot/ {n=NR}
+       /self delete instances\/i-test\/disk2\/install/ {d2=NR}
+       /self boot disk1/ {b=NR}
+       END {exit(d1 && n && d2 && b && d1<n && n<d2 && d2<b ? 0 : 1)}' "$work/s3-log" &&
+  awk '/^install_builtin disk1$/ {i1=NR} /^begin_install disk2$/ {b2=NR}
+       END {exit(i1 && b2 && i1<b2 ? 0 : 1)}' "$work/calls-log" &&
+  ! grep -Fq "REQUEST_AT=$request_at_new" "$work/show.state"; then
+  echo "PASS: disk2 boundary retries show 75 once then completes both disks"
+  pass=$((pass + 1))
+else
+  echo "FAIL: disk2 boundary retries show 75 once then completes both disks"
+  echo "status: $(cat "$work/status-log" 2>/dev/null || true)"
+  echo "s3: $(cat "$work/s3-log" 2>/dev/null || true)"
   echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
   failures=$((failures + 1))
 fi
