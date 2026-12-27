@@ -134,6 +134,7 @@ async function waitForServer() {
     same(afterDeploy.disk1, disk1AfterSetup, 'deploy disk 2 leaves disk 1 image');
     has(afterDeploy.disk2, UBUNTU26S2, 'deploy disk 2 installs api');
     same(await file(`instances/${id}/disk2/definition.env`), 'DEFINITION=api\n', 'deploy sets disk 2 definition only');
+    same(await page.locator('#own-2-DEFINITION option').first().innerText(), 'no change (now api)', 'deploy refreshes disk 2 definition menu');
 
     // Boot now disk 1: rollback without reinstalling disk 2 image on disk 1.
     await runWorkflow('Boot now', { disk: '1' });
