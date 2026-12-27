@@ -719,7 +719,7 @@ case $1 in
     pair local
     install_in_stage0
     pair rocky10
-    orders install
+    orders install --yes
     hands_over
     # The registry sends slowly, and the instance is killed in the middle of the stage 1 write on disk 0.
     touch "$switches/$id/SLOW"
