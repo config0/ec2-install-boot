@@ -38,7 +38,8 @@ type workflowWatchContext struct {
 
 // workflowWatchProgress holds the no-progress clock between polls. Identical observations do not move it.
 type workflowWatchProgress struct {
-	lastHeard time.Time
+	lastHeard      time.Time
+	installingDisk int // which disk had an install marker on the previous observe
 }
 
 // inferWorkflowWatch infers goal and request time from S3 only, without definitions (section 11).
@@ -76,27 +77,6 @@ func workflowBootRequestTime(files map[string]time.Time, req operatorRequest) (t
 		return time.Time{}, false
 	}
 	return best, true
-}
-
-// workflowWatchEffectiveOSBoot is when boot/ names the fixed goal OS after the operator request (section 11).
-func workflowWatchEffectiveOSBoot(ctx workflowWatchContext, m machine) (time.Time, bool) {
-	if ctx.GoalDisk <= 0 {
-		return time.Time{}, false
-	}
-	key := bootMark(ctx.GoalDisk)
-	t, ok := m.files[key]
-	return t, ok && !t.IsZero() && t.After(ctx.RequestAt)
-}
-
-// workflowWatchInstallActive is when the memory OS is still installing; only then may SSM extend the clock.
-func workflowWatchInstallActive(m machine, ctx workflowWatchContext) bool {
-	if ctx.Repair {
-		return false
-	}
-	if workflowWatchInstallDisk(m, ctx) != 0 {
-		return true
-	}
-	return ctx.GoalDisk == 0 && m.status.word == runs && m.files["status"].After(ctx.RequestAt)
 }
 
 // workflowWatchInstallDisk is which disk install marker is active (disk 1 wins when both are present).
@@ -158,35 +138,46 @@ func workflowWatchInstallOverdue(m machine, ctx workflowWatchContext, now time.T
 	return "", false
 }
 
+// workflowWatchGoalBootAfterRequest is when boot/ names the goal OS after the operator request (section 11).
+func workflowWatchGoalBootAfterRequest(ctx workflowWatchContext, m machine) (time.Time, bool) {
+	if ctx.GoalDisk <= 0 {
+		return time.Time{}, false
+	}
+	t, ok := m.files[bootMark(ctx.GoalDisk)]
+	return t, ok && !t.IsZero() && t.After(ctx.RequestAt)
+}
+
+func workflowWatchMaxS3Times(m machine, ctx workflowWatchContext) time.Time {
+	var best time.Time
+	for _, at := range []time.Time{ctx.RequestAt, m.files["status"], m.files[bootDisk1], m.files[bootDisk2]} {
+		if at.After(best) {
+			best = at
+		}
+	}
+	return best
+}
+
 // Use server timestamps even on the first poll. A new watch --once process
 // must see the same stalled request that a continuous watch would see.
 func (p *workflowWatchProgress) observe(m machine, ssm time.Time, ctx workflowWatchContext) {
-	for _, at := range []time.Time{ctx.RequestAt, m.files["status"], m.files[bootDisk1], m.files[bootDisk2]} {
-		if at.After(p.lastHeard) {
-			p.lastHeard = at
-		}
+	disk := workflowWatchInstallDisk(m, ctx)
+	if p.installingDisk != 0 && disk == 0 {
+		p.lastHeard = time.Time{}
 	}
-	if workflowWatchInstallActive(m, ctx) && ssm.After(p.lastHeard) {
-		p.lastHeard = ssm
+	p.installingDisk = disk
+
+	heard := workflowWatchMaxS3Times(m, ctx)
+	statusAt := m.files["status"]
+	if disk != 0 && m.status.word == runs && statusAt.After(ctx.RequestAt) && ssm.After(heard) {
+		heard = ssm
 	}
-	if boot, ok := workflowWatchEffectiveOSBoot(ctx, m); ok && !workflowWatchInstallActive(m, ctx) && boot.Before(p.lastHeard) {
-		p.lastHeard = boot
+	if heard.After(p.lastHeard) {
+		p.lastHeard = heard
 	}
 }
 
-func workflowWatchHearSince(p *workflowWatchProgress, ctx workflowWatchContext, m machine) time.Time {
-	since := p.lastHeard
-	if boot, ok := workflowWatchEffectiveOSBoot(ctx, m); ok && !workflowWatchInstallActive(m, ctx) {
-		since = boot
-		if t := m.files["status"]; t.After(since) {
-			since = t
-		}
-	}
-	return since
-}
-
-func (p *workflowWatchProgress) hearOverdue(now time.Time, ctx workflowWatchContext, m machine) (string, bool) {
-	if now.Sub(workflowWatchHearSince(p, ctx, m)) >= workflowWatchHearTimeout {
+func (p *workflowWatchProgress) hearOverdue(now time.Time) (string, bool) {
+	if now.Sub(p.lastHeard) >= workflowWatchHearTimeout {
 		return "nothing heard for 10 minutes", true
 	}
 	return "", false
@@ -199,7 +190,13 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 		prog = &workflowWatchProgress{}
 	}
 	statusAt := m.files["status"]
-	if statusAt.After(ctx.RequestAt) {
+	bootFloor := ctx.RequestAt
+	if ctx.GoalDisk > 0 {
+		if t, ok := workflowWatchGoalBootAfterRequest(ctx, m); ok && t.After(bootFloor) {
+			bootFloor = t
+		}
+	}
+	if statusAt.After(bootFloor) {
 		if m.status.word == stays {
 			if ctx.GoalDisk > 0 {
 				return workflowWatchFail(id, m, fmt.Sprintf("the memory OS stayed, but the goal was OS disk %d", ctx.GoalDisk))
@@ -216,7 +213,7 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 	if reason, yes := workflowWatchInstallOverdue(m, ctx, now); yes {
 		return workflowWatchFail(id, m, reason)
 	}
-	if reason, yes := prog.hearOverdue(now, ctx, m); yes {
+	if reason, yes := prog.hearOverdue(now); yes {
 		return workflowWatchFail(id, m, reason)
 	}
 	return workflowWatchResult{Verdict: workflowWatchPending}

@@ -409,6 +409,27 @@ func TestInferWorkflowWatchAmbiguous(t *testing.T) {
 	}
 }
 
+func TestEvaluateWorkflowWatchIdleOldOSPingWithInstallMarker(t *testing.T) {
+	t.Parallel()
+	req := mustUTC(2026, 1, 2, 10, 0)
+	oldStarts := mustUTC(2026, 1, 2, 9, 55)
+	ssm := mustUTC(2026, 1, 2, 10, 5)
+	files := map[string]time.Time{
+		"boot/disk2":    req,
+		"disk2/install": req,
+		"status":        oldStarts,
+	}
+	m := watchMachine(t, statusBodyAt(oldStarts, starts, "disk1", "img1", ""), files)
+	ctx := workflowWatchContext{RequestAt: req, GoalDisk: 2}
+	prog := &workflowWatchProgress{}
+	evaluateWorkflowWatch("i-1", m, ssm, ctx, prog, ssm)
+	after := req.Add(workflowWatchHearTimeout + time.Second)
+	got := evaluateWorkflowWatch("i-1", m, after, ctx, prog, after)
+	if got.Verdict != workflowWatchFailed || got.Reason == "" {
+		t.Fatalf("install marker and stale starts must not let old OS SSM postpone 10 minutes: %+v", got)
+	}
+}
+
 func TestEvaluateWorkflowWatchGoalDisk2HandoffNoStarts(t *testing.T) {
 	t.Parallel()
 	req := mustUTC(2026, 1, 2, 10, 0)

@@ -409,8 +409,7 @@ func TestPollWorkflowWatchPingSameSecondBeforeStatus(t *testing.T) {
 	}
 	files := folders(entries)["i-1"]
 	files["status"] = statusAt
-	listed, _ := entryForKey(entries, instanceFile("i-1", "status"))
-	m, deferPending, err := workflowWatchMachine(ctx, a, "i-1", files, listed)
+	m, deferPending, err := workflowWatchMachine(ctx, a, "i-1", files)
 	if err != nil || deferPending {
 		t.Fatalf("read=%v defer=%v", err, deferPending)
 	}

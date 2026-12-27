@@ -52,7 +52,7 @@ func entryForKey(entries []entry, key string) (entry, bool) {
 // workflowWatchMachine reads instances/<id>/ from a listing. It loads status when present and does not
 // use EC2, definitions, or reports. Broken settings under hold are ignored. deferPending is true when
 // S3 is still changing between list and read and this poll must not decide yet.
-func workflowWatchMachine(ctx context.Context, a *account, id string, files map[string]time.Time, listed entry) (machine, bool, error) {
+func workflowWatchMachine(ctx context.Context, a *account, id string, files map[string]time.Time) (machine, bool, error) {
 	m := machine{id: id, files: files}
 	if !filePresent(files, "status") {
 		return m, false, nil
@@ -75,9 +75,6 @@ func workflowWatchMachine(ctx context.Context, a *account, id string, files map[
 	m.files = folders(entries)[id]
 	relisted, ok := entryForKey(entries, instanceFile(id, "status"))
 	if !ok || s3WholeSecond(relisted.modified) != s3WholeSecond(obj.modified) || relisted.etag != obj.etag {
-		return m, true, nil
-	}
-	if listed.key != "" && (s3WholeSecond(listed.modified) != s3WholeSecond(obj.modified) || listed.etag != obj.etag) {
 		return m, true, nil
 	}
 	return m, false, nil
@@ -176,8 +173,7 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 		return workflowWatchResult{}, err
 	}
 	files := folders(entries)[id]
-	listed, _ := entryForKey(entries, instanceFile(id, "status"))
-	m, deferPending, err := workflowWatchMachine(ctx, fresh, id, files, listed)
+	m, deferPending, err := workflowWatchMachine(ctx, fresh, id, files)
 	if err != nil {
 		return workflowWatchResult{}, err
 	}
