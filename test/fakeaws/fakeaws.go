@@ -90,10 +90,15 @@ func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bo
 	allowed := false
 	switch {
 	case strings.Contains(auth, "Credential="+RoleKey+"/"):
+		// The fake metadata service uses the instance ID as its session token.
+		id := r.Header.Get("X-Amz-Security-Token")
+		rel, own := strings.CutPrefix(object, "instances/"+id+"/")
+		own = own && s.Instances[id] != nil && path.Clean(object) == object
 		allowed = action == "s3:ListBucket" ||
-			action == "s3:GetObject" && match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/disk1/*", "instances/*/disk2/*") ||
-			action == "s3:PutObject" && match(object, "instances/*/report", "instances/*/status") ||
-			action == "s3:DeleteObject" && match(object, "instances/*/install")
+			action == "s3:GetObject" && (match(object, "definitions/*/*", "scripts/*") || own) ||
+			own && action == "s3:PutObject" && match(rel, "report", "status", "boot/disk1", "boot/disk2") ||
+			own && action == "s3:DeleteObject" && (strings.HasPrefix(rel, "boot/") ||
+				match(rel, "install", "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot"))
 	case strings.Contains(auth, "Credential="+OperatorKey+"/"):
 		allowed = !strings.HasPrefix(action, "s3:") || action == "s3:ListBucket" ||
 			match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/boot/*", "instances/*/disk1/*", "instances/*/disk2/*")
@@ -378,7 +383,7 @@ func Metadata(id, group string) http.Handler {
 		"/latest/meta-data/tags/instance/ec2-install-boot-group-id": group,
 		"/latest/meta-data/iam/security-credentials/":               "role",
 		"/latest/meta-data/iam/security-credentials/role": `{"Code":"Success","Type":"AWS-HMAC","AccessKeyId":"` + RoleKey +
-			`","SecretAccessKey":"s","Token":"t","LastUpdated":"2026-01-01T00:00:00Z","Expiration":"2099-01-01T00:00:00Z"}`,
+			`","SecretAccessKey":"s","Token":"` + id + `","LastUpdated":"2026-01-01T00:00:00Z","Expiration":"2099-01-01T00:00:00Z"}`,
 		"/latest/dynamic/instance-identity/document": `{"region":"eu-west-1"}`,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

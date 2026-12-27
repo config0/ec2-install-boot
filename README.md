@@ -628,6 +628,8 @@ On the instance, with the bucket from its tags:
       Write instances/<id>/report, with the last lines of the boot service.
   self status runs|stays|starts [BOOT DISK1 DISK2]
       Write instances/<id>/status, with the last lines of the boot service.
+  self boot disk1|disk2
+      Remove the other boot/ files and write this one.
   lookup IMAGE...
       Fail when a registry does not have one of the images.
   export IMAGE

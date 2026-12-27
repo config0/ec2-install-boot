@@ -1319,6 +1319,134 @@ func TestOnTheInstance(t *testing.T) {
 	w.refused("self show", "AccessDenied")
 }
 
+func withInstanceRole(t *testing.T) {
+	t.Helper()
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
+}
+
+func TestSelfBoot(t *testing.T) {
+	w := newWorld(t)
+	withInstanceRole(t)
+
+	w.refused("self boot", "wrong number of arguments")
+	w.refused("self boot disk0", "disk1 or disk2")
+	w.refused("self boot disk3", "disk1 or disk2")
+	w.refused("self boot disk1 extra", "wrong number of arguments")
+
+	w.write("instances/i-1/hold", "")
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "keep1", "keep2"))
+	w.write("instances/i-1/disk1/install", "")
+	w.write("instances/i-1/disk1/nextboot", "")
+	status := w.bucket()["instances/i-1/status"]
+	w.write("instances/i-2/boot/disk1", "")
+	w.write("instances/i-2/disk2/install", "")
+
+	w.write("instances/i-1/boot/disk2", "")
+	w.write("instances/i-1/boot/typo", "")
+	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
+	w.Calls()
+	if err := run([]string{"self", "boot", "disk1"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if w.bucket()["instances/i-1/status"] != status {
+		t.Fatal("self boot changed status")
+	}
+	w.has("instances/i-1/hold", true)
+	w.has("instances/i-2/boot/disk1", true)
+	w.has("instances/i-1/disk1/install", true)
+	w.has("instances/i-1/disk1/nextboot", true)
+	w.has("instances/i-1/boot/disk1", true)
+	w.has("instances/i-1/boot/disk2", false)
+	w.has("instances/i-1/boot/typo", false)
+	if b := w.bucket(); b["instances/i-1/disk2/definition.env"] == "" {
+		t.Fatal("self boot removed unrelated disk2 definition")
+	}
+	calls := w.Calls()
+	wantOrder := []string{
+		"s3:DeleteObject instances/i-1/boot/disk2",
+		"s3:DeleteObject instances/i-1/boot/typo",
+		"s3:PutObject instances/i-1/boot/disk1",
+	}
+	if !slices.Equal(calls, wantOrder) {
+		t.Fatalf("boot write order got %v want %v", calls, wantOrder)
+	}
+
+	w.ok("self boot disk1")
+	if puts := w.Calls(); len(puts) != 1 || puts[0] != "s3:PutObject instances/i-1/boot/disk1" {
+		t.Fatalf("idempotent boot refresh calls %v", puts)
+	}
+
+	w.write("instances/i-1/boot/disk1", "")
+	w.write("instances/i-1/boot/disk2", "")
+	w.write("instances/i-1/boot/wrong", "")
+	w.ok("self boot disk2")
+	w.has("instances/i-1/boot/disk2", true)
+	w.has("instances/i-1/boot/disk1", false)
+	w.has("instances/i-1/boot/wrong", false)
+
+	w.write("instances/i-1/boot/disk2", "")
+	w.write("instances/i-1/boot/stale", "")
+	deletes := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:DeleteObject instances/i-1/boot/stale" {
+			deletes++
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	w.Calls()
+	w.fails("self boot disk2", "stale")
+	if calls := w.Calls(); !slices.Equal(calls, []string{"s3:DeleteObject instances/i-1/boot/stale"}) {
+		t.Fatalf("unexpected writes on delete failure: %v", calls)
+	}
+	if deletes != 1 {
+		t.Fatalf("delete attempts %d", deletes)
+	}
+	w.has("instances/i-1/boot/stale", true)
+	w.has("instances/i-1/boot/disk2", true)
+
+	w.Fail = nil
+	w.write("instances/i-1/boot/disk1", "")
+	w.ok("self boot disk1")
+	lists := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			lists++
+			if lists >= 2 {
+				w.write("instances/i-1/boot/disk2", "")
+			}
+		}
+		return 0, ""
+	}
+	w.fails("self boot disk1", "readback")
+
+	listDenied := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" {
+			listDenied++
+			if listDenied == 1 {
+				return http.StatusForbidden, "AccessDenied"
+			}
+		}
+		return 0, ""
+	}
+	w.refused("self boot disk1", "AccessDenied")
+
+	w.Fail = nil
+	w.refused("self delete "+defaultFile, "AccessDenied")
+	w.refused("self delete instances/i-2/boot/disk1", "AccessDenied")
+	w.refused("self delete instances/i-2/disk2/install", "AccessDenied")
+	w.refused("self get instances/i-2/boot/disk1", "AccessDenied")
+	w.refused("self delete instances/i-1/hold", "AccessDenied")
+	w.ok("self delete instances/i-1/disk1/nextboot")
+	w.ok("self delete instances/i-1/disk1/install")
+	w.has("instances/i-1/disk1/nextboot", false)
+	w.has("instances/i-1/disk1/install", false)
+}
+
 func TestDisk2Attachment(t *testing.T) {
 	files := map[string]time.Time{}
 	cases := []struct {

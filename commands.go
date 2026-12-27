@@ -79,6 +79,8 @@ func init() {
 			}},
 		{"self status", "runs|stays|starts [BOOT DISK1 DISK2]", "Write instances/<id>/status, with the last lines of the boot service.", "", nil,
 			runSelfStatus},
+		{"self boot", "disk1|disk2", "Remove the other boot/ files and write this one.", "", nil,
+			runSelfBoot},
 		{"lookup", "IMAGE...", "Fail when a registry does not have one of the images.", "", nil,
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error {
