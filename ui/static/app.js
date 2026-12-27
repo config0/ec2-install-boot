@@ -976,6 +976,7 @@ function actThenWatch(page, verb, m) {
 }
 
 function paintMachine(page, m, watchState) {
+  const openOwn = [1, 2].filter(d => $(`#s-own-${d}`)?.open);
   const id = m.INSTANCE_ID;
   if (page.formSync) for (const fn of page.formSync) fn(m);
   const button = (verb, text, cls = '', disabled = false) => actionButton({ class: 'btn ' + cls, disabled, onclick: () => actThenWatch(page, verb, m) }, text);
@@ -1070,6 +1071,10 @@ function paintMachine(page, m, watchState) {
   menuItems.push(['s-request', 'Request'], ['s-values', 'Disk settings']);
   const menu = sectionMenu(menuItems);
   page.node.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
+  for (const d of openOwn) {
+    const el = $(`#s-own-${d}`, page.node);
+    if (el) el.open = true;
+  }
 }
 
 function report(m, state) {
@@ -1117,8 +1122,8 @@ function valuesForm(m, definitions, disk, page) {
     const cur = fresh[prefix + 'DEFINITION'];
     def.replaceChildren(
       h('option', { value: '' }, cur ? `no change (now ${cur})` : 'no change'),
-      h('option', { value: '-' }, 'remove its own definition file'),
-      definitions.map(n => h('option', { value: n }, n)));
+      h('option', { value: '-' }, 'remove DEFINITION override'),
+      ...definitions.map(n => h('option', { value: n }, n)));
     def.value = '';
   };
   paintDefOpts(m);
@@ -1147,12 +1152,12 @@ function valuesForm(m, definitions, disk, page) {
     try {
       const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], disk: String(disk), keys: changed });
       toast(r.output);
-      if (mine === generation) {
-        const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
-        syncFromMachine(fresh, true);
-        read();
-        paintMachine(page, fresh, watching ? watching.state : null);
-      }
+      if (mine !== generation) return;
+      const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
+      if (mine !== generation) return;
+      syncFromMachine(fresh, true);
+      read();
+      paintMachine(page, fresh, watching ? watching.state : null);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       result.replaceChildren(errorNote(e));
@@ -1160,7 +1165,7 @@ function valuesForm(m, definitions, disk, page) {
   };
   return h('details', { id: 's-own-' + disk }, h('summary', { class: 'btn' }, 'Change disk ' + disk + ' settings'),
     h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); save(); } },
-      h('p', { class: 'soft' }, 'Values here override the looked-up definition. Leave a field empty to drop your override. Images apply at the next install. File: ', code(own), '.'),
+      h('p', { class: 'soft' }, 'Values here override the looked-up definition. Leave a field empty to drop your override. Images and TRANSITION apply at the next install. The memory OS writes stage 1 to disk 0 then and refreshes KERNEL_OPTIONS on disk 0 when it selects that disk. File: ', code(own), '.'),
       h('div', { class: 'field' }, h('label', { for: idOf('DEFINITION') }, 'DEFINITION'), def), keys.map(field),
       h('div', { class: 'btns' }, h('button', { class: 'btn pri', type: 'submit' }, 'Save disk ' + disk + ' settings')), result));
 }
@@ -1226,12 +1231,12 @@ function definitionForm(doc, file, scripts) {
       inherited(k) !== 'not set' ? h('span', { class: 'sub' }, 'Without a choice here: ' + inherited(k)) : null);
   };
   const node = h('div', { class: 'form' },
-    h('section', { class: 'sec', id: 's-images' }, h('h2', {}, 'Images and kernel options'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install.'),
+    h('section', { class: 'sec', id: 's-images' }, h('h2', {}, 'Images and kernel options'), h('p', {}, 'Saving writes one file and reboots nothing. A machine gets new images at its next install. The memory OS writes stage 1 files to disk 0 at install. It writes KERNEL_OPTIONS to disk 0 at install and refreshes them when it selects that disk.'),
       h('div', { class: 'stack' }, image('STAGE1_IMAGE', 'Stage 1 image'), image('STAGE2_IMAGE', 'Stage 2 image'), image('KERNEL_OPTIONS', 'Kernel options'))),
-    h('section', { class: 'sec', id: 's-transition' }, h('h2', {}, 'Transition'), h('p', {}, 'How stage 1 enters stage 2. A change counts at the next reboot of every machine here.'),
+    h('section', { class: 'sec', id: 's-transition' }, h('h2', {}, 'Transition'), h('p', {}, 'How stage 1 enters stage 2. A change counts at the next install of every machine here.'),
       h('fieldset', { class: 'radio' }, h('legend', { class: 'sr' }, 'Transition'), radios)),
     h('section', { class: 'sec', id: 's-scripts' }, h('h2', {}, 'Scripts'),
-      h('p', {}, 'They run as root, in the order of their names. Stage 0 runs the first list in place of its built-in steps. Stage 2 gets the second list at its next install.'),
+      h('p', {}, 'They run as root, in the order of their names. Stage 0 runs the first list at the next install, in place of its built-in steps. Stage 2 gets the second list at its next install.'),
       h('div', { class: 'stack' }, picker('STAGE0_SCRIPTS', 'Stage 0 scripts'), picker('STAGE2_SCRIPTS', 'Stage 2 scripts'))));
   const keys = () => {
     const out = {};
@@ -1330,7 +1335,7 @@ async function scriptsPage() {
   const used = await Promise.all(names.map(n => api('GET', 'scripts/' + n)));
   setCount('scripts', names.length);
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Scripts'),
-    h('p', {}, 'Scripts in ', code('scripts/'), ' run as root. Stage 0 runs the ones that STAGE0_SCRIPTS names, in place of its built-in steps. Stage 2 gets the ones that STAGE2_SCRIPTS names.')),
+    h('p', {}, 'Scripts in ', code('scripts/'), ' run as root. Stage 0 runs the ones that STAGE0_SCRIPTS names at the next install, in place of its built-in steps. Stage 2 gets the ones that STAGE2_SCRIPTS names at its next install.')),
   h('div', { class: 'btns' }, link('#/new-script', 'Upload a script', 'btn pri'))),
   names.length ? h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Scripts of the bucket'),
     h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Script'), h('th', { scope: 'col' }, 'Named by'), h('td'))),
@@ -1388,7 +1393,7 @@ async function scriptPage(name) {
     location.hash = '#/scripts';
   });
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, name),
-    h('p', {}, 'It runs as root on the machines. Stage 0 runs a changed script from its next boot on. Stage 2 gets it at the next install of a machine.')),
+    h('p', {}, 'It runs as root on the machines. Stage 0 runs a changed script at the next install of each disk that names it. Stage 2 gets it at the next install of a machine.')),
   h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', onclick: del }, 'Delete'))),
   h('section', { class: 'sec' }, h('h2', {}, 'Named by'),
     s.used_by.length ? h('ul', { class: 'soft', style: 'margin-left:20px' }, s.used_by.map(u => h('li', {}, code(u)))) : h('p', {}, 'No file names this script, so it can be deleted.'),
