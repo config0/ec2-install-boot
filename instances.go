@@ -111,8 +111,12 @@ func instanceList(ctx context.Context, c *call) error {
 		if err != nil {
 			return err
 		}
-		rows = append(rows, append(record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", state}, {"DEFINITION", orNil(m.definition)}},
-			append(op.operatorFields(false), append(ssmFields(pings, m.id), field{"ERRORS", op.errs}, field{"WARNINGS", op.warns})...)...))
+		row := record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", state}}
+		row = append(row, op.definitionOutputFields(false)...)
+		row = append(row, op.operatorFields(false)...)
+		row = append(row, ssmFields(pings, m.id)...)
+		row = append(row, field{"ERRORS", op.errs}, field{"WARNINGS", op.warns})
+		rows = append(rows, row)
 	}
 	if c.ids {
 		return nil
@@ -138,19 +142,20 @@ func ssmFields(pings map[string]ping, id string) record {
 	return record{{"SSM", p.status}, {"SSM_LAST_PING", p.last}}
 }
 
-// fields are the keys, each with the file it comes from, and the order in which scripts run. With a broken file none
-// of them is known, and a list that is not valid has no order.
-func (w answer) fields() record {
+// fields includes the source of each setting and the order in which scripts run.
+// An absent disk or a broken definition has no known settings.
+func (w answer) fields(prefix string) record {
 	var r record
 	for _, key := range keys[1:] {
-		if w.broken != "" {
-			r = append(r, field{key, nil}, field{key + "_FROM", nil})
-		} else {
-			r = append(r, field{key, w.found[key].value}, field{key + "_FROM", w.found[key].from})
+		name := prefix + key
+		var value, from any
+		if w.found != nil {
+			value, from = w.found[key].value, w.found[key].from
 		}
+		r = append(r, field{name, value}, field{name + "_FROM", from})
 		if slices.Contains(scriptKeys, key) {
-			order := field{key + "_ORDER", nil}
-			if names, err := w.found[key].scripts(key); err == nil && w.broken == "" {
+			order := field{name + "_ORDER", nil}
+			if names, err := w.found[key].scripts(key); err == nil && w.found != nil {
 				order.value = strings.Join(names, ",")
 			}
 			r = append(r, order)
@@ -179,8 +184,7 @@ func instanceShow(ctx context.Context, c *call) error {
 	r := record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state}, {"GROUP_ID", m.group}}
 	r = append(r, ssmFields(pings, m.id)...)
 	r = append(r, op.operatorFields(true)...)
-	r = append(r, field{"DEFINITION", orNil(m.definition)})
-	r = append(r, m.fields()...)
+	r = append(r, op.definitionOutputFields(true)...)
 	return c.print(append(r, field{"ERRORS", op.errs}, field{"WARNINGS", op.warns}))
 }
 

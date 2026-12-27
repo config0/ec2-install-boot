@@ -163,7 +163,7 @@ func definitionShow(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	r := append(record{{"DEFINITION", c.args[0]}}, w.fields()...)
+	r := append(record{{"DEFINITION", c.args[0]}}, w.fields("")...)
 	return c.print(append(r, field{"PROBLEM", strings.Join(w.mistakes(), "; ")}, field{"WARNING", mixedPair(w.found)}))
 }
 

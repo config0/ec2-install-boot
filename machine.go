@@ -429,6 +429,11 @@ type operatorView struct {
 	statusSince       time.Time
 	statusCommit      string
 	statusLog         []string
+	disk1Def          diskDefinition
+	disk2Def          diskDefinition
+	disk1Settings     answer
+	disk2Settings     answer
+	disk2Active       bool
 }
 
 func requestedBoot(m machine) string {
@@ -522,14 +527,44 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	v.disk1InstallSince = m.files["disk1/install"]
 	_, v.disk2Install = m.files["disk2/install"]
 	v.disk2InstallSince = m.files["disk2/install"]
+	v.disk1Def, v.disk2Def, err = a.definitionsOnDisks(ctx, m)
+	if err != nil {
+		return operatorView{}, err
+	}
+	v.disk1Settings = m.answer
+	v.disk2Active = disk2Counts(m.instance, m.files)
+	if v.disk2Active {
+		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.instance.group)
+		if err != nil {
+			return operatorView{}, err
+		}
+	}
 	if m.known {
 		v.errs = appendUnique(v.errs, a.blind(m))
 	}
 	v.errs = appendUnique(v.errs, m.mistakes()...)
-	if w := mixedPair(m.found); w != "" {
+	if v.disk2Active {
+		v.errs = appendUnique(v.errs, v.disk2Settings.mistakes()...)
+	}
+	if w := mixedPair(v.disk1Settings.found); w != "" {
 		v.warns = appendUnique(v.warns, w)
 	}
+	if v.disk2Active {
+		if w := mixedPair(v.disk2Settings.found); w != "" {
+			v.warns = appendUnique(v.warns, w)
+		}
+	}
 	return v, nil
+}
+
+// The list shows definition names. The detailed view also gives the settings and their sources.
+func (v operatorView) definitionOutputFields(detail bool) record {
+	r := record{{"DISK1_DEFINITION", orNil(v.disk1Def.name)}, {"DISK2_DEFINITION", orNil(v.disk2Def.name)}}
+	if detail {
+		r = append(r, v.disk1Settings.fields("DISK1_")...)
+		r = append(r, v.disk2Settings.fields("DISK2_")...)
+	}
+	return r
 }
 
 func (v operatorView) operatorFields(detail bool) record {

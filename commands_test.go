@@ -319,7 +319,7 @@ func TestKernelOptions(t *testing.T) {
 	runArgv("", "definition", "set", "web", "--kernel-options", opts)
 	w.refused("instance set i-1 --kernel-options=x\"y", "KERNEL_OPTIONS must not")
 	runArgv("KERNEL_OPTIONS (not set) -> "+opts, "instance", "set", "i-1", "--kernel-options", opts)
-	show := w.ok("instance show i-1", "KERNEL_OPTIONS="+opts+"\nKERNEL_OPTIONS_FROM="+own)
+	show := w.ok("instance show i-1", "DISK1_KERNEL_OPTIONS="+opts+"\nDISK1_KERNEL_OPTIONS_FROM="+ownDisk1)
 	if !strings.Contains(show, opts) {
 		t.Errorf("instance show:\n%s", show)
 	}
@@ -379,9 +379,9 @@ func TestScript(t *testing.T) {
 	w.ok("definition set default --stage2-scripts fix.sh,10-disk.sh", "the next install")
 	w.ok("instance set i-1 --stage2-scripts 10-disk.sh", "stage 0 runs 10-disk.sh, fix.sh, and stays when none of them calls the built-in flow. The flow boots stage 1")
 	show := w.ok("instance show i-1",
-		"STAGE0_SCRIPTS=fix.sh,10-disk.sh\nSTAGE0_SCRIPTS_FROM="+defaultFile+"\nSTAGE0_SCRIPTS_ORDER=10-disk.sh,fix.sh\n",
-		"STAGE2_SCRIPTS=10-disk.sh\nSTAGE2_SCRIPTS_FROM="+own+"\nSTAGE2_SCRIPTS_ORDER=10-disk.sh\n", "STATE=2\n")
-	if strings.Contains(show, "PROBLEM=scripts") {
+		"DISK1_STAGE0_SCRIPTS=fix.sh,10-disk.sh\nDISK1_STAGE0_SCRIPTS_FROM="+defaultFile+"\nDISK1_STAGE0_SCRIPTS_ORDER=10-disk.sh,fix.sh\n",
+		"DISK1_STAGE2_SCRIPTS=10-disk.sh\nDISK1_STAGE2_SCRIPTS_FROM="+own+"\nDISK1_STAGE2_SCRIPTS_ORDER=10-disk.sh\n", "STATE=2\n")
+	if !strings.Contains(show, "\nERRORS=\n") {
 		t.Errorf("there is no problem:\n%s", show)
 	}
 	w.ok("definition show default", "STAGE2_SCRIPTS_ORDER=10-disk.sh,fix.sh\n")
@@ -641,6 +641,21 @@ func TestInstanceSet(t *testing.T) {
 	w.has(ownRoot, false)
 }
 
+func instanceShowJSONFieldNames() []string {
+	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
+		"REQUESTED_BOOT", "DISK1", "DISK2", "HOLD", "HOLD_SINCE", "DISK1_INSTALL", "DISK2_INSTALL", "DISK1_INSTALL_SINCE", "DISK2_INSTALL_SINCE",
+		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DISK1_DEFINITION", "DISK2_DEFINITION"}
+	for _, prefix := range []string{"DISK1_", "DISK2_"} {
+		for _, key := range keys[1:] {
+			names = append(names, prefix+key, prefix+key+"_FROM")
+			if slices.Contains(scriptKeys, key) {
+				names = append(names, prefix+key+"_ORDER")
+			}
+		}
+	}
+	return append(names, "ERRORS", "WARNINGS")
+}
+
 // The rows and the fields that automation reads.
 func TestInstanceListAndShow(t *testing.T) {
 	w := newWorld(t)
@@ -662,17 +677,18 @@ func TestInstanceListAndShow(t *testing.T) {
 	w.json("instance list", &rows)
 	var got []string
 	for _, r := range rows {
-		got = append(got, fmt.Sprint(r["INSTANCE_ID"], " ", r["EC2_STATE"], " ", r["DEFINITION"], " ", strJSON(r["SYNC"]), " ", strJSON(r["STATUS"]), " ", r["DISK1"], " ", r["SSM"]))
+		got = append(got, fmt.Sprint(r["INSTANCE_ID"], " ", r["EC2_STATE"], " ", r["DISK1_DEFINITION"], " ", r["DISK2_DEFINITION"], " ",
+			strJSON(r["SYNC"]), " ", strJSON(r["STATUS"]), " ", r["DISK1"], " ", r["SSM"]))
 	}
-	want := []string{"i-1 running web needs a reboot stays " + w.two + " Online", "i-2 running db   unknown Online",
-		"i-3 gone default   unknown not registered", "i-4 stopped web   unknown not registered"}
+	want := []string{"i-1 running web <nil> needs a reboot stays " + w.two + " Online", "i-2 running db <nil>   unknown Online",
+		"i-3 gone default <nil>   unknown not registered", "i-4 stopped web <nil>   unknown not registered"}
 	if !slices.Equal(got, want) {
 		t.Errorf("instance list is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	if rows[0]["DISK1_INSTALL"] != true || rows[0]["SYNC"] != "needs a reboot" {
 		t.Errorf("i-1 list row is %v", rows[0])
 	}
-	w.ok("instance list", "INSTANCE_ID  NAME  EC2_STATE  DEFINITION", "DISK1_INSTALL")
+	w.ok("instance list", "INSTANCE_ID  NAME  EC2_STATE", "DISK1_DEFINITION", "DISK2_DEFINITION", "DISK1_INSTALL")
 	if got := w.ok("instance list --definition web --ids"); got != "i-1\n" { // i-2 uses db, i-4 is stopped
 		t.Errorf("--definition web --ids is %q", got)
 	}
@@ -680,11 +696,7 @@ func TestInstanceListAndShow(t *testing.T) {
 	w.refused("instance list --definition wbe", "definitions/wbe/definition.env does not exist")
 
 	r := w.show("i-1")
-	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
-		"REQUESTED_BOOT", "DISK1", "DISK2", "HOLD", "HOLD_SINCE", "DISK1_INSTALL", "DISK2_INSTALL", "DISK1_INSTALL_SINCE", "DISK2_INSTALL_SINCE",
-		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DEFINITION", "STAGE0_SCRIPTS", "STAGE0_SCRIPTS_FROM", "STAGE0_SCRIPTS_ORDER",
-		"STAGE2_SCRIPTS", "STAGE2_SCRIPTS_FROM", "STAGE2_SCRIPTS_ORDER", "STAGE1_IMAGE", "STAGE1_IMAGE_FROM", "STAGE2_IMAGE", "STAGE2_IMAGE_FROM",
-		"TRANSITION", "TRANSITION_FROM", "KERNEL_OPTIONS", "KERNEL_OPTIONS_FROM", "ERRORS", "WARNINGS"}
+	names := instanceShowJSONFieldNames()
 	if slices.Sort(names); !slices.Equal(slices.Sorted(maps.Keys(r)), names) {
 		t.Errorf("instance show has the fields %v", slices.Sorted(maps.Keys(r)))
 	}
@@ -712,6 +724,40 @@ func TestInstanceListAndShow(t *testing.T) {
 	denied = "s3:GetObject definitions/web/definition.env"
 	w.refused("instance show i-1", "AccessDenied", "s3:ListBucket")
 	w.refused("instance install i-1 --yes", "nothing was written")
+	w.Fail = nil
+
+	w.Instances["i-d2"] = fakeaws.New("web")
+	w.Instances["i-d2"].Volumes = append(w.Instances["i-d2"].Volumes, "/dev/sdc")
+	w.write("instances/i-d2/disk1/definition.env", "DEFINITION=db\nKERNEL_OPTIONS=on-disk1\n")
+	w.write("instances/i-d2/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-disk2\nSTAGE2_IMAGE="+w.two+"\n")
+	d2 := w.show("i-d2")
+	if d2["DISK1_DEFINITION"] != "db" || d2["DISK2_DEFINITION"] != "web" {
+		t.Errorf("per-disk definitions: %v", d2)
+	}
+	if d2["DISK1_KERNEL_OPTIONS"] != "on-disk1" || d2["DISK1_KERNEL_OPTIONS_FROM"] != "instances/i-d2/disk1/definition.env" {
+		t.Errorf("disk 1 provenance: %v", d2)
+	}
+	if d2["DISK2_KERNEL_OPTIONS"] != "on-disk2" || d2["DISK2_KERNEL_OPTIONS_FROM"] != "instances/i-d2/disk2/definition.env" {
+		t.Errorf("disk 2 provenance: %v", d2)
+	}
+	if d2["DISK2_STAGE2_IMAGE"] != w.two || d2["DISK2_STAGE2_IMAGE_FROM"] != "instances/i-d2/disk2/definition.env" {
+		t.Errorf("disk 2 image override: %v", d2)
+	}
+	var list []map[string]any
+	w.json("instance list --definition web", &list)
+	var d2row map[string]any
+	for _, row := range list {
+		if row["INSTANCE_ID"] == "i-d2" {
+			d2row = row
+		}
+	}
+	if d2row == nil || d2row["DISK2_DEFINITION"] != "web" {
+		t.Errorf("list keeps disk 2 definition separate: %+v", d2row)
+	}
+	noD2 := w.show("i-1")
+	if noD2["DISK2_DEFINITION"] != nil || noD2["DISK2_KERNEL_OPTIONS"] != nil {
+		t.Errorf("without disk 2, DISK2 fields stay null: DISK2_DEFINITION=%v DISK2_KERNEL_OPTIONS=%v", noD2["DISK2_DEFINITION"], noD2["DISK2_KERNEL_OPTIONS"])
+	}
 }
 
 // S3, EC2 and SSM give their lists in pages.
@@ -778,8 +824,11 @@ func TestCheck(t *testing.T) {
 		"ERROR instance i-2: tags are not allowed in its metadata",
 		"4 errors in the bucket my-bucket")
 	var shown map[string]any
-	if w.json("instance show i-1", &shown); shown["STAGE0_SCRIPTS_ORDER"] != "fix.sh,gone.sh" || shown["STAGE2_SCRIPTS"] != "fix.sh fix.sh" || shown["STAGE2_SCRIPTS_ORDER"] != nil {
+	if w.json("instance show i-1", &shown); shown["DISK1_STAGE0_SCRIPTS_ORDER"] != "fix.sh,gone.sh" || shown["DISK1_STAGE2_SCRIPTS"] != "fix.sh fix.sh" || shown["DISK1_STAGE2_SCRIPTS_ORDER"] != nil {
 		t.Errorf("a list with a mistake has no order: %v", shown)
+	}
+	if errs, _ := shown["ERRORS"].([]any); len(errs) < 2 {
+		t.Errorf("broken scripts are in ERRORS: %v", shown["ERRORS"])
 	}
 
 	// One line without "=" in the default stops every machine that boots without hold. It is easy to find.
@@ -787,7 +836,7 @@ func TestCheck(t *testing.T) {
 	broken := defaultFile + " line 1 is not KEY=value"
 	w.refused("check", "ERROR "+defaultFile+": line 1 is not KEY=value")
 	w.ok("instance list", "i-1", broken)
-	w.ok("instance show i-2", "STAGE1_IMAGE=not read", broken)
+	w.ok("instance show i-2", "DISK1_STAGE1_IMAGE=not read", broken)
 	w.refused("instance install i-2 --yes", broken)
 	w.refused("definition set default --transition kexec", broken)
 
