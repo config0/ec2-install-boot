@@ -601,6 +601,21 @@ function stopWorkflowWatch() {
   wfWatching = null;
 }
 
+function endWorkflowWatch(w) {
+  if (wfWatching !== w) return;
+  if (w.timer) clearTimeout(w.timer);
+  wfWatching = null;
+}
+
+function wfWatchAlive(w) {
+  return wfWatching === w && generation === w.gen;
+}
+
+function supersedeMachineWatches() {
+  stopWorkflowWatch();
+  stopWatch();
+}
+
 function setWorkflowOut(text) {
   const el = $('#workflow-out');
   if (!el) return;
@@ -697,39 +712,41 @@ function paintWorkflowWatch(data) {
 }
 
 function startWorkflowWatch(page, id) {
-  stopWorkflowWatch();
-  stopWatch();
+  supersedeMachineWatches();
   const w = { id, gen: generation };
   wfWatching = w;
   setWorkflowWatchNote('info', 'Following the workflow. One read every 3 seconds until it is done, failed, or cannot be read.');
   const tick = async () => {
-    if (wfWatching !== w || generation !== w.gen) return;
+    if (!wfWatchAlive(w)) return;
     let data;
     try {
       data = await api('GET', 'workflows/' + id + '/watch');
     } catch (e) {
-      if (wfWatching !== w || generation !== w.gen) return;
-      stopWorkflowWatch();
+      if (!wfWatchAlive(w)) return;
+      endWorkflowWatch(w);
       setWorkflowWatchNote('warn', h('span', { class: 'lines' }, 'Reading workflow watch failed: ' + e.message + '\n'));
       return;
     }
-    if (wfWatching !== w || generation !== w.gen) return;
+    if (!wfWatchAlive(w)) return;
     if (data.code === 0 || data.code === 1 || data.code === 2) {
-      stopWorkflowWatch();
-      if (generation === w.gen) {
-        try {
-          await refreshMachinePage(page, id);
-        } catch (e) {
-          if (generation !== w.gen) return;
-          stale = true;
-          lockActions();
-          page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'The workflow finished, but reading the machine again failed: ' + e.message + '\nThis page is old.\n'),
-            h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
-        }
-        if (generation === w.gen) paintWorkflowWatch(data);
+      if (w.timer) clearTimeout(w.timer);
+      w.timer = null;
+      if (!wfWatchAlive(w)) return;
+      try {
+        await refreshMachinePage(page, id, () => wfWatchAlive(w));
+      } catch (e) {
+        if (!wfWatchAlive(w)) return;
+        stale = true;
+        lockActions();
+        page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'The workflow finished, but reading the machine again failed: ' + e.message + '\nThis page is old.\n'),
+          h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
       }
+      if (!wfWatchAlive(w)) return;
+      paintWorkflowWatch(data);
+      endWorkflowWatch(w);
       return;
     }
+    if (!wfWatchAlive(w)) return;
     paintWorkflowWatch(data);
     w.timer = setTimeout(tick, 3000);
   };
@@ -738,8 +755,6 @@ function startWorkflowWatch(page, id) {
 
 async function runWorkflow(page, m, verb) {
   return exclusive(async () => {
-    stopWorkflowWatch();
-    stopWatch();
     const disk2 = disk2Active(m);
     const fields = readWorkflowFields(verb, disk2);
     if (fields.err) {
@@ -762,6 +777,7 @@ async function runWorkflow(page, m, verb) {
     const mine = generation;
     const r = await sendWorkflow(verb, id, opts, false, who, mine);
     if (!r?.done || mine !== generation) return;
+    supersedeMachineWatches();
     try {
       await refreshMachinePage(page, id);
     } catch (e) {
@@ -793,8 +809,6 @@ async function runWorkflowAdvice(m) {
 
 async function runWorkflowWatchManual(m) {
   return exclusive(async () => {
-    stopWorkflowWatch();
-    stopWatch();
     const mine = generation;
     try {
       const data = await api('GET', 'workflows/' + m.INSTANCE_ID + '/watch');
@@ -939,10 +953,10 @@ async function machinePage(id) {
   } };
 }
 
-async function refreshMachinePage(page, id) {
+async function refreshMachinePage(page, id, still = null) {
   const mine = generation;
   const fresh = await api('GET', 'instances/' + id);
-  if (mine !== generation) return;
+  if (mine !== generation || (still && !still())) return;
   read();
   paintMachine(page, fresh, watching ? watching.state : null);
 }
@@ -951,12 +965,12 @@ async function refreshMachinePage(page, id) {
 // another page draws nothing there and starts no watch.
 function actThenWatch(page, verb, m) {
   return exclusive(async () => {
-    stopWorkflowWatch();
     if (verb === 'hold' && m.HOLD) return;
     if (verb === 'clear-hold' && !m.HOLD) return;
     const mine = generation;
     const r = await act(verb, [m.INSTANCE_ID], [label(m)], m.EC2_STATE === 'running');
-    if (!r || mine !== generation) return;
+    if (!r || !r.done || mine !== generation) return;
+    supersedeMachineWatches();
     let fresh;
     try {
       fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
