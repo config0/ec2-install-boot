@@ -14,7 +14,13 @@ const UBUNTU = 'docker.io/config0/ec2-boot-image-ubuntu';
 const problems = [];
 // The refusals of the API are answers with status 409 and 412. The browser logs them as errors, and the test asks for them.
 const expected = /Failed to load resource: the server responded with a status of (409|412)/;
-let allowConsole400 = false;
+let instances400ConsoleRemaining = 0;
+const instancesPut400Console = m => {
+  if (m.type() !== 'error') return false;
+  if (!/Failed to load resource: the server responded with a status of 400/.test(m.text())) return false;
+  const url = m.location()?.url ?? '';
+  return !url || url.includes('/api/instances');
+};
 
 const same = (got, want, what) => {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -54,8 +60,15 @@ async function waitForServer() {
   const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   const page = await context.newPage();
   page.on('console', m => {
-    if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())
-      && !(allowConsole400 && m.type() === 'error' && /status of 400/.test(m.text()))) problems.push(`console ${m.type()}: ${m.text()}`);
+    if (instancesPut400Console(m)) {
+      if (instances400ConsoleRemaining > 0) {
+        instances400ConsoleRemaining--;
+        return;
+      }
+      problems.push(`console ${m.type()}: ${m.text()}`);
+      return;
+    }
+    if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())) problems.push(`console ${m.type()}: ${m.text()}`);
   });
   page.on('pageerror', e => problems.push(`page error: ${e.message}`));
   // A reload aborts the reads of the page that it leaves.
@@ -334,14 +347,13 @@ async function waitForServer() {
     await page.locator('#s-own-1 summary').click();
     await calls();
     await page.fill('#own-1-STAGE2_SCRIPTS', 'story-nosuch.sh');
-    allowConsole400 = true;
-    try {
-      const saveRefused = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/api/instances') && r.status() === 400);
-      await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-      same((await saveRefused).status(), 400, 'story 9: bad script refused');
-    } finally {
-      allowConsole400 = false;
-    }
+    instances400ConsoleRemaining = 1;
+    const saveRefused = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/api/instances') && r.status() === 400);
+    const instancesPut400Logged = page.waitForEvent('console', instancesPut400Console);
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    same((await saveRefused).status(), 400, 'story 9: bad script refused');
+    await instancesPut400Logged;
+    same(instances400ConsoleRemaining, 0, 'story 9: one browser error for the refused PUT');
     const badNote = page.locator('#s-own-1 .note.is-bad');
     await badNote.waitFor();
     has(await badNote.innerText(), 'does not exist', 'story 9: the refusal names the script');
@@ -360,6 +372,7 @@ async function waitForServer() {
     await page.getByRole('button', { name: 'Check again' }).click();
     await checkFresh;
     await page.locator('.finds li', { hasText: 'scratch/notes.txt' }).waitFor();
+    same(await page.locator('.finds li.e').count(), 0, 'story 9: no error findings after repair');
     same(await page.locator('.finds li', { hasText: 'definitions/typo/definition.env' }).count(), 0, 'story 9: no image finding after repair');
     done('story 9: registry typo and refused script, found and repaired');
 
