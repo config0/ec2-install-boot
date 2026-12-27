@@ -193,5 +193,24 @@ if [ "$EUID" != 0 ]; then
   expect_die write_options_readonly "cannot write" write_kernel_options disk1 foo
 fi
 
+say() { :; }
+status_rc=0
+ec2-install-boot() {
+  [[ $1 = self && $2 = status ]] || die "unexpected ec2-install-boot $*"
+  return "$status_rc"
+}
+
+reset_disk0
+flag=$disk0/runs-published
+status_rc=0
+boot_status runs disk0 "$flag"
+expect_rc status_flag_on_success 0 test -f "$flag"
+
+reset_disk0
+flag=$disk0/runs-published
+status_rc=1
+boot_status runs disk0 "$flag"
+expect_rc status_flag_on_failure 1 test -e "$flag"
+
 echo "boot-disk.sh: $pass passed, $failures failed"
 [ "$failures" -eq 0 ]

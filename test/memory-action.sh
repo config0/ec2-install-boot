@@ -72,6 +72,7 @@ reset_run() {
   rm -rf "${disk0:?}"/*
   mkdir -p "$disk0"
   : > "$work/log"
+  rm -f "$work/runs-published" "$work/preflight-done"
   base_state
 }
 
@@ -162,6 +163,33 @@ patch_state BOOT disk1
 fill_complete disk1 web-v1
 act
 expect_rc status_failure_does_not_block_boot 0 test "$memory_reboot_target" = disk1
+
+reset_run
+fill_complete disk1 one
+memory_mount_disk0
+memory_status runs
+memory_status runs
+expect_rc initial_runs_once 0 test "${#status_calls[@]}" = 1
+expect_rc initial_runs_flag 0 test -f "$work/runs-published"
+
+reset_run
+fill_complete disk1 one
+memory_mount_disk0
+status_rc=1
+memory_status runs
+status_rc=0
+memory_status runs
+expect_rc initial_runs_retries_after_fail 0 test "${#status_calls[@]}" = 2
+expect_rc initial_runs_flag_after_success 0 test -f "$work/runs-published"
+
+reset_run
+patch_state DISK1_INSTALL yes
+act
+expect_rc install_publishes_initial_runs 0 test "${status_calls[0]#runs disk0}" '!=' "${status_calls[0]}"
+status_calls=()
+memory_mount_disk0
+memory_status runs
+expect_rc install_action_skips_redundant_runs 0 test "${#status_calls[@]}" = 0
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

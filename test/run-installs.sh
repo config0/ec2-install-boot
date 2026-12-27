@@ -22,6 +22,7 @@ value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 calls=()
 s3_calls=()
+status_writes=()
 
 write_invoke_lib() {
   cat > "$work/invoke-lib.sh" <<EOF
@@ -58,7 +59,25 @@ work=$(mktemp -d)
 stopping() { [ -f "$work/stopping" ]; }
 
 log_call() { echo "$*" >> "$work/calls-log"; calls+=("$*"); }
-memory_status() { log_call "memory_status $*"; }
+memory_status() {
+  case ${1:-} in
+    runs)
+      if [ -z "${2:-}" ] && [ -f "$work/runs-published" ]; then
+        return 0
+      fi
+      ;;
+  esac
+  log_call "memory_status $*"
+  case ${1:-} in
+    runs)
+      if [ "${2:-}" = yes ]; then
+        boot_status runs disk0
+      else
+        boot_status runs disk0 "$work/runs-published"
+      fi
+      ;;
+  esac
+}
 begin_install() { log_call "begin_install $1"; rm -f "$disk0/$1/image"; }
 complete_os() {
   [ -s "$disk0/$1/image" ]
@@ -72,7 +91,18 @@ install_builtin() {
   log_call "install_builtin $1"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
 }
-ec2-install-boot() { die "unexpected ec2-install-boot: $*"; }
+status_write_rc=0
+ec2-install-boot() {
+  case $1 in
+    self)
+      [ "$2" = status ] || die "unexpected self command $*"
+      shift 2
+      status_writes+=("$*")
+      return "$status_write_rc"
+      ;;
+    *) die "unexpected ec2-install-boot: $*" ;;
+  esac
+}
 
 base_state() {
   state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
@@ -90,9 +120,12 @@ reset_fixture() {
   base_state
   calls=()
   s3_calls=()
+  status_writes=()
+  status_write_rc=0
   install_device=()
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
+  rm -f "$work/runs-published" "$work/preflight-done"
 }
 
 set_requested() {
@@ -123,7 +156,8 @@ reset_fixture
 set_requested disk1
 set_requested disk2
 run_installs
-if [ "${calls[*]}" = "memory_status runs begin_install disk1 install_builtin disk1 memory_status runs complete_install_request disk1 memory_status runs begin_install disk2 install_builtin disk2 memory_status runs complete_install_request disk2" ] &&
+want_calls='memory_status runs begin_install disk1 install_builtin disk1 memory_status runs yes complete_install_request disk1 begin_install disk2 install_builtin disk2 memory_status runs yes complete_install_request disk2'
+if [ "${calls[*]}" = "$want_calls" ] &&
   [ "${s3_calls[*]}" = "complete_install_request disk1 complete_install_request disk2" ] &&
   [ -s "$disk0/disk1/image" ] && [ -s "$disk0/disk2/image" ]; then
   echo "PASS: run_installs order builtin both disks"
@@ -254,6 +288,57 @@ fi
 
 bad_builtin() { EIB_DISK=3 run_script_builtin; }
 expect_die builtin_bad_disk "EIB_DISK must be" bad_builtin
+
+# disk 2 only keeps disk 1 empty in status and forces a completion publish
+reset_fixture
+set_requested disk2
+run_installs
+if [ "${status_writes[1]}" = 'runs disk0  img-disk2' ] &&
+  [ "${calls[*]}" = 'memory_status runs begin_install disk2 install_builtin disk2 memory_status runs yes complete_install_request disk2' ]; then
+  echo "PASS: disk2 only status slots"
+  pass=$((pass + 1))
+else
+  echo "FAIL: disk2 only status slots"
+  echo "status: ${status_writes[*]}"
+  echo "calls: ${calls[*]}"
+  failures=$((failures + 1))
+fi
+
+# after a successful initial runs publish, retries skip preflight and extra runs
+reset_fixture
+set_requested disk1
+set_requested disk2
+: >"$work/runs-published"
+: >"$work/preflight-done"
+printf '%s' "$work/device-1" > "$work/disk1/device"
+printf '%s' "$work/device-2" > "$work/disk2/device"
+run_installs
+if [ "${calls[*]}" = 'begin_install disk1 install_builtin disk1 memory_status runs yes complete_install_request disk1 begin_install disk2 install_builtin disk2 memory_status runs yes complete_install_request disk2' ]; then
+  echo "PASS: install retry skips preflight and redundant runs"
+  pass=$((pass + 1))
+else
+  echo "FAIL: install retry skips preflight and redundant runs"
+  echo "calls: ${calls[*]}"
+  failures=$((failures + 1))
+fi
+
+# a failed initial runs write leaves no flag, so the next try publishes again
+reset_fixture
+install_device[disk1]=$work/device-1
+mkdir -p "$work/disk1/stage0.d"
+memory_disk0_mounted=yes
+status_write_rc=1
+memory_status runs
+status_write_rc=0
+memory_status runs
+if [ "${#status_writes[@]}" = 2 ] && [ -f "$work/runs-published" ]; then
+  echo "PASS: failed runs publish retries"
+  pass=$((pass + 1))
+else
+  echo "FAIL: failed runs publish retries"
+  echo "writes: ${#status_writes[@]} flag=$([ -f "$work/runs-published" ] && echo yes || echo no)"
+  failures=$((failures + 1))
+fi
 
 echo "run-installs.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

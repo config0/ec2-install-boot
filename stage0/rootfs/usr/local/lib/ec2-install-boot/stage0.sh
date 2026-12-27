@@ -104,9 +104,16 @@ memory_mount_disk0() {
 }
 
 memory_status() {
-  local word=$1
+  local word=$1 force=${2:-}
   if [ "$memory_disk0_mounted" = yes ]; then
-    boot_status "$word" disk0
+    if [ "$word" = runs ] && [ -z "$force" ] && [ -f "$work/runs-published" ]; then
+      return 0
+    fi
+    local flag=
+    if [ "$word" = runs ] && [ -z "$force" ]; then
+      flag=$work/runs-published
+    fi
+    boot_status "$word" disk0 "$flag"
   else
     ec2-install-boot self status "$word" ||
       say "cannot write the status to S3, going on"

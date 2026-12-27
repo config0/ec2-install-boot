@@ -205,7 +205,7 @@ run_one_disk_install() {
   complete_os "$target" || die "install on $target did not finish: the completion marker is missing"
   # The next boot request is checked against the images in status. Publish
   # the completed image before S3 starts pointing at it, even on a first install.
-  memory_status runs
+  memory_status runs yes
   complete_install_request "$target"
 }
 
