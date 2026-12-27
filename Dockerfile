@@ -38,13 +38,16 @@ FROM golang:1.27 AS unit-disks
 WORKDIR /src
 COPY stage0/rootfs/usr/local/lib/ec2-install-boot/disks.sh stage0/rootfs/usr/local/lib/ec2-install-boot/
 COPY test/disks.sh test/
-RUN bash test/disks.sh && touch /ok
+COPY rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh rootfs/usr/local/lib/ec2-install-boot/
+COPY test/boot-disk.sh test/
+USER 65534:65534
+RUN bash test/disks.sh && bash test/boot-disk.sh && touch /tmp/ok
 
 # The unit tests run side by side.
 FROM scratch AS unit
 COPY --from=unit-full /ok /ok-full
 COPY --from=unit-stage1 /ok /ok-stage1
-COPY --from=unit-disks /ok /ok-disks
+COPY --from=unit-disks /tmp/ok /ok-disks
 
 # COMMIT is what "version" and the reports of stage 0 say.
 FROM source AS cli
