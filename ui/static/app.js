@@ -32,6 +32,7 @@ const plural = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many);
 const link = (href, text, cls) => h('a', { href, class: cls }, text);
 const faint = text => h('span', { class: 'faint' }, text);
 const code = text => h('code', {}, text);
+const shortImage = image => (image || '').replace(/^docker\.io\//, '');
 
 // ago says how long ago a time was: 40s, 12m, 3h, 5d.
 function ago(iso) {
@@ -129,7 +130,47 @@ function filesOf(m) {
   for (const f of FILES) if (m[f.toUpperCase()]) files[f] = m[f.toUpperCase() + '_SINCE'];
   return files;
 }
-const problemsOf = m => [].concat(m.PROBLEM || []).filter(Boolean);
+const errorsOf = m => [].concat(m.ERRORS || m.PROBLEM || []).filter(Boolean);
+const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
+const problemsOf = errorsOf;
+
+const definitionsOf = m => [m.DISK1_DEFINITION, m.DISK2_DEFINITION].filter(Boolean);
+const diskBootName = b => ({ disk0: 'memory OS', disk1: 'disk 1', disk2: 'disk 2', unknown: 'unknown' }[b] || b || 'unknown');
+
+// osUp is true only when status says an OS runs and S3 matches it (section 8). starts alone is not enough.
+const osUp = m => m.STATUS === 'starts' && (m.CURRENT_BOOT === 'disk1' || m.CURRENT_BOOT === 'disk2') && m.SYNC === 'in sync';
+
+const pendingRequest = m => !!(m.HOLD || m.DISK1_INSTALL || m.DISK2_INSTALL || m.SYNC === 'needs a reboot');
+
+function bootSummary(m) {
+  const cur = !m.CURRENT_BOOT || m.CURRENT_BOOT === 'unknown' ? faint('unknown') : h('span', { class: 'mono' }, diskBootName(m.CURRENT_BOOT));
+  const req = h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0'));
+  return h('div', {}, cur, ' → ', req, m.SYNC ? h('span', { class: 'sub' }, ' · ', m.SYNC) : null);
+}
+
+function diskCell(m) {
+  const line = (n, def, img) => h('div', { class: 'sub' }, `disk ${n}: `,
+    def ? link('#/definitions/' + def, def) : faint('no def'), ' · ',
+    img && img !== 'unknown' ? h('span', { class: 'mono', title: img }, shortImage(img)) : faint(img === 'unknown' ? 'unknown' : 'none'));
+  const rows = [line(1, m.DISK1_DEFINITION, m.DISK1)];
+  if (m.DISK2_DEFINITION != null || m.DISK2_INSTALL || (m.DISK2 && m.DISK2 !== 'unknown')) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2));
+  return h('div', {}, ...rows);
+}
+
+function requestPills(m) {
+  const tags = [];
+  if (m.HOLD) tags.push(h('span', { class: 'tag file' }, 'hold'));
+  if (m.DISK1_INSTALL) tags.push(h('span', { class: 'tag file' }, 'disk1 install'));
+  if (m.DISK2_INSTALL) tags.push(h('span', { class: 'tag file' }, 'disk2 install'));
+  if (m.NEXTBOOT) tags.push(h('span', { class: 'tag' }, 'nextboot ' + diskBootName(m.NEXTBOOT)));
+  return tags.length ? tags : faint('none');
+}
+
+function issueLines(m) {
+  const kids = errorsOf(m).map(p => h('span', { class: 'sub lines' }, p));
+  for (const w of warningsOf(m)) kids.push(h('span', { class: 'sub lines soft' }, w));
+  return kids.length ? kids : faint('none');
+}
 
 // silent: stage 0 left more than 10 minutes ago, and the SSM agent has not answered since.
 const silent = m => m.SSM !== null && Date.now() - Date.parse(m.NOW_SINCE) > 10 * 60 * 1000 && !(Date.parse(m.SSM_LAST_PING) >= Date.parse(m.NOW_SINCE));
@@ -150,15 +191,23 @@ const isGone = m => m.EC2_STATE === 'gone' || m.EC2_STATE === 'terminated';
 
 function stateOf(m) {
   const files = filesOf(m);
+  const errs = errorsOf(m);
   let s;
   if (m.EC2_STATE !== 'running') s = [isGone(m) ? 'Gone' : 'Stopped', 'off', null];
+  else if (m.HOLD) s = ['Holding', 'parked', [20, 4]];
+  else if (errs.length || m.STATE === 0) s = ['Need you', 'needs', null];
+  else if (osUp(m)) s = [m.CURRENT_BOOT === 'disk2' ? 'OS 2' : 'OS 1', 'up', [31, 12]];
+  else if (m.STATUS === 'starts') s = ['Starting OS', 'moving', [20, 4]];
+  else if (m.STATUS === 'runs') s = [(m.DISK1_INSTALL || m.DISK2_INSTALL) ? 'Installing' : 'Memory OS runs', 'moving', [20, 4]];
+  else if (m.STATUS === 'stays') s = m.SYNC === 'needs a reboot' ? ['Moving', 'moving', [20, 4]] : ['Stays in memory OS', 'needs', [20, 4]];
+  else if (m.SYNC === 'needs a reboot') s = ['Moving', 'moving', [9, 12]];
   else if (m.NOW === 'stage 0 runs') s = [files.install ? 'Installing' : 'Stage 0 runs', 'moving', [20, 4]];
   else if (m.NOW === 'left stage 0' || (m.NOW === 'has not reached stage 0 yet' && files.local)) {
     s = answered(m) ? ['Stage 2', 'up', [31, 12]] : silent(m) ? ['No answer', 'needs', [31, 12]] : ['Moving', 'moving', [20, 4]];
   } else if (m.NOW === 'has not reached stage 0 yet') s = ['Waiting for stage 0', 'moving', [9, 12]];
   else if (m.NOW === 'stage 0 stays') s = files.hold ? ['Holding', 'parked', [20, 4]] : ['Stays in stage 0', 'needs', [20, 4]];
-  else s = ['No report', 'parked', null];
-  if (s[1] !== 'off' && problemsOf(m).length) s[1] = 'needs';
+  else s = ['No status', 'parked', null];
+  if (s[1] !== 'off' && errs.length) s[1] = 'needs';
   return { label: s[0], group: s[1], lamp: s[2] };
 }
 
@@ -350,7 +399,7 @@ async function machinesPage(_, params) {
   }
   const view = { state: params.get('state') || '', q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1' };
   const chosen = new Set();
-  const defs = [...new Set(rows.map(m => m.DEFINITION).filter(Boolean))].sort();
+  const defs = [...new Set(rows.flatMap(m => definitionsOf(m)))].sort();
   const sorted = [...rows].sort((a, b) => GROUP_ORDER.indexOf(stateOf(a).group) - GROUP_ORDER.indexOf(stateOf(b).group) || label(a).localeCompare(label(b)));
   const tools = h('div', { class: 'tools' });
   const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show machines by state' });
@@ -360,9 +409,10 @@ async function machinesPage(_, params) {
 
   const shown = () => sorted.filter(m => {
     const s = stateOf(m);
-    const text = [label(m), m.INSTANCE_ID, m.DEFINITION, s.label, ...Object.keys(filesOf(m))].join(' ').toLowerCase();
-    return (!view.state || s.group === view.state) && (!view.def || m.DEFINITION === view.def) &&
-      (!view.pending || Object.keys(filesOf(m)).length) && text.includes(view.q.toLowerCase().trim());
+    const text = [label(m), m.INSTANCE_ID, ...definitionsOf(m), s.label, m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
+      m.DISK1, m.DISK2, m.NEXTBOOT, ...errorsOf(m), ...warningsOf(m)].join(' ').toLowerCase();
+    return (!view.state || s.group === view.state) && (!view.def || definitionsOf(m).includes(view.def)) &&
+      (!view.pending || pendingRequest(m)) && text.includes(view.q.toLowerCase().trim());
   });
 
   const keep = () => {
@@ -377,7 +427,7 @@ async function machinesPage(_, params) {
   const doAll = verb => actThenRoute(verb, [...chosen].map(id => rows.find(m => m.INSTANCE_ID === id)));
 
   const drawTools = () => {
-    const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, definition or state', placeholder: 'Find by name, id or definition', value: view.q,
+    const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, disk definition, image or state', placeholder: 'Find by name, id or disk definition', value: view.q,
       oninput: e => { view.q = e.target.value; keep(); draw(false); } });
     const def = h('select', { id: 'def', 'aria-label': 'Definition', onchange: e => { view.def = e.target.value; keep(); draw(false); } },
       h('option', { value: '' }, 'All definitions'), defs.map(d => h('option', { selected: d === view.def }, d)));
@@ -388,7 +438,7 @@ async function machinesPage(_, params) {
           h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); all.focus(); } }, 'Clear the selection')));
     } else {
       tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
-        h('label', { class: 'box' }, pending, 'Only with a pending file'), h('span', { class: 'end', id: 'count' }));
+        h('label', { class: 'box' }, pending, 'Only with a pending request'), h('span', { class: 'end', id: 'count' }));
     }
   };
 
@@ -405,13 +455,15 @@ async function machinesPage(_, params) {
       h('td', { class: 'c-sel' }, h('input', { type: 'checkbox', 'aria-label': 'Select ' + label(m), checked: chosen.has(m.INSTANCE_ID),
         onchange: e => { e.target.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID); drawTools(); updateSelection(list); } })),
       h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), h('span', { class: 'sub mono' }, m.INSTANCE_ID)),
-      h('td', { 'data-l': 'State' }, pill(m), problemsOf(m).map(p => h('span', { class: 'sub lines' }, p))),
-      h('td', { 'data-l': 'Definition' }, m.DEFINITION ? link('#/definitions/' + m.DEFINITION, m.DEFINITION) : faint('not known')),
-      h('td', { 'data-l': 'Pending file' }, filePills(m)),
+      h('td', { 'data-l': 'State' }, pill(m)),
+      h('td', { 'data-l': 'Boot' }, bootSummary(m)),
+      h('td', { 'data-l': 'Disks' }, diskCell(m)),
+      h('td', { 'data-l': 'Request' }, requestPills(m)),
+      h('td', { 'data-l': 'Problems' }, issueLines(m)),
       h('td', { 'data-l': 'Last seen' }, m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : faint(m.SSM || 'not read')),
       h('td', { class: 'c-act' }, isGone(m) ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
         : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
-    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 7, class: 'none' }, 'No machine matches.')));
+    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 9, class: 'none' }, 'No machine matches.')));
     updateSelection(list);
   };
   const updateSelection = list => {
@@ -441,10 +493,12 @@ async function machinesPage(_, params) {
     needs.length ? h('div', { class: 'duo one' }, h('section', { class: 'panel', 'aria-labelledby': 'h-need' },
       h('h2', { id: 'h-need' }, needs.length === 1 ? '1 machine needs you' : needs.length + ' machines need you'),
       h('ul', { class: 'need' }, needs.map(m => h('li', {}, h('div', {}, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), ' ', h('span', { class: 'soft' }, stateOf(m).label),
-        h('p', { class: 'lines' }, problemsOf(m).join('\n') || (m.NOW === 'stage 0 stays' ? 'Stage 0 stays, and no hold is set. Open the machine to read its report.' : m.NOW))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
+        h('p', { class: 'lines' }, [...errorsOf(m), ...warningsOf(m)].join('\n') || (m.STATUS === 'stays' && !m.HOLD ? 'The memory OS stays, and hold is not set. Open the machine to read the status log.'
+          : m.NOW === 'stage 0 stays' ? 'Stage 0 stays, and no hold is set. Open the machine to read its report.' : (m.STATUS || m.NOW || 'Open the machine.')))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
     tools,
     h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines of the bucket ' + $('#bucket-name').textContent),
-      h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, h('label', { class: 'box' }, all, h('span', {}, 'Select all'))), ['Machine', 'State', 'Definition', 'Pending file', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
+      h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, h('label', { class: 'box' }, all, h('span', {}, 'Select all'))),
+        ['Machine', 'State', 'Boot', 'Disks', 'Request', 'Problems', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
   return { title: 'Machines', crumbs: [['Machines']], node, after: () => draw() };
 }
 
@@ -676,7 +730,6 @@ function valuesForm(m, definitions) {
 
 /* ---------- Definitions ---------- */
 const KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS'];
-const shortImage = image => (image || '').replace(/^docker\.io\//, '');
 
 async function definitionsPage() {
   const [names, rows] = await Promise.all([api('GET', 'definitions'), api('GET', 'instances')]);
