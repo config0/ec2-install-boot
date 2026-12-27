@@ -657,3 +657,86 @@ func TestOperatorInstallRefusedNoReboot(t *testing.T) {
 		}
 	}
 }
+
+func TestReportAfterDefinitionSet(t *testing.T) {
+	t.Run("unaffected machine invalid request", func(t *testing.T) {
+		w := newWorld(t)
+		w.Instances["i-2"] = fakeaws.New("db")
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.write("definitions/db/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-2/disk1/definition.env", "DEFINITION=db\n")
+		w.write("instances/i-2/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-2/boot/disk1", "")
+		w.write("instances/i-2/boot/disk2", "")
+		w.ok("definition set web --stage2-image="+w.two, "STAGE2_IMAGE")
+	})
+
+	t.Run("unheld invalid on affected", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/boot/disk2", "")
+		w.fails("definition set web --stage2-image="+w.two, "the change is already written", "instance show i-1", "boot/")
+	})
+
+	t.Run("held reports underlying error", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/boot/disk2", "")
+		w.write("instances/i-1/hold", "")
+		w.ok("definition set web --stage2-image="+w.two, "warning:", "disk 1")
+	})
+
+	t.Run("default and disk2 install", func(t *testing.T) {
+		w := newWorld(t)
+		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\n")
+		w.write("instances/i-1/disk2/install", "")
+		w.write("instances/i-1/boot/disk0", "")
+		w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=missing.sh\n")
+		w.fails("definition set default --kernel-options=quiet", "the change is already written", "missing.sh", "instance show i-1")
+	})
+
+	t.Run("post-write read failure", func(t *testing.T) {
+		w := newWorld(t)
+		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
+		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.Fail = func(call string) (int, string) {
+			if call == "s3:ListBucket" {
+				return http.StatusForbidden, "AccessDenied"
+			}
+			return 0, ""
+		}
+		w.fails("definition set web --kernel-options=quiet", "the change is already written", "could not be read back", "AccessDenied")
+		if !strings.Contains(w.bucket()["definitions/web/definition.env"], "KERNEL_OPTIONS=quiet") {
+			t.Fatal("the read failure should occur after the write")
+		}
+	})
+}
+
+func TestReportAfterScriptSet(t *testing.T) {
+	t.Run("script change on held machine", func(t *testing.T) {
+		w := newWorld(t)
+		w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=need.sh\n")
+		w.write("scripts/need.sh", "#!/bin/sh\n")
+		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
+		w.write("instances/i-1/boot/disk1", "")
+		w.write("instances/i-1/hold", "")
+		local := filepath.Join(w.Dir, "fix.sh")
+		if err := os.WriteFile(local, []byte("#!/bin/sh\necho fix\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		w.ok("script set need.sh "+local+" --yes", "written", "warning:", "disk 1")
+	})
+}

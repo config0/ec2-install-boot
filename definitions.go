@@ -176,6 +176,13 @@ func definitionCreate(ctx context.Context, c *call) error {
 	})
 }
 
+func definitionSetCLI(ctx context.Context, c *call) error {
+	if err := definitionSet(ctx, c); err != nil {
+		return err
+	}
+	return c.reportMachinesUsingDefinition(ctx, c.args[0])
+}
+
 func definitionSet(ctx context.Context, c *call) error {
 	return c.writeDefinition(ctx, func(there bool) error {
 		if !there {
@@ -301,11 +308,15 @@ func scriptSet(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	return scriptUpload(ctx, c, c.args[0], data, c.args[1])
+	return uploadScript(ctx, c, c.args[0], data, c.args[1], true)
 }
 
 // scriptUpload writes scripts/NAME from data. label is the name in mistakes about empty content or line ends.
 func scriptUpload(ctx context.Context, c *call, script string, data []byte, label string) error {
+	return uploadScript(ctx, c, script, data, label, false)
+}
+
+func uploadScript(ctx context.Context, c *call, script string, data []byte, label string, checkMachines bool) error {
 	key := scriptFile(script)
 	if len(bytes.TrimSpace(data)) == 0 {
 		return fmt.Errorf("%s is empty", label)
@@ -338,7 +349,17 @@ func scriptUpload(ctx context.Context, c *call, script string, data []byte, labe
 	}
 	c.say("%s: written to %s. It is named by: %s", script, key, cmp.Or(strings.Join(users, ", "), "no file"))
 	c.say("%s: stage 0 runs this version from its next boot on. Stage 2 gets it only at the next install of a machine", script)
+	if checkMachines {
+		return c.reportMachinesUsingScript(ctx, script)
+	}
 	return nil
+}
+
+func scriptDeleteCLI(ctx context.Context, c *call) error {
+	if err := scriptDelete(ctx, c); err != nil {
+		return err
+	}
+	return c.reportMachinesUsingScript(ctx, c.args[0])
 }
 
 func scriptDelete(ctx context.Context, c *call) error {

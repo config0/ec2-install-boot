@@ -86,6 +86,61 @@ func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, e
 	return state, errs, warns, nil
 }
 
+// reportAffectedLiveMachines re-reads the bucket and runs evaluateOperator once per live instance
+// for which affected says true (section 3: definition set, script set, script delete).
+func (c *call) reportAffectedLiveMachines(ctx context.Context, affected func(*account, machine) (bool, error)) error {
+	fresh := c.fresh()
+	machines, err := fresh.fleet(ctx)
+	if err != nil {
+		return fmt.Errorf("the change is already written, but the fleet could not be read back: %w", err)
+	}
+	var failed error
+	for _, m := range machines {
+		if !fresh.uses(m) {
+			continue
+		}
+		ok, err := affected(fresh, m)
+		if err != nil {
+			return fmt.Errorf("%s: the change is already written, but its users could not be checked: %w", m.label(), err)
+		}
+		if !ok {
+			continue
+		}
+		state, errs, warns, err := fresh.evaluateOperator(ctx, m)
+		if err != nil {
+			return fmt.Errorf("%s: the change is already written, but the request could not be checked: %w. Run ec2-install-boot instance show %s", m.label(), err, m.id)
+		}
+		for _, w := range warns {
+			c.say("%s: warning: %s", m.label(), w)
+		}
+		if state == 0 {
+			failed = errors.Join(failed, fmt.Errorf("%s: the change is already written, but the request matches no valid state: %s. Run ec2-install-boot instance show %s",
+				m.label(), strings.Join(errs, "; "), m.id))
+			continue
+		}
+		for _, e := range errs {
+			c.say("%s: warning: %s", m.label(), e)
+		}
+	}
+	return failed
+}
+
+func (c *call) reportMachinesUsingDefinition(ctx context.Context, name string) error {
+	return c.reportAffectedLiveMachines(ctx, func(a *account, m machine) (bool, error) {
+		// The default is always read, even when a named definition supplies some keys.
+		if name == "default" {
+			return true, nil
+		}
+		return a.usesDefinition(ctx, m, name)
+	})
+}
+
+func (c *call) reportMachinesUsingScript(ctx context.Context, script string) error {
+	return c.reportAffectedLiveMachines(ctx, func(a *account, m machine) (bool, error) {
+		return a.machineUsesScript(ctx, m, script)
+	})
+}
+
 func disk2Requested(names []string) bool {
 	return slices.Contains(names, bootDisk2) || slices.Contains(names, "disk2/install") || slices.Contains(names, "disk2/nextboot")
 }

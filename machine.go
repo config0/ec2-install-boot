@@ -197,6 +197,34 @@ func (a *account) usesDefinition(ctx context.Context, m machine, name string) (b
 	return d1.name == name || d2.name == name, nil
 }
 
+// machineUsesScript says if the effective script lists on disk 1 or on disk 2 when disk 2 counts name the script.
+func (a *account) machineUsesScript(ctx context.Context, m machine, script string) (bool, error) {
+	for disk := 1; disk <= 2; disk++ {
+		if disk == 2 && !disk2Counts(m.instance, m.files) {
+			continue
+		}
+		w, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		if err != nil {
+			return false, err
+		}
+		for _, key := range scriptKeys {
+			list := w.found[key]
+			names, err := list.scripts(key)
+			if err != nil {
+				raw := strings.FieldsFunc(list.value, func(r rune) bool { return !validName.MatchString("x" + string(r)) })
+				if slices.Contains(raw, script) {
+					return true, nil
+				}
+				continue
+			}
+			if slices.Contains(names, script) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // definitionInherited is the group-id tag definition, or else the default.
 func (a *account) definitionInherited(ctx context.Context, group string) (string, error) {
 	if group != "" {
