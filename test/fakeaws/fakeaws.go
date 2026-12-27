@@ -59,6 +59,8 @@ type Server struct {
 	Fail func(call string) (status int, code string)
 	// Rebooted is told of each instance that is rebooted.
 	Rebooted func(id string)
+	// Disk2Attached lets QEMU expose an additional EBS volume on the next EC2 read.
+	Disk2Attached func(id string) bool
 
 	mu    sync.Mutex
 	calls []string
@@ -333,6 +335,9 @@ func (s *Server) ec2(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, v := range i.Volumes {
 				n.Volumes = append(n.Volumes, device{v})
+			}
+			if s.Disk2Attached != nil && s.Disk2Attached(id) {
+				n.Volumes = append(n.Volumes, device{"/dev/sdc"})
 			}
 			all = append(all, n)
 		}

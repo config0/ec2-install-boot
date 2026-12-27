@@ -1471,6 +1471,28 @@ func TestSelfBoot(t *testing.T) {
 	w.has("instances/i-1/disk1/install", false)
 }
 
+func TestQEMUDisk2Attachment(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-2"] = fakeaws.New("web")
+	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	for _, attached := range []string{"", "i-1", "i-2", ""} {
+		w.Edit(func(_ map[string]*fakeaws.Instance) {
+			w.Disk2Attached = func(id string) bool { return id == attached }
+		})
+		var rows []map[string]any
+		w.json("instance list", &rows)
+		if len(rows) != 2 {
+			t.Fatalf("expected both machines: %v", rows)
+		}
+		for _, row := range rows {
+			id := row["INSTANCE_ID"]
+			if got := row["DISK2_DEFINITION"] != nil; got != (id == attached) {
+				t.Errorf("disk 2 attached to %q: %s participation = %t", attached, id, got)
+			}
+		}
+	}
+}
+
 func TestDisk2Attachment(t *testing.T) {
 	files := map[string]time.Time{}
 	cases := []struct {

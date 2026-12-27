@@ -68,7 +68,7 @@ fail() {
   exit 1
 }
 # The disks of a case take up to a few GB, so they go when the case ends. fail prints the log first.
-trap '[ -z "$qemu" ] || kill "$qemu" 2>/dev/null || true; rm -rf "$dir"' EXIT
+trap '[ -z "$qemu" ] || kill "$qemu" 2>/dev/null || true; rm -f "$switches/$id/DISK2"; rm -rf "$dir"' EXIT
 
 # cli <argument>...: a command of the operator.
 cli() {
@@ -141,6 +141,7 @@ reports() {
 attach_disk2() {
   truncate -s 4G "$dir/os2"
   mkfs.ext4 -q -L DISK2 -O ^orphan_file,^metadata_csum_seed "$dir/os2"
+  touch "$switches/$id/DISK2"
 }
 
 # bootindex: without it the BIOS boots the disk that answers first, and that is sometimes disk 1.
@@ -214,53 +215,65 @@ disk0_has() { debugfs -R "stat /$1" "$part" 2>/dev/null | grep -q Type:; }
 disk0_cat() { debugfs -R "cat /$1" "$part" 2>/dev/null; }
 flag() { debugfs -R 'cat /stage0.true' "$part" 2>/dev/null; }
 
-# expect_disk1_on_disk0: stage 1 boot files and install markers for disk 1 on disk 0.
-expect_disk1_on_disk0() {
-  local f image trans
+# expect_os_on_disk0 [disk]: stage 1 boot files and install markers for that OS disk on disk 0.
+expect_os_on_disk0() {
+  local n=${1:-1} d f image trans
+  d=disk$n
   for f in stage1-vmlinuz stage1-initrd.img image transition options.cfg; do
-    disk0_has "disk1/$f" || fail "disk 0 has no /disk1/$f"
+    disk0_has "$d/$f" || fail "disk 0 has no /$d/$f"
   done
-  image=$(disk0_cat disk1/image | tr -d '\n')
-  [ "$image" = "$stage2_image" ] || fail "disk 0 /disk1/image is '$image', not $stage2_image"
-  trans=$(disk0_cat disk1/transition | tr -d '\n')
-  [ "$trans" = "$transition" ] || fail "disk 0 /disk1/transition is '$trans', expected $transition"
-  ! disk0_has disk1/stage1.new || fail "disk 0 still has a temporary stage 1 directory"
+  image=$(disk0_cat "$d/image" | tr -d '\n')
+  [ "$image" = "$stage2_image" ] || fail "disk 0 /$d/image is '$image', not $stage2_image"
+  trans=$(disk0_cat "$d/transition" | tr -d '\n')
+  [ "$trans" = "$transition" ] || fail "disk 0 /$d/transition is '$trans', expected $transition"
+  ! disk0_has "$d/stage1.new" || fail "disk 0 still has a temporary stage 1 directory"
 }
 
 # A message of the kernel can end up on the same line of the serial port, as "[   16.075771] ...". It is cut off.
 probe() { clean | grep -ao "PROBE $1: .*" | tail -n 1 | sed "s/^PROBE $1: //; s/\[ *[0-9]*\.[0-9]*\] .*//"; }
-# check_probe <OS name> [net]: the probe ran in that OS, on the kernel that booted last (that of
-# stage 1 after a switch root), with PID 1 from disk 1, no failed unit, / read-write, and nothing
-# left of stage 1. With "net", the OS also has an address of its own DHCP client, and DNS answers.
+# check_probe <OS name> [net] [disk]: the probe ran in that OS, on the kernel that booted last (that of
+# stage 1 after a switch root), with PID 1 from the OS disk, no failed unit, / read-write, and nothing
+# left of stage 1. Disk 1 is $dir/disk1, disk 2 is $dir/os2. With "net", the OS also has an address
+# of its own DHCP client, and DNS answers.
 check_probe() {
-  local kernel
+  local os=$1 net=${2:-} disk=${3:-1} label kernel
+  case $disk in
+    1) label=DISK1 ;;
+    2) label=DISK2 ;;
+    *) fail "check_probe disk must be 1 or 2, not $disk" ;;
+  esac
   kernel=$(clean | grep -ao 'Linux version [^ ]*' | tail -n 1)
   kernel=${kernel#Linux version }
-  [[ "$(probe os)" = *"$1"* ]] || fail "the probe ran in '$(probe os)', not $1"
+  [[ "$(probe os)" = *"$os"* ]] || fail "the probe ran in '$(probe os)', not $os"
   [ "$(probe kernel)" = "$kernel" ] || fail "the kernel is '$(probe kernel)', not $kernel"
   [[ "$(probe pid1)" = "systemd /usr/lib/systemd/systemd, on /: yes, systemd "* ]] || fail "PID 1 is '$(probe pid1)'"
   [ "$(probe state)" = running ] || fail "the system is '$(probe state)', failed: $(probe failed)"
-  [[ "$(probe root | tr -s " ")" = "/dev/nvme"*" ext4 DISK1 rw,"* ]] || fail "/ is '$(probe root)'"
+  [[ "$(probe root | tr -s " ")" = "/dev/nvme"*" ext4 $label rw,"* ]] || fail "/ is '$(probe root)'"
   [ "$(probe 'other root')" = none ] || fail "processes in another root: $(probe 'other root')"
   [ "$(probe 'deleted exe')" = 0 ] || fail "processes run a deleted program"
   [ "$(probe hostname)" = "$id" ] || fail "the host name is '$(probe hostname)'"
-  if [ "${2:-}" = net ]; then
+  if [ "$net" = net ]; then
     [[ "$(probe net)" = 10.0.2.15* ]] || fail "the OS has no address: $(probe net)"
     [ -n "$(probe dns)" ] || fail "DNS does not answer in the OS"
   fi
-  echo "PROBE $1: $(probe os) | $(probe kernel) | $(probe pid1) | $(probe state) | failed: $(probe failed) | $(probe root) | $(probe modules)"
-  echo "PROBE $1: net: $(probe net) | dns: $(probe dns) | other root: $(probe 'other root') | $(probe lsm)"
-  echo "PROBE $1: processes: $(probe processes)"
-  echo "PROBE $1: free -m: $(probe free)"
+  echo "PROBE $os: $(probe os) | $(probe kernel) | $(probe pid1) | $(probe state) | failed: $(probe failed) | $(probe root) | $(probe modules)"
+  echo "PROBE $os: net: $(probe net) | dns: $(probe dns) | other root: $(probe 'other root') | $(probe lsm)"
+  echo "PROBE $os: processes: $(probe processes)"
+  echo "PROBE $os: free -m: $(probe free)"
 }
 
-# inject_probe: put the probe on disk 1, for an image that does not have it. The journal of a disk
-# 1 whose instance was turned off is replayed first.
+# inject_probe [disk]: put the probe on the OS disk, for an image that does not have it. The journal
+# of a disk whose instance was turned off is replayed first. Disk 1 is $dir/disk1, disk 2 is $dir/os2.
 inject_probe() {
-  local rc=0
-  e2fsck -y -E journal_only "$dir/disk1" > /dev/null 2>&1 || rc=$?
-  [ "$rc" -le 1 ] || fail "e2fsck of disk 1 ended with $rc"
-  debugfs -w "$dir/disk1" -f - > /dev/null 2>&1 <<CMDS
+  local disk=${1:-1} target rc=0
+  case $disk in
+    1) target=$dir/disk1 ;;
+    2) target=$dir/os2 ;;
+    *) fail "inject_probe disk must be 1 or 2, not $disk" ;;
+  esac
+  e2fsck -y -E journal_only "$target" > /dev/null 2>&1 || rc=$?
+  [ "$rc" -le 1 ] || fail "e2fsck of disk $disk ended with $rc"
+  debugfs -w "$target" -f - > /dev/null 2>&1 <<CMDS
 rm /usr/local/sbin/probe
 write /probe/probe /usr/local/sbin/probe
 rm /etc/systemd/system/probe.service
@@ -268,8 +281,8 @@ write /probe/probe.service /etc/systemd/system/probe.service
 mkdir /etc/systemd/system/multi-user.target.wants
 symlink /etc/systemd/system/multi-user.target.wants/probe.service /etc/systemd/system/probe.service
 CMDS
-  grep -q probe.service <<< "$(debugfs -R 'ls /etc/systemd/system/multi-user.target.wants' "$dir/disk1" 2>/dev/null)" ||
-    fail "cannot put the probe on disk 1"
+  grep -q probe.service <<< "$(debugfs -R 'ls /etc/systemd/system/multi-user.target.wants' "$target" 2>/dev/null)" ||
+    fail "cannot put the probe on disk $disk"
 }
 
 stage0='Command line: BOOT_IMAGE=/stage0-vmlinuz'
@@ -332,7 +345,7 @@ installs() {
   on_disk0 grub-disk1 || fail "disk 0 has no grub-disk1 marker"
   on_disk0 grub-disk2 && fail "disk 0 still has grub-disk2"
   ! on_disk0 stage0.true && ! on_disk0 stage1-vmlinuz || fail "disk 0 still has the old layout"
-  expect_disk1_on_disk0
+  expect_os_on_disk0 1
   reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no NEXTBOOT=
 }
 
@@ -344,7 +357,7 @@ to_stage2() {
   expect "$stage1" "booting stage 2, $stage2_image, by switchroot" "$@" "$switched" "Welcome to .*$os" "$multi_user" "PROBE done"
   refuse "$stage0"
   on_disk0 grub-disk1 || fail "disk 0 lost grub-disk1 before stage 2 ran"
-  expect_disk1_on_disk0
+  expect_os_on_disk0 1
   [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 after stage 2 ran"
   reports starts CURRENT_BOOT=disk1 REQUESTED_BOOT=disk1 "DISK1=$stage2_image"
   check_probe "$os" net

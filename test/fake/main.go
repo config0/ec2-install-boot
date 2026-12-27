@@ -9,6 +9,7 @@
 //	SLOW        the registry sends about 1 MB a second
 //	LIMIT       the registry answers 429, as Docker Hub does when the pull limit is used up
 //	NO-DATA     the registry has the image nokernel, and answers 503 when its data is asked for
+//	DISK2       DescribeInstances lists /dev/sdc on i-N, as when the operator attaches a second OS disk
 //	rebooted   the fake makes this file when EC2 is asked to reboot i-N
 //
 // The registry has each IMAGE_DIR/<name>.tar (from docker save) as <name>, an image without files
@@ -57,11 +58,18 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	switchDir := os.Args[3]
+	aws.Disk2Attached = func(id string) bool {
+		_, err := os.Stat(filepath.Join(switchDir, id, "DISK2"))
+		return err == nil
+	}
+	for n := 1; n <= instances; n++ {
+		aws.Instances[fmt.Sprintf("i-%d", n)] = fakeaws.New("web")
+	}
 	for n := 1; n <= instances; n++ {
 		id := fmt.Sprintf("i-%d", n)
-		aws.Instances[id] = fakeaws.New("web")
 		on := func(name string) bool {
-			_, err := os.Stat(filepath.Join(os.Args[3], id, name))
+			_, err := os.Stat(filepath.Join(switchDir, id, name))
 			return err == nil
 		}
 		mux := http.NewServeMux()
