@@ -53,7 +53,7 @@ scripts/<name>                        as before
 instances/<instance id>/
 ├─ hold                 empty. Stay in the memory OS, do nothing. Wins over everything
 ├─ status               written by the machine, for people and for the Go utility. The machine never decides by it
-├─ boot/                at most one of these, empty
+├─ boot/                at most one marker
 │  ├─ disk0             the memory OS. The same as no file
 │  ├─ disk1             OS 1
 │  └─ disk2             OS 2
@@ -63,6 +63,9 @@ instances/<instance id>/
 │  └─ nextboot          empty. When the installs are done, boot disk 1
 └─ disk2/               the same for disk 2
 ```
+- Write a fresh unique ID in the body of `boot/disk0` every time, even for a repeat or cancellation.
+The Go utility generates random text. Other tools can use a new UUID for each request.
+Leave `boot/disk1`, `boot/disk2`, `hold`, `install` and `nextboot` empty.
 - Each disk has its own lookup, with the rules as before: `instances/<id>/disk<N>/definition.env`, then the definition it names or else that of the
   group-id tag, then `default`. So a machine that takes everything from its tag needs no `definition.env` of its own.
 - `KERNEL_OPTIONS` is a new key of a definition, for one line of extra kernel options, such as `isolcpus=2-7 nohz_full=2-7`. Section 5 says how it reaches the kernel.
@@ -138,8 +141,10 @@ Checked against the map of all combinations: from every start with one OS disk, 
 S3 enforces nothing. The Go utility does, with one function that takes one machine and returns the state and the errors.
 `check`, `instance show`, `instance list`, the API and every command that writes use that same function.
 - A command that boots or installs writes one complete state, whatever was there before. It removes the `hold`, `install` and `nextboot` that it does not want. When the result would match no state it writes nothing and exits 1.
-- It writes in this order: settings, `boot/`, `nextboot`, `install`, and last it removes `hold`. It writes its file in `boot/` again also when that file is there: the time that S3
-  gives it is the time of the request, and only a status newer than that is an answer. `resume` writes that file again too, and `repair` writes `hold` again.
+- The Go utility writes settings, `boot/`, `nextboot`, then `install`, and removes `hold` last.
+  It rewrites the chosen boot marker even when the target is unchanged. The request time is the S3 LastModified
+  of the boot marker. Only a newer status answers the request. `resume` rewrites the boot marker and `repair` rewrites `hold`.
+- Several keys change in one command and S3 does not make that atomic. A partial request can appear between writes. Formatting that has already started on an OS volume is not reversed.
 - After the write it lists and reads the folder again, not from its cache. When that matches no state it says which file is wrong and what to run, does not reboot, and exits 1.
 - `hold` always writes, and `hold --reboot` always reboots, because hold wins over every error.
 - `definition set`, `script set` and `script delete` check the machines that use what they changed.
@@ -238,6 +243,12 @@ boot/ is disk0 or empty
 With a `nextboot` the order of the last changes is: remove `nextboot`, remove the last `install`, remove `boot/disk0`, write `boot/diskN`. So S3 matches a valid state at every
 moment, and nobody who looks sees an error. A machine that dies halfway may install a disk once more, or waits in the memory OS. It never boots half an OS.
 
+The memory OS checks for cancellation between install steps and again when the first stage 2 bytes arrive, just before formatting.
+
+When an install ends with `nextboot`, the guarded `self boot` deletes `boot/disk0` only if its S3 ETag still matches the `REQUEST_AT` token saved at the start of that step. A new unique `boot/disk0` body in the same clock second still wins.
+
+On a dual install it advances the `runs` phase clock for disk 2 and uploads status before it deletes the disk 1 `install` marker. If the upload for disk 2 fails, the memory OS retries once, then stops and leaves the request markers. Other status writes are best effort.
+
 `STAGE0_SCRIPTS` of a disk run in place of the built-in install of that disk, with its number in `EIB_DISK`. `boot.sh --built-in` then installs that one disk. Removing `install`, the next
 disk and the reboot stay with the memory OS. When the scripts end and `/diskN/image` is not there, that is a failed install.
 
@@ -251,6 +262,9 @@ starts    stage 1 of disk N starts its OS                BOOT=diskN
 `DISK1` and `DISK2` are the installed images, empty for none. With `hold` no disk is mounted, so these two are taken over from the status before.
 The newest status says what runs: the memory OS, or OS N. That is how the utility knows which OS an install would wipe.
 `instance show` and `instance list` say `needs a reboot` when S3 asks for something else than what runs, or when `hold`, `install` or `boot/` is newer than the status. Else `in sync`.
+When status says `runs` but `boot/` names an installed OS, the utility cannot tell which disk runs. It requires confirmation before a wipe. With two volumes, name the target explicitly.
+
+Stage 1 tries to publish `runs` with `BOOT=disk0` before it reboots into the memory OS on failure. If every status write fails, a fresh SSM ping alone cannot tell recovery from a running OS.
 
 ## 9. What the Go program gives the boot scripts
 This is the seam between the two. `self show` reads definitions only for a disk that has `install`, and in the memory OS also
@@ -266,7 +280,12 @@ DISK1_BROKEN=             why this disk cannot be installed: the lookup fails or
 DISK1_STAGE0_SCRIPTS=     DISK1_STAGE2_SCRIPTS=  DISK1_STAGE1_IMAGE=  DISK1_STAGE2_IMAGE=  DISK1_TRANSITION=
 DISK1_KERNEL_OPTIONS=
 DISK2_...                 the same
+REQUEST_AT=               opaque token for boot/disk0, or absent when there is no boot/disk0
 ```
+`REQUEST_AT` combines the S3 LastModified time and ETag of `boot/disk0`. The boot scripts compare the whole value.
+For an install, the Go utility lists the request again after reading definitions. A changed request clears the install
+settings and sets `PROBLEM`, or honours `hold`.
+
 `self status runs|stays|starts [BOOT DISK1 DISK2]` writes the status. The stage 1 build has it too.
 `self boot disk1|disk2` removes the other files of `boot/` and writes this one.
 `self report` is gone. `self get`, `self delete`, `lookup` and `export` stay as they are.
@@ -308,7 +327,7 @@ Rules:
 - `setup`, `boot` and `deploy` work from every start, also when S3 matches no state.
 - `boot --disk N` is refused when disk N has no OS. It prints the `deploy` command.
 - `deploy --disk 2` is refused when disk 2 is not attached. It prints the `aws ec2 create-volume` and `attach-volume` commands, with `/dev/sdc`. `setup` installs disk 1 alone then, and says so.
-- `deploy` without `--disk` is refused while the memory OS runs and two OS disks are attached. It prints both commands. With one OS disk it takes disk 1.
+- `deploy` without `--disk` is refused while the memory OS runs and two OS disks are attached. It prints both commands. It is also refused when status is `runs` or when `boot/` names an OS and the running disk is not certain. With one OS disk it takes disk 1.
 - `--yes` is needed when a workflow wipes the OS that runs, when `setup` wipes a disk that has an OS, when `resume` starts an install that waits, and to break off an install that is running (`boot --disk 0` and `repair` never ask).
 - `repair` is never refused. It leaves the other files as they are.
 - `resume` is refused when the other files match no state, when they boot a disk without an OS, or use a disk 2 that is not attached.

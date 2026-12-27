@@ -45,10 +45,10 @@ ec2-install-boot workflow boot i-0abc123 --disk 1
 ```
 
 Without `--disk`, deploy selects the inactive OS disk when the utility can tell which disk runs. With two
-OS volumes attached it refuses an implicit target when status is missing, the memory OS is working, or a
-`boot/` marker newer than the last status could boot either disk, even if that marker names the same OS
-again. Name `--disk 1` or `--disk 2` explicitly. `--yes` is still required when the install would wipe the
-disk that runs now. On a single OS volume, deploy targets disk 1 and can wipe the running OS.
+OS volumes attached it refuses an implicit target when status is missing, when status is `runs` during an
+install, or when `boot/` already names an OS and the utility cannot be sure which disk runs. Name
+`--disk 1` or `--disk 2` explicitly. `--yes` is still required when the install may wipe the disk that runs
+now, including when the running OS is uncertain. On a single OS volume, deploy targets disk 1 and can wipe the running OS.
 
 Setup, deploy and boot each write the request and reboot the instance once through EC2.
 `--no-wait` skips waiting for status and SSM after requesting the reboot. Follow progress with
@@ -84,7 +84,7 @@ my-bucket/
 └─ instances/<instance id>/
    ├─ hold                                 empty. Stay in the memory OS. Wins over everything
    ├─ status                               the machine writes this for operators and the CLI
-   ├─ boot/                                at most one empty file
+   ├─ boot/                                at most one boot marker
    │  ├─ disk0                             the memory OS, same as no boot file
    │  ├─ disk1                             boot OS 1
    │  └─ disk2                             boot OS 2
@@ -94,6 +94,10 @@ my-bucket/
    │  └─ nextboot                          empty. After install, boot disk 1
    └─ disk2/                               the same layout for disk 2
 ```
+
+Write a fresh unique ID in the body of `boot/disk0` every time, even for a repeat or cancellation.
+The Go utility generates random text. Other tools can use a new UUID for each request.
+Leave `boot/disk1`, `boot/disk2`, `hold`, `install` and `nextboot` empty.
 
 | Request | What happens at the next boot |
 |---|---|
@@ -238,18 +242,18 @@ show all the request objects after removing `hold`. Preserve the settings and st
 
 S3 changes across several objects are not atomic and there is no claim that a full request appears
 all at once. Coordinate writers and confirm any wipe before editing. To keep a reboot from acting on a
-partial edit, put an empty `hold` object first. That does not interrupt an install already in progress or
-undo formatting once it has started on an OS volume. While the memory OS deletes request markers at the end
-of a disk, your cancel can race that cleanup. Replacing a marker with the same empty body does not always
-change its modification time, so `REQUEST_AT` from `boot/disk0` may not move and the machine may not treat the
-request as superseded.
+partial edit, put an empty `hold` object first. The memory OS checks for a new request just before
+formatting. Cancellation cannot undo a wipe already in progress. At the end of an install the memory OS
+uses S3 `If-Match` when deleting `boot/disk0`. A new ID changes the ETag so S3 rejects a stale delete.
+Reusing the same body, including an empty one, loses that protection.
 
 ```sh
 aws s3api put-object --bucket "$B" --key "instances/$ID/hold"
 ```
 
-1. Set exactly one `boot/` marker. Replace or remove `nextboot` on both disks, then do the same for
-   `install`. Use empty objects for markers. A `nextboot` without an install is invalid.
+1. Set one boot marker. For `boot/disk0`, write a new ID. Replace or remove `nextboot` on both disks, then
+   do the same for `install`. Use empty objects for `hold`, `install`, and `nextboot`. A `nextboot` without
+   an install is invalid.
 2. List the prefix again. Check the requested disks, images and any errors under hold with
    `ec2-install-boot instance show "$ID"` using the same bucket and region.
 3. Remove `hold` last, read back the complete request, and reboot through EC2 only if it matches.
@@ -263,10 +267,13 @@ Restrict write access to requests, definitions and scripts as described in [IAM 
 
 GRUB selects a starting point on disk 0. The boot scripts then read the request in S3.
 [Stage 1](stage1/rootfs/usr/local/lib/ec2-install-boot/stage1.sh) writes status but leaves the
-request files alone. The [memory OS](stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh)
+request files alone. On failure stage 1 tries to publish `runs` with `BOOT=disk0` before rebooting into the
+memory OS. The [memory OS](stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh)
 handles installs and updates the request as each disk finishes. With `hold` it touches no disk. With
-`boot/disk0` and one or two `install` markers it checks definitions, images and volumes before any wipe,
-installs disk 1 then disk 2 when both are requested, and updates S3 after each disk completes.
+`boot/disk0` and one or two `install` markers it checks definitions, images and volumes, compares
+`REQUEST_AT` from `self show` again before any wipe, installs disk 1 then disk 2 when both are requested,
+and updates S3 after each disk completes. `REQUEST_AT` is an opaque line for `boot/disk0`, built from its
+S3 LastModified and ETag, and compared as a whole line after definition reads and before wipe.
 
 | Request | If GRUB started stage 1 | If GRUB started the memory OS |
 |---|---|---|
@@ -288,7 +295,7 @@ keeps trying. If GRUB cannot load either boot environment, S3 changes alone cann
 ### The status
 
 `instances/<instance id>/status` is what the machine writes for operators and the CLI. Stage 2 writes nothing.
-A failed write never stops a boot.
+Stage 1 continues booting even if its status write fails.
 
 The first line is `<time> <build version or unknown> <word>`. Next come `BOOT=`, `DISK1=` and `DISK2=`
 with the image name on each OS disk, or empty when none. Then come the last lines of `ec2-install-boot.service`.
@@ -301,8 +308,13 @@ with the image name on each OS disk, or empty when none. Then come the last line
 
 On `runs`, the timestamp on the first line is the start of the current install work. The memory OS keeps it
 across retries while the log lines below may change. In a dual install it advances once when disk 1 is done
-and disk 2 is about to start. That header time is not the S3 LastModified of the status object, which moves
-on every upload.
+and disk 2 is about to start, and status for that phase is published before the disk 1 `install` marker is
+removed. If the upload for disk 2 fails twice, the memory OS stops and leaves the request markers.
+That header time is not the S3 LastModified of the status object, which moves on every upload.
+
+When status is `runs` but `boot/` already names an installed OS, the CLI cannot tell which disk runs.
+If both stage 1 and the memory OS fail to report recovery, watch can mistake an SSM ping from the
+memory OS for a successful OS boot.
 
 With `hold` the memory OS does not mount the OS disks. `DISK1` and `DISK2` are copied from the previous status.
 
