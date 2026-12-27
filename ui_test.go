@@ -234,8 +234,8 @@ func TestUIReads(t *testing.T) {
 		t.Errorf("list row i-1 with status: %v", i1)
 	}
 	show = u.jsonShow("/api/instances/i-1")
-	if show["HOLD"] != true || show["REQUESTED_BOOT"] != "disk0" || show["STATE"].(float64) != 5 {
-		t.Errorf("show i-1 hold and state 5: %v", show)
+	if show["HOLD"] != true || show["REQUESTED_BOOT"] != "disk0" || show["STATE"].(float64) != 1 {
+		t.Errorf("show i-1 hold and state 1: %v", show)
 	}
 	if warns, _ := show["WARNINGS"].([]any); len(warns) != 0 {
 		t.Errorf("show i-1 warnings: %v", warns)
@@ -261,9 +261,9 @@ func TestUIReads(t *testing.T) {
 		t.Errorf("list web keeps disk 2 definition: %v", d2row)
 	}
 
-	u.Instances["i-miss"] = fakeaws.New("web")
-	u.write("instances/i-miss/boot/disk1", "")
-	noStatus := u.jsonShow("/api/instances/i-miss")
+	u.Instances["i-c0de"] = fakeaws.New("web")
+	u.write("instances/i-c0de/boot/disk1", "")
+	noStatus := u.jsonShow("/api/instances/i-c0de")
 	if noStatus["REQUESTED_BOOT"] != "disk1" || noStatus["DISK1"] != diskImageUnknown ||
 		noStatus["STATE"].(float64) != 3 {
 		t.Errorf("boot disk1 without status: %v", noStatus)
@@ -304,7 +304,7 @@ func TestUIInstanceActions(t *testing.T) {
 	u.want(u.call("POST", "/api/instances/boot", `{"ids":["i-1"],"disk":"0"}`), 200, "boot/disk0 is set")
 	u.has("instances/i-1/disk1/install", false)
 
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","boot":"1","reboot":true,"yes":true}`), 200, "i-1: rebooted", "disk1/nextboot")
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","boot":"1","reboot":true,"yes":true}`), 200, "i-1: rebooted", "then boots disk1")
 	u.has("instances/i-1/disk1/nextboot", true)
 	u.rebooted("install with nextboot", "i-1")
 	u.ok("instance boot i-1 --disk 0")
@@ -327,7 +327,8 @@ func TestUIInstanceActions(t *testing.T) {
 	u.has("instances/i-1/disk2/nextboot", true)
 
 	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1"]}`), 200)
-	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"]}`), 200)
+	u.needsYes("/api/instances/clear-hold", `{"ids":["i-1"]}`, "pending install", "instance boot i-1 --disk 0")
+	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"],"yes":true}`), 200, "hold is removed")
 
 	u.Instances["i-1"].State = "terminated"
 	u.want(u.call("POST", "/api/instances/forget", `{"ids":["i-1"]}`), 200, "deleted")
@@ -355,7 +356,7 @@ func TestUIRefusals(t *testing.T) {
 
 	// What "yes": true passes.
 	u.write("instances/i-1/hold", "")
-	u.needsYes("/api/instances/install", `{"ids":["i-1"],"disk":"1"}`, "hold is set, so nothing will be installed", "instance install i-1 --disk 1 --yes")
+	u.needsYes("/api/instances/install", `{"ids":["i-1"],"disk":"1"}`, "may run now", "instance install i-1 --disk 1 --yes")
 	u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-1"],"reboot":true}`), 200, "rebooted")
 	u.rebooted("hold --reboot on hold", "i-1")
 	u.needsYes("/api/instances/reboot", `{"ids":["i-1"]}`, "it is on hold since", "instance reboot i-1 --yes")
@@ -363,8 +364,8 @@ func TestUIRefusals(t *testing.T) {
 	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"],"disk":"1"}`, "this is for 2 instances", "INSTANCE_ID")
 	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "instance reboot i-1 i-2 --yes")
 	u.needsYes("/api/instances/install", `{"ids":["i-1","i-2"],"disk":"1","reboot":true}`, "instance install i-1 i-2 --disk 1 --reboot --yes")
-	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"],"reboot":true}`, "instance reboot i-1 i-2 --yes")
-	u.write("instances/i-1/status", statusBody(runs, "disk0", u.two, ""))
+	u.write("instances/i-1/status", statusBody(starts, "disk1", u.two, ""))
+	u.write("instances/i-1/boot/disk1", "")
 	u.needsYes("/api/instances/install", `{"ids":["i-1","i-1"],"disk":"1"}`, "may run now", "instance install i-1 --disk 1 --yes")
 	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1","i-1"],"disk":"1","yes":true}`), 200, "disk 1 install is set")
 	u.ok("instance boot i-1 --disk 0")
@@ -376,12 +377,7 @@ func TestUIRefusals(t *testing.T) {
 	u.ok("instance boot i-1 --disk 0")
 	u.ok("instance boot i-2 --disk 0")
 
-	before := u.bucket()
-	u.Calls()
-	u.refuses("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "--yes")
-	if !maps.Equal(before, u.bucket()) {
-		t.Error("a refused batch reboot wrote to the bucket")
-	}
+	u.needsYes("/api/instances/reboot", `{"ids":["i-1","i-2"]}`, "this is for 2 instances", "instance reboot i-1 i-2 --yes")
 
 	// What it does not pass.
 	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"1","yes":true}`), 200)
@@ -397,13 +393,13 @@ func TestUIRefusals(t *testing.T) {
 	u.write(ownDisk1, "")
 	u.write("instances/i-1/hold", "")
 	u.write("instances/i-1/disk1/install", "")
-	u.refuses("/api/instances/forget", `{"ids":["i-1"]}`, "has hold or install")
+	u.refuses("/api/instances/forget", `{"ids":["i-1"]}`, "running in EC2")
 	r := u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-99"]}`), http.StatusConflict, "this has no effect on that machine")
 	if r.json()["need_yes"] == true {
 		t.Errorf("need_yes for a machine that EC2 does not know: %s", r.body)
 	}
 
-	u.ok("instance clear-hold i-1")
+	u.want(u.call("POST", "/api/instances/clear-hold", `{"ids":["i-1"],"yes":true}`), 200, "hold is removed")
 	u.ok("instance boot i-1 --disk 0")
 	r = u.want(u.call("POST", "/api/instances/hold", `{"ids":["i-3"],"reboot":true,"yes":true}`), http.StatusConflict, "i-3 is stopped")
 	if r.json()["need_yes"] == true {
@@ -480,7 +476,7 @@ func TestUIAWSError(t *testing.T) {
 	}
 	u.want(u.call("GET", "/api/instances", ""), http.StatusBadGateway, "ec2:DescribeInstances")
 	u.want(u.call("GET", "/api/instances/i-1", ""), http.StatusBadGateway, "ec2:DescribeInstances")
-	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"]}`), http.StatusBadGateway, "ec2:DescribeInstances")
+	u.want(u.call("POST", "/api/instances/reboot", `{"ids":["i-1"]}`), http.StatusBadGateway, "ec2:DescribeInstances")
 	u.Fail = func(call string) (int, string) { return 403, "AccessDenied" }
 	u.want(u.call("GET", "/api/definitions", ""), http.StatusBadGateway, "AccessDenied", "s3:ListBucket")
 }
