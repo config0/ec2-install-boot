@@ -1,1 +1,5 @@
 out/
+# Generated for the coding agents by llm-config-setup. The sources are in .shared-llm/this_repo.
+.shared-llm/public
+.claude/
+.pi-skills/

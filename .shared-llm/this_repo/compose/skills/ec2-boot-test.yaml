@@ -1,0 +1,5 @@
+name: ec2-boot-test
+description: .shared-llm/this_repo/layers/skills/this_repo/ec2-boot-test/description.md
+inputs:
+  - .shared-llm/this_repo/layers/skills/this_repo/ec2-boot-test/workflow.md
+output: .claude/skills/ec2-boot-test/SKILL.md
