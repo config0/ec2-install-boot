@@ -608,6 +608,7 @@ func (v operatorView) operatorFields(detail bool) record {
 		{"DISK1", v.disk1},
 		{"DISK2", v.disk2},
 		{"DISK2_ATTACHED", v.disk2Attached},
+		{"DISK2_SETTINGS_ACTIVE", v.disk2Active},
 		{"HOLD", v.hold},
 		{"DISK1_INSTALL", v.disk1Install},
 		{"DISK2_INSTALL", v.disk2Install},

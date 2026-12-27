@@ -128,20 +128,18 @@ const definitionProblems = doc => (doc.PROBLEM || '').split('; ').filter(Boolean
 
 const definitionsOf = m => [m.DISK1_DEFINITION, m.DISK2_DEFINITION].filter(Boolean);
 const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
-const disk2OwnPath = m => `instances/${m.INSTANCE_ID}/disk2/definition.env`;
-const disk2SettingsFromOwnFile = m => SETTING_KEYS.some(k => m['DISK2_' + k + '_FROM'] === disk2OwnPath(m));
 // Physical OS 2 volume on EC2 (section 4). The API sets DISK2_ATTACHED from DescribeInstances.
 const disk2PhysicallyAttached = m => !!m.DISK2_ATTACHED;
-// Disk 2 counts when the volume is attached or instances/<id>/disk2/definition.env is in S3 (section 1). Retained settings without a volume are not a boot target.
-const disk2Participates = m => {
-  if (disk2PhysicallyAttached(m)) return true;
-  if (m.DISK2_INSTALL) return true;
-  if (m.DISK2 && m.DISK2 !== 'unknown') return true;
-  if (m.DISK2_DEFINITION != null) return true;
-  if (disk2SettingsFromOwnFile(m)) return true;
-  return SETTING_KEYS.some(k => m['DISK2_' + k] != null || m['DISK2_' + k + '_FROM']);
-};
+// disk2Counts in the utility: attached volume or instances/<id>/disk2/definition.env in S3.
+const disk2SettingsActive = m => !!m.DISK2_SETTINGS_ACTIVE;
+const disk2OnPage = m => disk2SettingsActive(m) || !!m.DISK2_INSTALL;
 const diskBootName = b => ({ disk0: 'memory OS', disk1: 'disk 1', disk2: 'disk 2', unknown: 'unknown' }[b] || b || 'unknown');
+
+function installedImageLabel(img) {
+  if (img === 'unknown') return faint('unknown');
+  if (!img) return faint('none');
+  return h('span', { class: 'mono', title: img }, shortImage(img));
+}
 
 // osUp is true only when status says an OS runs and S3 matches it (section 8). starts alone is not enough.
 const osUp = m => m.STATUS === 'starts' && (m.CURRENT_BOOT === 'disk1' || m.CURRENT_BOOT === 'disk2') && m.SYNC === 'in sync';
@@ -155,11 +153,12 @@ function bootSummary(m) {
 }
 
 function diskCell(m) {
-  const line = (n, def, img) => h('div', { class: 'sub' }, `disk ${n}: `,
+  const line = (n, def, img, detached) => h('div', { class: 'sub' }, `disk ${n}: `,
     def ? link('#/definitions/' + def, def) : faint('no def'), ' · ',
-    img && img !== 'unknown' ? h('span', { class: 'mono', title: img }, shortImage(img)) : faint(img === 'unknown' ? 'unknown' : 'none'));
-  const rows = [line(1, m.DISK1_DEFINITION, m.DISK1)];
-  if (disk2Participates(m)) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2));
+    installedImageLabel(img),
+    detached ? h('span', { class: 'soft' }, ' · detached') : null);
+  const rows = [line(1, m.DISK1_DEFINITION, m.DISK1, false)];
+  if (disk2OnPage(m)) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2, !disk2PhysicallyAttached(m)));
   return h('div', {}, ...rows);
 }
 
@@ -877,7 +876,7 @@ function nextBootFacts(m) {
       line('Requested boot', h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0'))),
       line('Hold', m.HOLD ? h('span', {}, 'yes ', faint(agoText(m.HOLD_SINCE))) : faint('no')),
       install(1, m.DISK1_INSTALL),
-      disk2Participates(m) ? install(2, m.DISK2_INSTALL) : null,
+      disk2OnPage(m) ? install(2, m.DISK2_INSTALL) : null,
       line('Next boot after install', m.NEXTBOOT ? h('span', { class: 'mono' }, diskBootName(m.NEXTBOOT)) : faint('none')),
       line('Sync with status', sync),
       errs.length ? line('Bucket errors', h('span', { class: 'lines' }, errs.join('\n'))) : null));
@@ -1033,7 +1032,7 @@ function paintMachine(page, m, watchState) {
 
   const top = [
     h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), pill(m)),
-      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id), defMeta(1), disk2Participates(m) ? defMeta(2) : null, h('span', {}, 'EC2: ' + m.EC2_STATE))),
+      h('div', { class: 'meta' }, h('span', { class: 'mono' }, id), defMeta(1), disk2SettingsActive(m) ? defMeta(2) : null, h('span', {}, 'EC2: ' + m.EC2_STATE))),
       h('div', { class: 'btns' },
         action(m.HOLD ? 'clear-hold' : 'hold'),
         action('boot', 'Boot'),
@@ -1055,8 +1054,8 @@ function paintMachine(page, m, watchState) {
           factRow('Running boot', m.CURRENT_BOOT ? h('span', { class: 'mono' }, diskBootName(m.CURRENT_BOOT)) : faint('unknown'), 'status'),
           factRow('Requested boot', h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0')), 'S3'),
           factRow('Sync', m.SYNC || faint('unknown'), 'utility'),
-          factRow('Installed disk 1', m.DISK1 ? h('span', { class: 'mono', title: m.DISK1 }, shortImage(m.DISK1)) : faint(m.DISK1 === 'unknown' ? 'unknown' : 'none'), 'status'),
-          factRow('Installed disk 2', disk2Participates(m) ? (m.DISK2 ? h('span', { class: 'mono', title: m.DISK2 }, shortImage(m.DISK2)) : faint(m.DISK2 === 'unknown' ? 'unknown' : 'none')) : faint('no disk 2'), 'status'),
+          factRow('Installed disk 1', installedImageLabel(m.DISK1), 'status'),
+          factRow('Installed disk 2', disk2OnPage(m) ? h('span', {}, installedImageLabel(m.DISK2), !disk2PhysicallyAttached(m) ? h('span', { class: 'soft' }, ' · detached') : null) : faint('no disk 2'), 'status'),
           factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, last ping ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
           factRow('Instance', m.EC2_STATE, 'EC2'),
           factRow('Group tag', m.GROUP_ID ? code('ec2-install-boot-group-id = ' + m.GROUP_ID) : 'none, so default applies', 'EC2')))),
@@ -1074,12 +1073,12 @@ function paintMachine(page, m, watchState) {
         h('tbody', {},
           requestRow('hold', m.HOLD, m.HOLD_SINCE, 'Stay in the memory OS on the next boot. Wins over everything.'),
           requestRow('disk1/install', m.DISK1_INSTALL, m.DISK1_INSTALL_SINCE, 'Wipe disk 1 and install stage 1 and stage 2 there.'),
-          disk2Participates(m) ? requestRow('disk2/install', m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, 'Wipe disk 2 and install stage 1 and stage 2 there.') : null,
+          disk2OnPage(m) ? requestRow('disk2/install', m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, 'Wipe disk 2 and install stage 1 and stage 2 there.') : null,
           m.NEXTBOOT ? requestRow(m.NEXTBOOT === 'disk2' ? 'disk2/nextboot' : 'disk1/nextboot', true, null, 'Boot this disk after every selected install finishes.') : null))),
     h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Disk settings'),
       h('p', {}, 'Each disk looks up keys in its own file, then the definition it names, then the group tag, then ', code('default'), '.'),
       h('h3', {}, 'Disk 1'), diskSettingsTable(1), page.forms[0],
-      disk2Participates(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), page.forms[1]) : null),
+      disk2SettingsActive(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), page.forms[1]) : null),
   ];
   const menuItems = [['s-now', 'Now'], ['s-next', 'Next boot']];
   if (!isGone(m)) menuItems.push(['s-workflows', 'Workflows']);
@@ -1113,7 +1112,7 @@ function report(m, state) {
 // valuesForms builds one editable form per OS disk. PUT sends only keys that changed for that disk.
 function valuesForms(m, definitions, page) {
   page.formSync = [];
-  return [1, 2].filter(d => d === 1 || disk2Participates(m)).map(d => valuesForm(m, definitions, d, page));
+  return [1, 2].filter(d => d === 1 || disk2SettingsActive(m)).map(d => valuesForm(m, definitions, d, page));
 }
 
 function valuesForm(m, definitions, disk, page) {

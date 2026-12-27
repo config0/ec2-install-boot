@@ -58,6 +58,6 @@ func TestInstanceDisk2AttachedVsDefinition(t *testing.T) {
 	}
 	assertDisk2(t, byID[attached], "list attached", true, "web", w.two, "")
 	assertDisk2(t, byID[attachedBroken], "list attached broken file", true, nil, w.two, "")
-	assertDisk2(t, byID[detached], "list detached", false, "web", nil, "on-detached")
+	assertDisk2(t, byID[detached], "list detached", false, "web", nil, "")
 	assertDisk2(t, byID["i-1"], "list default machine", false, nil, nil, "")
 }
