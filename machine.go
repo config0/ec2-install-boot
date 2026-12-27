@@ -578,7 +578,12 @@ func operatorRunningOS(m machine) runningOSEvidence {
 	}
 	for _, marker := range []struct {
 		key, disk string
-	}{{bootDisk1, "disk1"}, {bootDisk2, "disk2"}} {
+	}{
+		{bootDisk0, "disk0"},
+		{bootDisk1, "disk1"},
+		{bootDisk2, "disk2"},
+		{"hold", "disk0"},
+	} {
 		mt, ok := m.files[marker.key]
 		if !ok {
 			continue
