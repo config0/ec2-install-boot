@@ -45,6 +45,9 @@ depmod "$version"
 rm -f /etc/systemd/system/stage2-scripts.service /etc/systemd/system/multi-user.target.wants/stage2-scripts.service \
   /usr/local/sbin/stage2-scripts
 
+# PID 1 treats the system as an initramfs when /etc/initrd-release exists at startup.
+cp /etc/os-release /etc/initrd-release
+
 # The kernel runs /init from the initramfs. ec2-install-boot.service runs boot.sh.
 ln -s usr/lib/systemd/systemd /init
 systemctl enable ec2-install-boot
