@@ -226,9 +226,22 @@ func definitionDelete(ctx context.Context, c *call) error {
 		return fmt.Errorf("nothing was deleted: %w", err)
 	}
 	var users []string
+	seen := map[string]bool{}
 	for _, m := range machines {
 		// Every lookup reads the default. An instance with a broken file could use any definition.
-		if c.uses(m) && (m.definition == name || m.definition == "" || name == "default") {
+		if !c.uses(m) {
+			continue
+		}
+		blocks := m.definition == "" || name == "default"
+		if !blocks {
+			var err error
+			blocks, err = c.usesDefinition(ctx, m, name)
+			if err != nil {
+				return err
+			}
+		}
+		if blocks && !seen[m.id] {
+			seen[m.id] = true
 			users = append(users, m.label())
 		}
 	}

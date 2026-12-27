@@ -909,6 +909,79 @@ func TestOnTheInstance(t *testing.T) {
 	w.refused("self show", "AccessDenied")
 }
 
+func TestDisk2Attachment(t *testing.T) {
+	files := map[string]time.Time{}
+	cases := []struct {
+		volumes []string
+		files   map[string]time.Time
+		want    bool
+	}{
+		{volumes: []string{"/dev/xvda", "/dev/sdb"}, want: false},
+		{volumes: []string{"/dev/xvda", "/dev/sdb", "/dev/sdc"}, want: true},
+		{volumes: []string{"/dev/xvda", "/dev/sdb", "/dev/xvdc"}, want: true},
+		{volumes: []string{"/dev/xvda", "/dev/sdb", "/dev/sdf"}, want: false},
+		{files: map[string]time.Time{"disk2/definition.env": {}}, want: true},
+	}
+	for _, tc := range cases {
+		i := instance{volumes: tc.volumes}
+		f := tc.files
+		if f == nil {
+			f = files
+		}
+		if got := disk2Counts(i, f); got != tc.want {
+			t.Errorf("disk2Counts(%v, %v) = %v, want %v", tc.volumes, f, got, tc.want)
+		}
+	}
+}
+
+func TestDefinitionUseOnTwoDisks(t *testing.T) {
+	w := newWorld(t)
+	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
+	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
+
+	// No disk 2 volume and no disk2 file: group on disk 1 must not block an unused definition.
+	w.ok("definition delete onlyd2", "onlyd2: deleted")
+	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
+
+	w.Instances["i-a2"] = fakeaws.New("web")
+	w.Instances["i-a2"].Volumes = append(w.Instances["i-a2"].Volumes, "/dev/sdc")
+	w.write("instances/i-a2/disk2/definition.env", "DEFINITION=db\n")
+
+	w.Instances["i-a3"] = fakeaws.New("web")
+	w.Instances["i-a3"].Volumes = append(w.Instances["i-a3"].Volumes, "/dev/xvdc")
+
+	if got := w.ok("instance list --definition db --ids"); got != "i-a2\n" {
+		t.Errorf("disk 2 only db --ids:\n%s", got)
+	}
+	w.ok("instance list --definition web", "i-1", "i-a3")
+	w.refused("definition delete db", "in use by i-a2")
+
+	w.write("instances/i-a2/disk2/definition.env", "DEFINITION=web\n")
+	w.ok("definition delete db", "db: deleted")
+
+	w.Instances["i-a4"] = fakeaws.New("web")
+	w.Instances["i-a4"].Volumes = append(w.Instances["i-a4"].Volumes, "/dev/sdc")
+	w.write("instances/i-a4/disk2/definition.env", "DEFINITION=onlyd2\n")
+	w.refused("definition delete onlyd2", "in use by i-a4")
+	w.write("instances/i-a4/disk2/definition.env", "DEFINITION=web\n")
+	w.ok("definition delete onlyd2", "onlyd2: deleted")
+
+	ids := w.ok("instance list --definition web --ids")
+	for _, id := range []string{"i-1", "i-a3"} {
+		if !strings.Contains(ids, id) {
+			t.Errorf("instance list --definition web --ids missing %s:\n%s", id, ids)
+		}
+	}
+	w.refused("definition delete web", "i-a3")
+
+	w.Instances["i-a6"] = fakeaws.New("web")
+	w.Instances["i-a6"].Volumes = append(w.Instances["i-a6"].Volumes, "/dev/sdf")
+	w.write("instances/i-a6/disk2/definition.env", "DEFINITION=onlyd2\n")
+	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
+	w.refused("definition delete onlyd2", "in use by i-a6")
+}
+
 // A command for a large fleet may take long. Only its single calls have a limit.
 func TestNoTimeLimit(t *testing.T) {
 	newWorld(t)

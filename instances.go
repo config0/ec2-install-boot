@@ -86,9 +86,16 @@ func instanceList(ctx context.Context, c *call) error {
 		}
 		if c.definition != "" && m.definition == "" {
 			log.Printf("%s is left out, because its definition is not known: %s", m.id, m.broken)
-		}
-		if c.definition != "" && m.definition != c.definition {
 			continue
+		}
+		if c.definition != "" {
+			uses, err := c.usesDefinition(ctx, m, c.definition)
+			if err != nil {
+				return err
+			}
+			if !uses {
+				continue
+			}
 		}
 		if c.ids {
 			if m.state == "running" {

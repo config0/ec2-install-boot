@@ -113,6 +113,43 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	return m, err
 }
 
+// disk2DeviceNames are how EC2 can attach disk 2 (section 4). Data disks use other names.
+var disk2DeviceNames = []string{"/dev/sdc", "/dev/xvdc"}
+
+// disk2Attached says if EC2 shows a volume at disk 2's device name.
+func disk2Attached(i instance) bool {
+	return slices.ContainsFunc(i.volumes, func(d string) bool { return slices.Contains(disk2DeviceNames, d) })
+}
+
+// disk2Counts says if disk 2's definition lookup can apply: the volume is attached, or disk 2 has its own file.
+func disk2Counts(i instance, files map[string]time.Time) bool {
+	if disk2Attached(i) {
+		return true
+	}
+	if files == nil {
+		return false
+	}
+	_, ok := files["disk2/definition.env"]
+	return ok
+}
+
+// definitionOfDisk is definitionOf for one OS disk when disk 2 may be absent.
+func (a *account) definitionOfDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (string, error) {
+	if disk == 2 && !disk2Counts(i, files) {
+		return "", nil
+	}
+	return a.definitionOf(ctx, instanceDiskDefinitionFile(id, disk), i.group)
+}
+
+// usesDefinition says if a live instance names the definition on disk 1 or on disk 2 when disk 2 counts.
+func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
+	if m.definition == name {
+		return true, nil
+	}
+	d2, err := a.definitionOfDisk(ctx, m.id, m.instance, m.files, 2)
+	return d2 == name, err
+}
+
 // definitionOf names the definition that an instance uses: that of its file ownKey, or else that of
 // its group-id tag if there is one with that name, or else the default.
 func (a *account) definitionOf(ctx context.Context, ownKey, group string) (string, error) {
