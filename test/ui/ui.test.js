@@ -261,7 +261,7 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Wipe disks 1 and 2 and install, then boot disk 2', exact: true }).waitFor();
     same(await dialog.locator('input[type=checkbox]').count(), 0, 'no reboot box for a stopped machine');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
-    // Later steps start on web-02 with a clean bucket on the two web machines and api-02 still stopped.
+    // Later steps start on web-02. web-01 and web-02 have boot/disk0 from the batch boot to the memory OS. db-01 has no install pending after its install with reboot. api-02 is still stopped.
 
     // An answer that comes after the operator has gone to another page draws nothing there
     await open('#/machines/' + WEB2, 'web-02');
@@ -321,30 +321,43 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
     await page.getByRole('button', { name: 'Hold', exact: true }).waitFor();
 
-    // A reboot is refused while install is pending
+    // A reboot is refused while install is pending, and boot to the memory OS clears it
     await page.getByRole('button', { name: 'Install', exact: true }).click();
+    await dialog.locator('#action-disk').waitFor();
     await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Set install' }).click();
-    await page.getByRole('button', { name: 'Clear install' }).first().waitFor();
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
+    await page.locator('#s-request', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor();
     same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install is still offered with install pending');
     await page.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.getByText('pending install').waitFor();
     same(await dialog.getByRole('button').count(), 1, 'a refusal has only Close');
     await dialog.getByRole('button', { name: 'Close' }).click();
-    await page.getByRole('button', { name: 'Clear install' }).first().click();
+    await page.getByRole('button', { name: 'Boot', exact: true }).click();
+    await dialog.locator('#action-disk').waitFor();
+    await page.selectOption('#action-disk', '0');
+    await dialog.locator('input[type=checkbox]').uncheck();
+    await dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click();
+    await page.locator('#s-request', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor({ state: 'detached' });
     await page.getByRole('button', { name: 'Install', exact: true }).waitFor();
     console.log('ok: refusal of a reboot');
 
-    // The values of one machine
-    await page.getByText('Change for this machine').click();
-    await page.locator('#own-TRANSITION').selectOption('kexec');
-    await page.getByRole('button', { name: 'Save the values of this machine' }).click();
-    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: `instances/${WEB2}/definition.env` }).waitFor();
-    await page.getByText('Change for this machine').click();
-    await page.locator('#own-TRANSITION').selectOption('');
-    await page.getByRole('button', { name: 'Save the values of this machine' }).click();
-    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: '(the default)' }).waitFor();
+    // Disk settings on web-01: kernel options on disk 2 only, then transition on disk 1
+    await open('#/machines/' + WEB1, 'web-01');
+    const disk1KernelBefore = await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).first().innerText();
+    await page.locator('#s-own-2 summary').click();
+    await page.locator('#own-2-KERNEL_OPTIONS').fill('isolcpus=2-7 nohz_full=2-7');
+    await page.getByRole('button', { name: 'Save disk 2 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).filter({ hasText: 'isolcpus=2-7' }).filter({ hasText: `instances/${WEB1}/disk2/definition.env` }).waitFor();
+    same(await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).first().innerText(), disk1KernelBefore, 'disk 1 kernel options unchanged');
+    await page.locator('#s-own-1 summary').click();
+    await page.locator('#own-1-TRANSITION').selectOption('kexec');
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: `instances/${WEB1}/disk1/definition.env` }).waitFor();
+    await page.locator('#s-own-1 summary').click();
+    await page.locator('#own-1-TRANSITION').selectOption('');
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: 'definitions/web/definition.env' }).waitFor();
     console.log('ok: values of a machine');
 
     // A definition: look, edit, save, a second save over the first, create, delete
