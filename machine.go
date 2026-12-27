@@ -19,10 +19,10 @@ type answer struct {
 	noInstall []string // an image or one of STAGE2_SCRIPTS is missing: an install stops before the first write
 }
 
-// lookupKeys is the lookup of the instance, for the operator: a mistake is part of the answer.
-func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer, error) {
+// lookupKeysAt is the definition lookup through a reader only. The operator and the memory OS share it.
+func lookupKeysAt(ctx context.Context, s reader, ownKey, group string) (answer, error) {
 	var w answer
-	files, err := filesOf(ctx, a, ownKey, group)
+	files, err := filesOf(ctx, s, ownKey, group)
 	var wrong mistake
 	if errors.As(err, &wrong) {
 		w.broken = string(wrong)
@@ -40,7 +40,7 @@ func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer,
 			w.noStage0 = append(w.noStage0, err.Error())
 		}
 		for _, name := range names {
-			_, there, err := a.get(ctx, scriptFile(name))
+			_, there, err := s.get(ctx, scriptFile(name))
 			if err != nil {
 				return w, err
 			}
@@ -56,6 +56,11 @@ func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer,
 		}
 	}
 	return w, nil
+}
+
+// lookupKeys is the lookup of the instance, for the operator: a mistake is part of the answer.
+func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer, error) {
+	return lookupKeysAt(ctx, a, ownKey, group)
 }
 
 func (w answer) mistakes() []string {
