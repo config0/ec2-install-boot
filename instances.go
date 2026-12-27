@@ -492,3 +492,181 @@ func instanceForget(ctx context.Context, c *call) error {
 	}
 	return nil
 }
+
+// operatorRequest is one complete S3 request for boot, install, and nextboot (section 2).
+// install is a bitmask: 1 disk 1, 2 disk 2. nextboot is 0, 1, or 2.
+type operatorRequest struct {
+	boot     int
+	install  int
+	nextboot int
+}
+
+func bootMark(disk int) string {
+	switch disk {
+	case 1:
+		return bootDisk1
+	case 2:
+		return bootDisk2
+	default:
+		return bootDisk0
+	}
+}
+
+func bootKeysIn(files map[string]time.Time) []string {
+	var keys []string
+	for k := range files {
+		if strings.HasPrefix(k, "boot/") {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// applyOperatorRequestFiles updates files to match req. It drops every boot/* object, both install and
+// nextboot sets, and hold. Settings, status, and other keys stay.
+func applyOperatorRequestFiles(files map[string]time.Time, req operatorRequest, at time.Time) {
+	for k := range files {
+		if strings.HasPrefix(k, "boot/") {
+			delete(files, k)
+		}
+	}
+	files[bootMark(req.boot)] = at
+	for _, k := range []string{"disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot", "hold"} {
+		delete(files, k)
+	}
+	if req.install&1 != 0 {
+		files["disk1/install"] = at
+	}
+	if req.install&2 != 0 {
+		files["disk2/install"] = at
+	}
+	switch req.nextboot {
+	case 1:
+		files["disk1/nextboot"] = at
+	case 2:
+		files["disk2/nextboot"] = at
+	}
+}
+
+// previewOperatorRequest returns the machine after req, without reading S3 again.
+func previewOperatorRequest(m machine, req operatorRequest) machine {
+	out := m
+	out.files = maps.Clone(m.files)
+	applyOperatorRequestFiles(out.files, req, time.Now())
+	out.hold = false
+	return out
+}
+
+// checkOperatorRequest previews req and runs evaluateOperator on the result.
+func (a *account) checkOperatorRequest(ctx context.Context, m machine, req operatorRequest) (preview machine, state int, errs, warns []string, err error) {
+	if req.boot < 0 || req.boot > 2 || req.install < 0 || req.install > 3 || req.nextboot < 0 || req.nextboot > 2 {
+		err = fmt.Errorf("%s: invalid disk selection", m.id)
+		return
+	}
+	preview = previewOperatorRequest(m, req)
+	state, errs, warns, err = a.evaluateOperator(ctx, preview)
+	return preview, state, errs, warns, err
+}
+
+func filePresent(files map[string]time.Time, name string) bool {
+	_, ok := files[name]
+	return ok
+}
+
+func operatorRequestRefused(id string, errs []string) error {
+	msg := strings.Join(errs, "; ")
+	if msg == "" {
+		msg = "the request matches no valid state"
+	}
+	return fmt.Errorf("%s: nothing was written, so do not reboot: %s", id, msg)
+}
+
+func (a *account) putInstanceMark(ctx context.Context, id, rel string) error {
+	key := instanceFile(id, rel)
+	o, err := a.read(ctx, key)
+	if err != nil {
+		return err
+	}
+	return a.put(ctx, key, nil, &o)
+}
+
+func (a *account) deleteInstanceMark(ctx context.Context, id, rel string) error {
+	return a.delete(ctx, instanceFile(id, rel))
+}
+
+// writeOperatorRequest writes one complete request (section 3), re-lists from S3, and checks the readback.
+// It never reboots. On failure it returns an error that names the instance so the caller does not reboot.
+func (a *account) writeOperatorRequest(ctx context.Context, m machine, req operatorRequest) (machine, error) {
+	preview, state, errs, _, err := a.checkOperatorRequest(ctx, m, req)
+	if err != nil {
+		return machine{}, err
+	}
+	if state == 0 || len(errs) > 0 {
+		return machine{}, operatorRequestRefused(m.id, errs)
+	}
+
+	wantBoot := bootMark(req.boot)
+	for _, k := range bootKeysIn(m.files) {
+		if k == wantBoot {
+			continue
+		}
+		if err := a.deleteInstanceMark(ctx, m.id, k); err != nil {
+			return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
+		}
+	}
+	if err := a.putInstanceMark(ctx, m.id, wantBoot); err != nil {
+		return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
+	}
+
+	for _, action := range []string{"nextboot", "install"} {
+		for _, disk := range []string{"disk1/", "disk2/"} {
+			key := disk + action
+			if filePresent(m.files, key) && !filePresent(preview.files, key) {
+				if err := a.deleteInstanceMark(ctx, m.id, key); err != nil {
+					return machine{}, fmt.Errorf("%s: could not clear %s, so do not reboot: %w", m.id, key, err)
+				}
+			}
+		}
+		for _, disk := range []string{"disk1/", "disk2/"} {
+			key := disk + action
+			if filePresent(preview.files, key) && !filePresent(m.files, key) {
+				if err := a.putInstanceMark(ctx, m.id, key); err != nil {
+					return machine{}, fmt.Errorf("%s: could not set %s, so do not reboot: %w", m.id, key, err)
+				}
+			}
+		}
+	}
+
+	if filePresent(m.files, "hold") {
+		if err := a.deleteInstanceMark(ctx, m.id, "hold"); err != nil {
+			return machine{}, fmt.Errorf("%s: wrote the request but hold is still there, so do not reboot: %w", m.id, err)
+		}
+	}
+
+	fresh := a.fresh()
+	entries, err := fresh.list(ctx, instanceFile(m.id, ""))
+	if err != nil {
+		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
+	}
+	files := folders(entries)[m.id]
+	out, err := fresh.machineOf(ctx, m.id, m.instance, m.known, files)
+	if err != nil {
+		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
+	}
+	state, errs, _, err = fresh.evaluateOperator(ctx, out)
+	if err != nil {
+		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
+	}
+	if state == 0 || len(errs) > 0 {
+		return machine{}, fmt.Errorf("%s: wrote the request but it does not match a valid state after readback, so do not reboot: %s. Run ec2-install-boot instance show %s",
+			m.id, strings.Join(errs, "; "), m.id)
+	}
+	// An empty boot/ also means disk 0, but has no request timestamp.
+	for _, key := range []string{wantBoot, "disk1/nextboot", "disk2/nextboot", "disk1/install", "disk2/install", "hold"} {
+		if filePresent(out.files, key) != filePresent(preview.files, key) {
+			return machine{}, fmt.Errorf("%s: %s changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
+		}
+	}
+	return out, nil
+}

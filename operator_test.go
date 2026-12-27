@@ -312,3 +312,217 @@ func TestMachineOfLoadsStatus(t *testing.T) {
 		t.Fatalf("malformed: err=%v status=%+v", err, m.status)
 	}
 }
+
+func operatorMachine(t *testing.T, w *world, extra ...func(*world)) (context.Context, *account, machine) {
+	t.Helper()
+	ctx := context.Background()
+	for _, fn := range extra {
+		fn(w)
+	}
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machines, err := a.look(ctx, []string{"i-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, a, machines[0]
+}
+
+func TestOperatorRequestPreview(t *testing.T) {
+	t.Parallel()
+	a := accountFromStore(fakeS3{
+		"definitions/default/definition.env": "STAGE1_IMAGE=x\nSTAGE2_IMAGE=y\n",
+		"instances/i-1/disk1/definition.env": "DEFINITION=default\n",
+	})
+	ctx := context.Background()
+	base := machine{
+		id: "i-1", instance: instance{group: "web"}, known: true,
+		files: map[string]time.Time{
+			"hold":                 time.Now(),
+			"boot/disk1":           time.Now(),
+			"boot/bad":             time.Now(),
+			"disk2/install":        time.Now(),
+			"disk1/nextboot":       time.Now(),
+			"disk2/nextboot":       time.Now(),
+			"status":               time.Now(),
+			"disk1/definition.env": time.Now(),
+			"stray":                time.Now(),
+		},
+		status: parseStatus([]byte(statusBody(runs, "disk0", "img1", ""))),
+	}
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	preview := previewOperatorRequest(base, req)
+	if _, ok := preview.files["hold"]; ok {
+		t.Fatal("hold should be gone from preview")
+	}
+	for _, k := range []string{"boot/disk1", "boot/bad", "disk2/install", "disk2/nextboot"} {
+		if _, ok := preview.files[k]; ok {
+			t.Fatalf("preview still has %s", k)
+		}
+	}
+	for _, k := range []string{"status", "disk1/definition.env", "stray"} {
+		if _, ok := preview.files[k]; !ok {
+			t.Fatalf("preview dropped %s: %v", k, preview.files)
+		}
+	}
+	state, errs, _, err := a.evaluateOperator(ctx, preview)
+	if err != nil || state != 6 || len(errs) != 0 {
+		t.Fatalf("preview state=%d errs=%v err=%v", state, errs, err)
+	}
+}
+
+func TestOperatorWriteRepairsAndOrders(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	w.write("instances/i-1/hold", "")
+	w.write("instances/i-1/boot/disk2", "")
+	w.write("instances/i-1/boot/typo", "")
+	w.write("instances/i-1/disk2/nextboot", "")
+	w.write("instances/i-1/disk2/install", "")
+	ctx, a, m := operatorMachine(t, w)
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	if _, err := a.writeOperatorRequest(ctx, m, req); err != nil {
+		t.Fatal(err)
+	}
+	calls := w.Calls()
+	var got []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "s3:PutObject instances/i-1/") || strings.HasPrefix(c, "s3:DeleteObject instances/i-1/") {
+			got = append(got, c)
+		}
+	}
+	want := []string{
+		"s3:DeleteObject instances/i-1/boot/disk2",
+		"s3:DeleteObject instances/i-1/boot/typo",
+		"s3:PutObject instances/i-1/boot/disk0",
+		"s3:DeleteObject instances/i-1/disk2/nextboot",
+		"s3:PutObject instances/i-1/disk1/nextboot",
+		"s3:DeleteObject instances/i-1/disk2/install",
+		"s3:PutObject instances/i-1/disk1/install",
+		"s3:DeleteObject instances/i-1/hold",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("calls %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("call %d got %q want %q\nall %v", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestOperatorWriteRefusesE4E6(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
+	a, err := openAccount(ctx, fakeaws.Bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machines, err := a.look(ctx, []string{"i-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := machines[0]
+	w.Calls()
+
+	if _, err := a.writeOperatorRequest(ctx, m, operatorRequest{boot: 1}); err == nil || !strings.Contains(err.Error(), "do not reboot") {
+		t.Fatalf("E4 boot disk1: err=%v", err)
+	}
+	if calls := w.Calls(); len(calls) != 0 {
+		t.Fatalf("E4 wrote anyway: %v", calls)
+	}
+
+	w.Instances["i-1"].Volumes = []string{"/dev/xvda", "/dev/sdb"}
+	w.write("instances/i-1/boot/disk2", "")
+	machines, err = a.look(ctx, []string{"i-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = machines[0]
+	w.Calls()
+	if _, err := a.writeOperatorRequest(ctx, m, operatorRequest{boot: 2}); err == nil {
+		t.Fatal("E6 boot disk2 without volume")
+	}
+	if calls := w.Calls(); len(calls) != 0 {
+		t.Fatalf("E6 wrote anyway: %v", calls)
+	}
+}
+
+func TestOperatorWritePreservesSettings(t *testing.T) {
+	w := newWorld(t)
+	status := statusBody(starts, "disk1", "img1", "")
+	w.write("instances/i-1/status", status)
+	w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\nSTAGE2_IMAGE=keep\n")
+	w.write("instances/i-1/boot/disk1", "")
+	ctx, a, m := operatorMachine(t, w)
+	w.Calls()
+	if _, err := a.writeOperatorRequest(ctx, m, operatorRequest{boot: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if body, ok := w.bucket()["instances/i-1/status"]; !ok || body != status {
+		t.Fatalf("status changed: %q", body)
+	}
+	if body, ok := w.bucket()["instances/i-1/disk1/definition.env"]; !ok || !strings.Contains(body, "keep") {
+		t.Fatalf("definition changed: %q", body)
+	}
+}
+
+func TestOperatorWriteRefreshesBoot(t *testing.T) {
+	w := newWorld(t)
+	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+	w.aged("instances/i-1/boot/disk1", "", time.Hour)
+	ctx, a, m := operatorMachine(t, w)
+	w.Calls()
+	if _, err := a.writeOperatorRequest(ctx, m, operatorRequest{boot: 1}); err != nil {
+		t.Fatal(err)
+	}
+	calls := w.Calls()
+	if len(calls) != 1 || calls[0] != "s3:PutObject instances/i-1/boot/disk1" {
+		t.Fatalf("boot refresh calls %v", calls)
+	}
+}
+
+func TestOperatorWriteReadbackFail(t *testing.T) {
+	for _, change := range []string{"conflicting boot", "missing boot", "changed status", "denied list"} {
+		t.Run(change, func(t *testing.T) {
+			w := newWorld(t)
+			w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
+			ctx, a, m := operatorMachine(t, w)
+			req := operatorRequest{boot: 1}
+			if change == "missing boot" {
+				req.boot = 0
+			}
+			// Change the bucket between the write and the fresh listing.
+			w.Fail = func(call string) (int, string) {
+				if call == "s3:ListBucket" {
+					switch change {
+					case "conflicting boot":
+						w.write("instances/i-1/boot/disk2", "")
+					case "missing boot":
+						if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/boot/disk0")); err != nil {
+							t.Error(err)
+						}
+					case "changed status":
+						w.write("instances/i-1/status", statusBody(stays, "disk0", "", ""))
+					case "denied list":
+						return http.StatusForbidden, "AccessDenied"
+					}
+				}
+				return 0, ""
+			}
+			_, err := a.writeOperatorRequest(ctx, m, req)
+			if err == nil || !strings.Contains(err.Error(), "do not reboot") {
+				t.Fatalf("want readback failure, got %v", err)
+			}
+			calls := w.Calls()
+			if len(calls) != 1 || calls[0] != "s3:PutObject instances/i-1/"+bootMark(req.boot) {
+				t.Fatalf("expected one write before readback, got %v", calls)
+			}
+		})
+	}
+}
