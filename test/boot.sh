@@ -383,10 +383,10 @@ holds() {
   reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "hold is in S3: staying in the memory OS without touching any disk"
 }
 
-# stays <pattern>...: stage 0, which has just been booted, fails with these lines. They are in its report too.
+# stays <pattern>...: the memory OS reports the failure on the console and in status.
 stays() {
   expect "$stage0" "$@" "FAILED, staying in the memory OS" "Reached target multi-user.target"
-  reports "stage 0 stays" "$@" "FAILED, staying in the memory OS"
+  reports stays CURRENT_BOOT=disk0 "$@" "FAILED, staying in the memory OS"
 }
 
 # keep_disks: remember both disks. same_disks <why>: they are still byte-identical.
@@ -416,11 +416,16 @@ grub_on_disk=$(debugfs -R 'cat /grub/grub.cfg' "$part" 2>/dev/null)
 grep '^set common=' <<< "$grub_on_disk" | grep -qF "kho=off $env" || fail "cannot edit the common GRUB options"
 [ "$(grep -cF "$env" <<< "$grub_on_disk")" = 1 ] || fail "fake endpoints must appear once"
 [ "$(grep -c '^[[:space:]]*linux .* \$common' <<< "$grub_on_disk")" = 3 ] || fail "all three kernels must use the fake endpoints"
-! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "disk.raw must have no GRUB boot markers"
-for d in disk1 disk2; do
-  files=$(debugfs -R "ls -p /$d" "$part" 2>/dev/null | cut -d/ -f6 | xargs)
-  [ "$files" = '. ..' ] || fail "disk.raw must have an empty /$d"
-done
+# Mounting ext4 updates disk 0 metadata even when no OS files change.
+empty_boot_areas() {
+  local d files
+  ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "disk 0 has a GRUB marker"
+  for d in disk1 disk2; do
+    files=$(debugfs -R "ls -p /$d" "$part" 2>/dev/null | cut -d/ -f6 | xargs)
+    [ "$files" = '. ..' ] || fail "disk 0 /$d should be empty: $files"
+  done
+}
+empty_boot_areas
 
 # data_disk <file> [mkfs.ext4 option]...: a 1 GB disk with an ext4 filesystem that holds the file /marker
 data_disk() {
@@ -621,62 +626,73 @@ case $1 in
     pair local
     install_in_stage0
     debugfs -w -R 'unlink /usr' "$dir/disk1" > /dev/null 2>&1
+    predicts stage2
     boot
-    rebooted "$stage1" "the OS on disk 1 has no init: /sbin/init is missing on disk 1" \
-      "handing over to stage 0 because the OS on disk 1 has no init"
-    [[ "$(flag)" = "the OS on disk 1 has no init"* ]] || fail "the flag has no reason: '$(flag)'"
+    reason="the OS on disk1 has no init: /sbin/init is missing"
+    rebooted "$stage1" "$reason" "handing over to stage 0 because $reason"
+    [[ "$(disk0_cat note)" = "$reason"* ]] || fail "wrong reason in /note: $(disk0_cat note)"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB still points at an OS after handover"
     boot
-    expect "$stage0" "stage 1 could not boot stage 2: the OS on disk 1 has no init" "staying in stage 0" "Reached target multi-user.target"
-    on_disk0 stage0.true && [ -z "$(flag)" ] || fail "the flag is not empty, or gone"
-    reports "stage 0 stays" "stage 1 could not boot stage 2: the OS on disk 1 has no init"
-    echo "PASS: a stage 2 without /usr: stage 1 hands over with the reason, and the machine ends in stage 0, which says why"
+    expect "$stage0" "stage 1 could not start its OS: $reason.*Staying in the memory OS once" "Reached target multi-user.target"
+    ! disk0_has note || fail "the recovery note was not consumed"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 "stage 1 could not start its OS: $reason"
+    refuse "$stage1"
+    echo "PASS: corrupt /usr on disk 1 sends the machine back to the memory OS with a one-time explanation"
     install_in_stage0
     to_stage2
-    echo "PASS: install repairs it"
+    echo "PASS: reinstall after corrupt /usr ends in $os"
     ;;
   8-missing-image)
-    # The CLI refuses both mistakes, so install is a file made by hand.
-    cli instance set "$id" --stage2-image "$registry/nokernel"
-    refuses "no STAGE1_IMAGE in instances/$id/definition.env" instance install "$id"
-    touch "$s3/instances/$id/install"
-    keep_disks
-    predicts stage0-fails
+    own_disk1=instances/$id/disk1/definition.env
+    # The operator refuses both requests. Simulate an install marker written by hand.
+    cli instance set "$id" --disk 1 --stage2-image "$registry/nokernel"
+    refuses "no STAGE1_IMAGE in $own_disk1" instance install "$id" --disk 1 --boot 1
+    mkdir -p "$s3/instances/$id/boot"
+    touch "$s3/instances/$id/boot/disk0" "$s3/instances/$id/disk1/install"
+    sum1=$(sha256sum < "$dir/disk1")
+    check_fields "$(show)" STATE=0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes
     boot
-    stays "install is in S3, but there is no STAGE1_IMAGE in instances/$id/definition.env. Nothing was written"
-    same_disks "install without STAGE1_IMAGE"
-    [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-    echo "PASS: install without STAGE1_IMAGE: nothing is written, the reason is on the console and in the report, it stays in stage 0"
-    cli instance set "$id" --stage1-image "$registry/stage1-ubuntu" --stage2-image "$registry/gone"
-    refuses "the registry does not give the image $registry/gone" instance install "$id"
+    stays "disk 1 cannot be installed: no STAGE1_IMAGE in $own_disk1"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed without STAGE1_IMAGE"
+    empty_boot_areas
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    echo "PASS: a missing STAGE1_IMAGE leaves the OS disk and boot files untouched"
+
+    cli instance set "$id" --disk 1 --stage1-image "$registry/stage1-ubuntu" --stage2-image "$registry/gone"
+    refuses "the registry does not give the image $registry/gone" instance install "$id" --disk 1 --boot 1
+    check_fields "$(show)" STATE=5 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes
     boot
-    stays "looking up $registry/stage1-ubuntu and $registry/gone" "the registry does not give the image $registry/gone" "nothing was written"
-    same_disks "install of an image that does not exist"
-    [ -e "$s3/instances/$id/install" ] || fail "install was deleted"
-    echo "PASS: install of a stage 2 image that does not exist: both disks stay byte-identical, the reason is in the report"
+    stays "looking up $registry/stage1-ubuntu and $registry/gone for disk1" \
+      "the registry does not give the image $registry/gone"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed with a missing image"
+    empty_boot_areas
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    echo "PASS: a missing registry image leaves the OS disk and boot files untouched"
     ;;
   9-killed-write)
     pair local
     install_in_stage0
     pair rocky10
     orders install
-    hands_over "install is in S3"
-    # The registry sends slowly, and the instance is killed in the middle of the stage 1 write.
+    hands_over
+    # The registry sends slowly, and the instance is killed in the middle of the stage 1 write on disk 0.
     touch "$switches/$id/SLOW"
     boot
-    wait_log "writing the stage 1 files of $stage1_image to disk 0"
+    wait_log "writing the stage 1 files of $stage1_image to disk1 on disk 0"
     sleep 15
     kill -KILL "$qemu"
     wait "$qemu" 2>/dev/null || true
     qemu=
     refuse "wrote the stage 1 files"
+    ! disk0_has disk1/image || fail "disk 0 still has the completion marker for disk 1"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB would boot an interrupted install"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
     rm "$switches/$id/SLOW"
     boot
-    wait_log "$stage0"
-    echo "PASS: after the kill in the middle of the stage 1 write, disk 0 still boots stage 0"
-    stop
-    install_in_stage0
+    installs
     to_stage2
-    echo "PASS: the install runs again and ends in $os"
+    echo "PASS: a kill during the stage 1 write leaves install in S3 and no completion marker; the memory OS finishes the install and boots $os"
     ;;
   10-kexec)
     # Stage 1 of Rocky Linux 10 and stage 2 Ubuntu: the kernels differ, so the transition is kexec.
