@@ -170,6 +170,97 @@ async function waitForServer() {
     await dialog.locator('button[value=cancel]').click();
     same(await calls(), [], 'deploy cancel makes no call');
 
+    // Finding 3: while workflow watch polls code 3, Repair then cancel must not stop the watch.
+    const watchPath = '**/api/workflows/' + id + '/watch';
+    let mockCode3 = true;
+    const onWatchCode3 = async route => {
+      if (mockCode3) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 3, output: 'still running\n' }) });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route(watchPath, onWatchCode3);
+    let repairPosts = 0;
+    const countRepair = r => {
+      if (r.method() === 'POST' && r.url().includes('/api/workflows/' + id + '/repair')) repairPosts++;
+    };
+    page.on('request', countRepair);
+    await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
+    await confirmOk();
+    await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
+    const watchAfterCancel = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/watch'));
+    await dialog.locator('button[value=cancel]').click();
+    await watchAfterCancel;
+    same(repairPosts, 1, 'repair cancel sends no second workflow');
+    await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    mockCode3 = false;
+    page.off('request', countRepair);
+    await page.unroute(watchPath, onWatchCode3);
+    await workflowDone();
+    await settled('Holding');
+
+    // Finding 4: a late instance read from the first workflow must not beat a newer workflow watch.
+    await runWorkflow('Resume');
+    const staleSnap = await (await fetch(BASE + 'api/instances/' + id)).json();
+    same(!!staleSnap.HOLD, false, 'stale snapshot is not holding');
+    has(staleSnap.CURRENT_BOOT || '', 'disk1', 'stale snapshot is OS 1');
+    const instPath = '**/api/instances/' + id;
+    let holdStaleGet = false;
+    let releaseStale;
+    const staleGate = new Promise(r => { releaseStale = r; });
+    await page.route(instPath, async route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      if (holdStaleGet) {
+        holdStaleGet = false;
+        await staleGate;
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(staleSnap) });
+        return;
+      }
+      await route.continue();
+    });
+    let watchPoll = 0;
+    let firstWatchFinished = false;
+    let secondWatchPolls = false;
+    const onWatchRace = async route => {
+      if (!firstWatchFinished) {
+        watchPoll++;
+        if (watchPoll < 2) {
+          await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 3, output: 'first pending\n' }) });
+          return;
+        }
+        firstWatchFinished = true;
+        holdStaleGet = true;
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 0, output: 'first done\n' }) });
+        return;
+      }
+      if (secondWatchPolls) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 3, output: 'second pending\n' }) });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route(watchPath, onWatchRace);
+    const staleGetSeen = page.waitForRequest(r => r.method() === 'GET' && r.url().includes('/api/instances/' + id));
+    await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
+    await confirmOk();
+    await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    await staleGetSeen;
+    secondWatchPolls = true;
+    const repair2 = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/workflows/' + id + '/repair') && r.ok());
+    await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
+    await confirmOk();
+    await repair2;
+    await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    releaseStale();
+    same((await wfWatchNote().innerText()).includes('Workflow done.'), false, 'stale refresh does not paint old workflow success');
+    await machinePill('Holding').waitFor({ timeout: 15000 });
+    same(!!(await (await fetch(BASE + 'api/instances/' + id)).json()).HOLD, true, 'second repair still owns the machine');
+    await page.unroute(instPath);
+    await page.unroute(watchPath, onWatchRace);
+    await runWorkflow('Resume');
+
     // Mocked workflow watch code 2 (could not read).
     await page.route('**/api/workflows/' + id + '/watch', route =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 2, output: 's3:ListBucket AccessDenied\n' }) }));
