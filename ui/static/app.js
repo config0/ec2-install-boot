@@ -601,12 +601,6 @@ function stopWorkflowWatch() {
   wfWatching = null;
 }
 
-function endWorkflowWatch(w) {
-  if (wfWatching !== w) return;
-  if (w.timer) clearTimeout(w.timer);
-  wfWatching = null;
-}
-
 function wfWatchAlive(w) {
   return wfWatching === w && generation === w.gen;
 }
@@ -723,15 +717,12 @@ function startWorkflowWatch(page, id) {
       data = await api('GET', 'workflows/' + id + '/watch');
     } catch (e) {
       if (!wfWatchAlive(w)) return;
-      endWorkflowWatch(w);
+      stopWorkflowWatch();
       setWorkflowWatchNote('warn', h('span', { class: 'lines' }, 'Reading workflow watch failed: ' + e.message + '\n'));
       return;
     }
     if (!wfWatchAlive(w)) return;
     if (data.code === 0 || data.code === 1 || data.code === 2) {
-      if (w.timer) clearTimeout(w.timer);
-      w.timer = null;
-      if (!wfWatchAlive(w)) return;
       try {
         await refreshMachinePage(page, id, () => wfWatchAlive(w));
       } catch (e) {
@@ -743,10 +734,9 @@ function startWorkflowWatch(page, id) {
       }
       if (!wfWatchAlive(w)) return;
       paintWorkflowWatch(data);
-      endWorkflowWatch(w);
+      stopWorkflowWatch();
       return;
     }
-    if (!wfWatchAlive(w)) return;
     paintWorkflowWatch(data);
     w.timer = setTimeout(tick, 3000);
   };
@@ -969,8 +959,8 @@ function actThenWatch(page, verb, m) {
     if (verb === 'clear-hold' && !m.HOLD) return;
     const mine = generation;
     const r = await act(verb, [m.INSTANCE_ID], [label(m)], m.EC2_STATE === 'running');
-    if (!r || !r.done || mine !== generation) return;
-    supersedeMachineWatches();
+    if (!r || mine !== generation || (!r.done && wfWatching)) return;
+    if (r.done) supersedeMachineWatches();
     let fresh;
     try {
       fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
