@@ -395,6 +395,7 @@ type operatorView struct {
 	disk1Settings     answer
 	disk2Settings     answer
 	disk2Active       bool
+	disk2Attached     bool
 }
 
 func requestedBoot(m machine) string {
@@ -561,6 +562,7 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 		return operatorView{}, err
 	}
 	v.disk1Settings = m.answer
+	v.disk2Attached = disk2Attached(m.instance)
 	v.disk2Active = disk2Counts(m.instance, m.files)
 	if v.disk2Active {
 		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.instance.group)
@@ -605,6 +607,7 @@ func (v operatorView) operatorFields(detail bool) record {
 		{"REQUESTED_BOOT", v.requestedBoot},
 		{"DISK1", v.disk1},
 		{"DISK2", v.disk2},
+		{"DISK2_ATTACHED", v.disk2Attached},
 		{"HOLD", v.hold},
 		{"DISK1_INSTALL", v.disk1Install},
 		{"DISK2_INSTALL", v.disk2Install},
