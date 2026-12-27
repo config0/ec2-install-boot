@@ -644,35 +644,46 @@ function workflowOkLabel(verb, opts) {
 }
 
 function readWorkflowFields(verb, disk2) {
-  const disk = $('#workflow-disk')?.value ?? '';
-  const definition = $('#workflow-definition')?.value ?? '';
-  const boot = verb === 'deploy' ? ($('#workflow-boot')?.value ?? '') : '';
-  if (verb === 'deploy' && disk !== '1' && disk !== '2') return { err: 'Choose disk 1 or disk 2 first.' };
-  if (verb === 'boot' && !disk) return { err: 'Choose a boot target first.' };
-  if (verb === 'deploy' && disk === '2' && !disk2) return { err: 'Disk 2 is not attached on this machine.' };
-  if (verb === 'boot' && disk === '2' && !disk2) return { err: 'Disk 2 is not attached on this machine.' };
-  return { disk, definition, boot };
+  const opts = {};
+  if (verb === 'deploy' || verb === 'boot') {
+    const disk = $('#workflow-disk')?.value ?? '';
+    if (verb === 'deploy' && disk !== '1' && disk !== '2') return { err: 'Choose disk 1 or disk 2 first.' };
+    if (verb === 'boot' && !disk) return { err: 'Choose a boot target first.' };
+    if (disk === '2' && !disk2) return { err: 'Disk 2 is not attached on this machine.' };
+    opts.disk = disk;
+  }
+  if (verb === 'setup' || verb === 'deploy') {
+    const definition = $('#workflow-definition')?.value ?? '';
+    if (definition) opts.definition = definition;
+  }
+  if (verb === 'deploy') {
+    const boot = $('#workflow-boot')?.value ?? '';
+    if (boot) opts.boot = boot;
+  }
+  return { opts };
 }
 
-function workflowBody(opts, yes) {
+function workflowBody(verb, opts, yes) {
   const body = { yes: !!yes };
-  if (opts.disk) body.disk = opts.disk;
-  if (opts.boot) body.boot = opts.boot;
-  if (opts.definition) body.definition = opts.definition;
+  if (verb === 'boot' || verb === 'deploy') body.disk = opts.disk;
+  if ((verb === 'setup' || verb === 'deploy') && opts.definition) body.definition = opts.definition;
+  if (verb === 'deploy' && opts.boot) body.boot = opts.boot;
   return body;
 }
 
-async function sendWorkflow(verb, id, opts, yes, who) {
+async function sendWorkflow(verb, id, opts, yes, who, mine) {
   try {
-    const r = await api('POST', 'workflows/' + id + '/' + verb, workflowBody(opts, yes));
+    const r = await api('POST', 'workflows/' + id + '/' + verb, workflowBody(verb, opts, yes));
+    if (mine !== generation) return { done: true };
     toast(r.output);
     setWorkflowOut(r.output);
     return { done: true };
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
+    if (mine !== generation) return { done: false };
     if (e.status === 409 && e.needYes && !yes) {
       const go = await ask({ title: `Workflow ${verb} ${who}?`, parts: sentences(e), ok: workflowOkLabel(verb, opts), danger: verb !== 'repair' && verb !== 'resume' });
-      return go ? sendWorkflow(verb, id, opts, true, who) : { done: false };
+      return go ? sendWorkflow(verb, id, opts, true, who, mine) : { done: false };
     }
     setWorkflowOut([e.message, e.output].filter(Boolean).join('\n'));
     await ask({ title: `Workflow ${verb} ${who}`, parts: sentences(e) });
@@ -687,11 +698,19 @@ function workflowWatchNote(code, output) {
   return ['info', h('span', { class: 'lines' }, 'Not finished yet.\n', output || '')];
 }
 
-async function workflowWatchOnce(id) {
-  const data = await api('GET', 'workflows/' + id + '/watch');
+function paintWorkflowWatch(data) {
   const [kind, ...kids] = workflowWatchNote(data.code, data.output);
   setWorkflowWatchNote(kind, ...kids);
   setWorkflowOut(data.output || '');
+}
+
+async function workflowWatchFetch(id) {
+  return await api('GET', 'workflows/' + id + '/watch');
+}
+
+async function workflowWatchOnce(id) {
+  const data = await workflowWatchFetch(id);
+  paintWorkflowWatch(data);
   return data;
 }
 
@@ -705,7 +724,7 @@ function startWorkflowWatch(page, id) {
     if (wfWatching !== w || generation !== w.gen) return;
     let data;
     try {
-      data = await workflowWatchOnce(id);
+      data = await workflowWatchFetch(id);
     } catch (e) {
       if (wfWatching !== w || generation !== w.gen) return;
       stopWorkflowWatch();
@@ -716,27 +735,45 @@ function startWorkflowWatch(page, id) {
     if (data.code === 0 || data.code === 1 || data.code === 2) {
       stopWorkflowWatch();
       if (generation === w.gen) {
-        await refreshMachinePage(page, id);
-        const [kind, ...kids] = workflowWatchNote(data.code, data.output);
-        setWorkflowWatchNote(kind, ...kids);
-        setWorkflowOut(data.output || '');
+        try {
+          await refreshMachinePage(page, id, true);
+        } catch { /* still show the last watch read below */ }
+        if (generation === w.gen) paintWorkflowWatch(data);
       }
       return;
     }
+    paintWorkflowWatch(data);
     w.timer = setTimeout(tick, 3000);
   };
   tick();
 }
 
+function readWorkflowChoices() {
+  return {
+    disk: $('#workflow-disk')?.value ?? '',
+    definition: $('#workflow-definition')?.value ?? '',
+    boot: $('#workflow-boot')?.value ?? '',
+  };
+}
+
+function restoreWorkflowChoices(c) {
+  if (!c) return;
+  const set = (id, v) => { const el = $('#' + id); if (el && v != null && v !== '') el.value = v; };
+  set('workflow-disk', c.disk);
+  set('workflow-definition', c.definition);
+  set('workflow-boot', c.boot);
+}
+
 async function runWorkflow(page, m, verb) {
   return exclusive(async () => {
+    stopWatch();
     const disk2 = disk2Active(m);
     const fields = readWorkflowFields(verb, disk2);
     if (fields.err) {
       toast(fields.err);
       return;
     }
-    const opts = { disk: fields.disk, definition: fields.definition, boot: fields.boot };
+    const opts = fields.opts;
     const who = label(m);
     const id = m.INSTANCE_ID;
     const running = m.EC2_STATE === 'running';
@@ -750,10 +787,10 @@ async function runWorkflow(page, m, verb) {
     });
     if (!go) return;
     const mine = generation;
-    const r = await sendWorkflow(verb, id, opts, false, who);
+    const r = await sendWorkflow(verb, id, opts, false, who, mine);
     if (!r?.done || mine !== generation) return;
     try {
-      await api('GET', 'instances/' + id);
+      await refreshMachinePage(page, id, true);
     } catch (e) {
       if (mine !== generation) return;
       stale = true;
@@ -761,20 +798,20 @@ async function runWorkflow(page, m, verb) {
         h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
       return;
     }
-    if (mine !== generation) return;
-    read();
-    await refreshMachinePage(page, id);
     if (mine === generation) startWorkflowWatch(page, id);
   });
 }
 
 async function runWorkflowAdvice(m) {
   return exclusive(async () => {
+    const mine = generation;
     try {
       const r = await api('GET', 'workflows/' + m.INSTANCE_ID);
+      if (mine !== generation) return;
       setWorkflowOut(r.output);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
+      if (mine !== generation) return;
       setWorkflowOut([e.message, e.output].filter(Boolean).join('\n'));
     }
   });
@@ -783,10 +820,13 @@ async function runWorkflowAdvice(m) {
 async function runWorkflowWatchManual(m) {
   return exclusive(async () => {
     stopWorkflowWatch();
+    stopWatch();
+    const mine = generation;
     try {
       await workflowWatchOnce(m.INSTANCE_ID);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
+      if (mine !== generation) return;
       setWorkflowWatchNote('warn', h('span', { class: 'lines' }, 'Reading workflow watch failed: ' + e.message + '\n', e.output || ''));
     }
   });
@@ -801,7 +841,7 @@ function workflowSection(m, definitions, page, diskOpts) {
     h('option', { value: '' }, 'Use each disk lookup'), definitions.map(n => h('option', { value: n }, n)));
   const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, WORKFLOW_BOOT_OPTS.map(o => h('option', { value: o.value }, o.text)));
   return h('section', { class: 'sec', id: 's-workflows' }, h('h2', {}, 'Workflows'),
-    h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Disk and definition apply to the next setup or deploy.'),
+    h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Setup wipes every attached OS disk. Deploy and boot use the disk selector. Definition applies to setup and deploy only.'),
     h('div', { class: 'stack' },
       h('label', { class: 'field' }, h('span', {}, 'Disk'), diskSel),
       h('label', { class: 'field' }, h('span', {}, 'Definition'), defSel),
@@ -924,12 +964,15 @@ async function machinePage(id) {
   } };
 }
 
-async function refreshMachinePage(page, id) {
+async function refreshMachinePage(page, id, keepWorkflowChoices) {
   const mine = generation;
+  const keep = keepWorkflowChoices && wfWatching?.id === id ? readWorkflowChoices() : null;
   const fresh = await api('GET', 'instances/' + id);
   if (mine !== generation) return;
   read();
+  page._wfKeep = keep;
   paintMachine(page, fresh, watching ? watching.state : null);
+  delete page._wfKeep;
 }
 
 // actThenWatch does an action on the machine and reads it again. An answer that comes after the operator has gone to
@@ -1054,6 +1097,7 @@ function paintMachine(page, m, watchState) {
   menuItems.push(['s-request', 'Request'], ['s-values', 'Disk settings']);
   const menu = sectionMenu(menuItems);
   page.node.replaceChildren(...[top, h('div', { class: 'detail' }, menu, h('div', {}, sections))].flat(Infinity).filter(Boolean));
+  restoreWorkflowChoices(page._wfKeep);
 }
 
 function report(m, state) {
