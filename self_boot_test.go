@@ -7,80 +7,85 @@ import (
 	"testing"
 )
 
-func TestSelfBootInstallCompleteGuards(t *testing.T) {
+func TestSelfBootGuardsAndPlain(t *testing.T) {
+	type finalKey struct {
+		path string
+		want bool
+	}
 	tests := []struct {
-		name    string
-		setup   func(*world)
-		disk    string
-		wantErr string
-		check   func(*testing.T, *world)
+		name        string
+		guarded     bool
+		setup       []string
+		disk        string
+		wantErr     string
+		wantFinal   []finalKey
+		wantNoTouch bool
 	}{
 		{
-			name: "rollback race before writes",
-			setup: func(w *world) {
-				w.write("instances/i-1/boot/disk1", "")
-			},
+			name:    "guarded rollback race before writes",
+			guarded: true,
+			setup:   []string{"instances/i-1/boot/disk1"},
 			disk:    "disk2",
 			wantErr: "install-complete self boot",
-			check: func(t *testing.T, w *world) {
-				w.has("instances/i-1/boot/disk1", true)
-				w.has("instances/i-1/boot/disk2", false)
-				if len(w.Calls()) != 0 {
-					t.Fatalf("guarded self boot must not touch S3 on conflict, got %v", w.Calls())
-				}
+			wantFinal: []finalKey{
+				{"instances/i-1/boot/disk1", true},
+				{"instances/i-1/boot/disk2", false},
+			},
+			wantNoTouch: true,
+		},
+		{
+			name:    "guarded clears disk0",
+			guarded: true,
+			setup:   []string{"instances/i-1/boot/disk0"},
+			disk:    "disk2",
+			wantFinal: []finalKey{
+				{"instances/i-1/boot/disk2", true},
+				{"instances/i-1/boot/disk0", false},
 			},
 		},
 		{
-			name: "disk0",
-			setup: func(w *world) {
-				w.write("instances/i-1/boot/disk0", "")
-			},
-			disk: "disk2",
-			check: func(t *testing.T, w *world) {
-				w.has("instances/i-1/boot/disk2", true)
-				w.has("instances/i-1/boot/disk0", false)
+			name:    "guarded empty boot",
+			guarded: true,
+			setup:   nil,
+			disk:    "disk1",
+			wantFinal: []finalKey{
+				{"instances/i-1/boot/disk1", true},
 			},
 		},
 		{
-			name: "empty boot",
-			setup: func(w *world) {
-			},
-			disk: "disk1",
-			check: func(t *testing.T, w *world) {
-				w.has("instances/i-1/boot/disk1", true)
-			},
-		},
-		{
-			name: "hold",
-			setup: func(w *world) {
-				w.write("instances/i-1/hold", "")
-				w.write("instances/i-1/boot/disk0", "")
-			},
+			name:    "guarded hold",
+			guarded: true,
+			setup:   []string{"instances/i-1/hold", "instances/i-1/boot/disk0"},
 			disk:    "disk1",
 			wantErr: "hold is set",
-			check: func(t *testing.T, w *world) {
-				w.has("instances/i-1/boot/disk0", true)
+			wantFinal: []finalKey{
+				{"instances/i-1/boot/disk0", true},
 			},
 		},
 		{
-			name: "pending install",
-			setup: func(w *world) {
-				w.write("instances/i-1/boot/disk0", "")
-				w.write("instances/i-1/disk2/install", "")
-			},
+			name:    "guarded pending install",
+			guarded: true,
+			setup:   []string{"instances/i-1/boot/disk0", "instances/i-1/disk2/install"},
 			disk:    "disk1",
 			wantErr: "install is still set",
 		},
 		{
-			name: "invalid boot",
-			setup: func(w *world) {
-				w.write("instances/i-1/boot/disk0", "")
-				w.write("instances/i-1/boot/stale", "")
-			},
+			name:    "guarded invalid boot",
+			guarded: true,
+			setup:   []string{"instances/i-1/boot/disk0", "instances/i-1/boot/stale"},
 			disk:    "disk1",
 			wantErr: "install-complete self boot",
-			check: func(t *testing.T, w *world) {
-				w.has("instances/i-1/boot/stale", true)
+			wantFinal: []finalKey{
+				{"instances/i-1/boot/stale", true},
+			},
+		},
+		{
+			name:  "plain clears other boot os",
+			setup: []string{"instances/i-1/boot/disk1", "instances/i-1/boot/disk2"},
+			disk:  "disk2",
+			wantFinal: []finalKey{
+				{"instances/i-1/boot/disk1", false},
+				{"instances/i-1/boot/disk2", true},
 			},
 		},
 	}
@@ -88,28 +93,26 @@ func TestSelfBootInstallCompleteGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld(t)
 			withInstanceRole(t)
-			tc.setup(w)
-			t.Setenv(envSelfBootInstallComplete, "1")
+			for _, k := range tc.setup {
+				w.write(k, "")
+			}
+			if tc.guarded {
+				t.Setenv(envSelfBootInstallComplete, "1")
+			}
+			w.Calls()
 			if tc.wantErr != "" {
 				w.fails("self boot "+tc.disk, tc.wantErr)
 			} else {
 				w.ok("self boot " + tc.disk)
 			}
-			if tc.check != nil {
-				tc.check(t, w)
+			if tc.wantNoTouch && len(w.Calls()) != 0 {
+				t.Fatalf("must not touch S3 on conflict, got %v", w.Calls())
+			}
+			for _, fk := range tc.wantFinal {
+				w.has(fk.path, fk.want)
 			}
 		})
 	}
-}
-
-func TestSelfBootPlainStillClearsOtherBootOS(t *testing.T) {
-	w := newWorld(t)
-	withInstanceRole(t)
-	w.write("instances/i-1/boot/disk1", "")
-	w.write("instances/i-1/boot/disk2", "")
-	w.ok("self boot disk2")
-	w.has("instances/i-1/boot/disk1", false)
-	w.has("instances/i-1/boot/disk2", true)
 }
 
 func TestSelfBootInstallCompleteFreshListSeesNewRollback(t *testing.T) {
@@ -133,26 +136,40 @@ func TestSelfBootInstallCompleteFreshListSeesNewRollback(t *testing.T) {
 	w.has("instances/i-1/boot/disk2", false)
 }
 
-func TestSelfBootInstallCompleteSecondListDoesNotDeleteRollback(t *testing.T) {
-	w := newWorld(t)
-	withInstanceRole(t)
-	w.write("instances/i-1/boot/disk0", "")
-	listed := 0
-	w.Fail = func(call string) (int, string) {
-		if call == "s3:ListBucket" {
-			listed++
-			if listed == 2 {
-				w.write("instances/i-1/boot/disk1", "")
-			}
-		}
-		return 0, ""
+func TestSelfBootInstallCompleteReadbackRace(t *testing.T) {
+	tests := []struct {
+		name       string
+		inject     string
+		mustDelete string
+	}{
+		{name: "other os marker", inject: "instances/i-1/boot/disk1", mustDelete: "instances/i-1/boot/disk1"},
+		{name: "boot disk0 cancel", inject: "instances/i-1/boot/disk0", mustDelete: ""},
 	}
-	t.Setenv(envSelfBootInstallComplete, "1")
-	w.fails("self boot disk2", "readback")
-	w.has("instances/i-1/boot/disk1", true)
-	w.has("instances/i-1/boot/disk2", false)
-	if slices.Contains(w.Calls(), "s3:DeleteObject instances/i-1/boot/disk1") {
-		t.Fatal("guarded self boot must not delete a competing OS marker")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			withInstanceRole(t)
+			w.write("instances/i-1/boot/disk0", "")
+			listed := 0
+			w.Fail = func(call string) (int, string) {
+				if call == "s3:ListBucket" {
+					listed++
+					if listed == 2 {
+						w.write(tc.inject, "")
+					}
+				}
+				return 0, ""
+			}
+			t.Setenv(envSelfBootInstallComplete, "1")
+			w.fails("self boot disk2", "readback")
+			w.has("instances/i-1/boot/disk2", false)
+			if tc.mustDelete != "" && slices.Contains(w.Calls(), "s3:DeleteObject "+tc.mustDelete) {
+				t.Fatalf("must not delete %s", tc.mustDelete)
+			}
+			if listed < 2 {
+				t.Fatalf("expected readback list, listed %d", listed)
+			}
+		})
 	}
 }
 
