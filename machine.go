@@ -77,6 +77,7 @@ type machine struct {
 	answer
 	definition string // the definition it uses. Empty: its own file is broken
 	report     report
+	status     status // instances/<id>/status when it is listed
 }
 
 // machineOf reads what the bucket says about one instance. Settings come from disk 1.
@@ -104,6 +105,13 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 			return m, err
 		}
 		m.report = parseReport(data)
+	}
+	if _, ok := files["status"]; ok {
+		data, _, err := a.get(ctx, instanceFile(id, "status"))
+		if err != nil {
+			return m, err
+		}
+		m.status = parseStatus(data)
 	}
 	var err error
 	if m.answer, err = a.lookupKeys(ctx, own, i.group); err != nil {

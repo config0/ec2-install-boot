@@ -19,6 +19,14 @@ func TestParseStatus(t *testing.T) {
 	if s.boot != "disk0" || s.disk1 != "" || s.disk2 != "" || len(s.lines) != 1 || s.lines[0] != "why" {
 		t.Fatalf("empty images: %+v", s)
 	}
+	mismatch := at + " c runs\nBOOT=disk1\nDISK1=\nDISK2=\n"
+	if s := parseStatus([]byte(mismatch)); s.word != "" {
+		t.Errorf("runs with BOOT=disk1: %+v", s)
+	}
+	badTime := "not-a-time c stays\nBOOT=disk0\nDISK1=\nDISK2=\n"
+	if s := parseStatus([]byte(badTime)); s.word != "" {
+		t.Errorf("bad timestamp: %+v", s)
+	}
 	for _, bad := range []string{
 		"", "\n", "t c left\nBOOT=disk0\nDISK1=\nDISK2=\n", // left is for report, not status
 		at + " c runs\nBOOT=disk0\nDISK1=\n",

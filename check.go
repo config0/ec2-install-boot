@@ -5,10 +5,89 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 )
+
+const e4NoStatusWarn = "status is missing or not valid, so the utility cannot tell which disks have an OS"
+
+// evaluateOperator classifies the files of one machine (section 2) and reports E4–E6. It uses
+// machine.files as the only source of request files. hold keeps state 1 even when errors are
+// reported. Invalid unheld requests are never returned as a valid state.
+func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, errs, warns []string, err error) {
+	names := slices.Sorted(maps.Keys(m.files))
+	state, errs, warns = classifyRequest(names)
+	hold := m.hold
+	statusOK := m.status.word != ""
+
+	install := func(disk int) bool {
+		_, ok := m.files[fmt.Sprintf("disk%d/install", disk)]
+		return ok
+	}
+	diskHasOS := func(disk int) bool {
+		switch disk {
+		case 1:
+			return m.status.disk1 != ""
+		case 2:
+			return m.status.disk2 != ""
+		default:
+			return false
+		}
+	}
+	checkBootDisk := func(disk int, via string) {
+		if disk == 0 || install(disk) {
+			return
+		}
+		if statusOK {
+			if !diskHasOS(disk) {
+				errs = append(errs, fmt.Sprintf("%s asks for disk %d, which has no installed OS", via, disk))
+			}
+			return
+		}
+		if !slices.Contains(warns, e4NoStatusWarn) {
+			warns = append(warns, e4NoStatusWarn)
+		}
+	}
+
+	for _, name := range names {
+		switch name {
+		case bootDisk1:
+			checkBootDisk(1, bootDisk1)
+		case bootDisk2:
+			checkBootDisk(2, bootDisk2)
+		case "disk1/nextboot":
+			checkBootDisk(1, "disk1/nextboot")
+		case "disk2/nextboot":
+			checkBootDisk(2, "disk2/nextboot")
+		}
+	}
+
+	for disk := 1; disk <= 2; disk++ {
+		if !install(disk) {
+			continue
+		}
+		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		errs = append(errs, ans.mistakes()...)
+	}
+
+	if m.known && !disk2Attached(m.instance) && disk2Requested(names) {
+		errs = append(errs, "disk 2 is used but EC2 shows no volume at /dev/sdc or /dev/xvdc")
+	}
+
+	if len(errs) > 0 && !hold {
+		state = 0
+	}
+	return state, errs, warns, nil
+}
+
+func disk2Requested(names []string) bool {
+	return slices.Contains(names, bootDisk2) || slices.Contains(names, "disk2/install") || slices.Contains(names, "disk2/nextboot")
+}
 
 // finding is one line of check. An error keeps an instance from booting or installing as asked.
 type finding struct {

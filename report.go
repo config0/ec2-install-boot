@@ -113,6 +113,9 @@ func parseStatus(data []byte) status {
 	if len(first) != 3 || first[2] != runs && first[2] != stays && first[2] != starts {
 		return status{}
 	}
+	if _, err := time.Parse(time.RFC3339, first[0]); err != nil {
+		return status{}
+	}
 	s := status{word: first[2], time: first[0], commit: first[1]}
 	at := 1
 	for _, key := range []string{"BOOT", "DISK1", "DISK2"} {
@@ -134,6 +137,9 @@ func parseStatus(data []byte) status {
 		at++
 	}
 	if s.boot != "disk0" && s.boot != "disk1" && s.boot != "disk2" {
+		return status{}
+	}
+	if !bootWordConsistent(s.word, s.boot) {
 		return status{}
 	}
 	s.lines = lines[at:]
