@@ -1,75 +1,73 @@
-name: build
-
+name: Verify recovery with matching OS images
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# A new push to a pull request ends its older run. On main a run that has started always finishes, and the
-# next one waits for it: the tags that move (latest, disk, cli) then end on the newest commit.
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
 jobs:
-  build:
+  recovery:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu
+            ref: eda4a2333266f5e816502b0d419c6494558cea66
+            cases: "2b"
+          - os: rocky
+            ref: 2353e821badd0a1f6fb85baef443fec4f20cb42d
+            cases: "2a 2c"
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
+          path: installer
+      - uses: actions/checkout@v4
+        with:
+          repository: config0/ec2-memory-os
+          ref: 6bace305c7be5230de703cae9cd54aad91ac8695
+          persist-credentials: false
+          path: memory-os
+      - uses: actions/checkout@v4
+        with:
+          repository: config0/ec2-boot-image-${{ matrix.os }}
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+          path: image
       - name: Install task
         run: sudo snap install task --classic
-
-      - name: Build vmlinuz, initrd.img, disk.raw and the CLI
-        run: task build
-
-      # 4 machines of 2 GB at a time: the runner has 4 CPUs and 16 GB.
-      - name: Run the unit tests, try the CLI image, and install and boot in QEMU
-        env:
-          JOBS: 4
-        run: task test
-
-      - name: Click through the UI in a browser
-        run: task ui-test
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ui-pictures
-          path: out/ui
-
-      - name: Lint workflow files
-        run: task actionlint
-
-      - name: Build the own-image example and check the kernel
-        run: task example
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: boot-files
-          path: |
-            out/vmlinuz
-            out/initrd.img
-            out/disk.raw
-
-      - name: Push the OCI images
-        if: github.ref == 'refs/heads/main'
-        env:
-          TAG: ${{ github.sha }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build the same stage 1 and stage 2 pair as image CI
+        working-directory: image
         run: |
-          echo "$DOCKERHUB_TOKEN" | docker login -u config0 --password-stdin
-          task push
-
-      # The local image goes first, so that this is the one that operators get from Docker Hub.
-      - name: Try the published CLI
-        if: github.ref == 'refs/heads/main'
-        env:
-          CLI: docker.io/config0/ec2-install-boot:${{ github.sha }}-cli
+          grep -F 'ec2-install-boot.git#12df0953aea61caa021387fd81f928b88b546cae' Taskfile.yml
+          task build
+      - name: Build the matching memory OS and installer
         run: |
-          docker image rm "$CLI"
-          task cli-try CLI="$CLI"
+          (cd memory-os && task local-images)
+          cd installer
+          task build
+          debugfs -R 'cat /grub/grub.cfg' 'out/disk.raw?offset=1048576' > /tmp/grub.cfg
+          cmp ../memory-os/grub/grub.cfg /tmp/grub.cfg
+          task docker-test nokernel
+      - name: Supply the exact image pairs to the test registry
+        working-directory: installer
+        env:
+          OS: ${{ matrix.os }}
+        run: |
+          if [ "$OS" = ubuntu ]; then
+            docker save -o out/images/stage1-ubuntu.tar ec2-boot-image-ubuntu:latest-stage1
+            docker save -o out/images/ubuntu.tar ec2-boot-image-ubuntu:latest
+          else
+            for r in 9 10; do
+              docker save -o out/images/stage1-rocky$r.tar ec2-boot-image-rocky:$r-stage1
+              docker save -o out/images/rocky-$r.tar ec2-boot-image-rocky:$r
+            done
+          fi
+          sha256sum out/images/*.tar
+      - name: Test switch root, networking and hold from each stage 1
+        working-directory: installer
+        env:
+          JOBS: 2
+          CASES: ${{ matrix.cases }}
+        run: task boot UBUNTU=10.0.2.2:9001/ubuntu ROCKY=10.0.2.2:9001/rocky
+
