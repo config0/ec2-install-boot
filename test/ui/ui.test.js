@@ -327,7 +327,6 @@ async function waitForServer() {
     ]);
     await page.evaluate(id => { location.hash = '#/machines/' + id; }, DB1);
     await page.locator('main h1', { hasText: 'db-01' }).waitFor();
-    await holdDone;
     same(await page.locator('main h1').first().innerText(), 'db-01', 'the page of the machine that was opened last');
     same(await page.getByRole('button', { name: 'Clear hold' }).count(), 0, 'nothing of the other machine is drawn');
     slow = false;
@@ -428,7 +427,7 @@ async function waitForServer() {
     await page.locator('input[name=TRANSITION][value=kexec]').check();
     await page.getByRole('group', { name: 'Stage 2 scripts' }).locator('input[value="20-ssh-keys.sh"]').check();
     await page.getByRole('button', { name: 'Save the definition' }).click();
-    await page.locator('.note.is-ok', { hasText: 'of each instance that uses it' }).waitFor();
+    await page.locator('.note.is-ok', { hasText: 'Each instance that uses it gets this at the next install.' }).waitFor();
     same(JSON.stringify(puts[0]), JSON.stringify({ keys: { TRANSITION: 'kexec', STAGE2_SCRIPTS: '10-hostname.sh,20-ssh-keys.sh,30-agent.sh' } }), 'a save sends only the keys that changed');
     const second = await context.newPage();
     watch(second, 'second page');
@@ -459,9 +458,12 @@ async function waitForServer() {
     await page.fill('#dn', 'staging');
     await page.fill('#f-STAGE1_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10-stage1');
     await page.fill('#f-STAGE2_IMAGE', 'docker.io/config0/ec2-boot-image-rocky:10-stage2');
+    await page.fill('#f-KERNEL_OPTIONS', 'quiet');
     await page.getByRole('group', { name: 'Stage 2 scripts' }).locator('input[value="30-agent.sh"]').check();
     await page.getByRole('button', { name: 'Create the definition' }).click();
     await page.locator('main h1', { hasText: 'staging' }).waitFor();
+    await page.locator('#f-KERNEL_OPTIONS').waitFor();
+    same(await page.inputValue('#f-KERNEL_OPTIONS'), 'quiet', 'staging kernel options');
     await page.locator('#nav a[data-page=definitions] .num', { hasText: '4' }).waitFor();
     await page.getByRole('button', { name: 'Delete staging' }).click();
     await dialog.getByRole('button', { name: 'Delete staging' }).click();
@@ -490,7 +492,7 @@ async function waitForServer() {
     await page.getByRole('button', { name: 'Save the script' }).click();
     await dialog.getByText('has other content').waitFor();
     await dialog.getByRole('button', { name: 'Replace the script' }).click();
-    await page.locator('.note.is-ok', { hasText: 'Stage 2 gets it only at the next install of a machine' }).waitFor();
+    await page.locator('.note.is-ok', { hasText: 'Stage 2 gets it only at the next install' }).waitFor();
     await page.fill('#script-body', '#!/bin/bash\necho again\n');
     await page.getByRole('button', { name: 'Save the script' }).click();
     await dialog.getByRole('button', { name: 'Replace the script' }).click();
