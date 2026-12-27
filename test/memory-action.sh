@@ -15,7 +15,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 disk0=$tmp/disk0
 work=$tmp/work
-mkdir "$work"
+root=$tmp/target
+mkdir "$work" "$root"
 pass=0
 failures=0
 say() { echo "say: $*" >> "$work/log"; }
@@ -31,6 +32,7 @@ ec2-install-boot() {
   [[ $1 = self && $2 = status ]] || die "unexpected command $*"
   shift 2
   status_calls+=("$*")
+  printf '%s\n' "$*" >> "$work/status-calls"
   if [ "$1" = stays ]; then
     tail -n 1 "$work/log" > "$work/reason"
   fi
@@ -72,12 +74,23 @@ reset_run() {
   rm -rf "${disk0:?}"/*
   mkdir -p "$disk0"
   : > "$work/log"
-  rm -f "$work/runs-published"
+  rm -f "$work/runs-published" "$work/runs-retry-published" "$work/status-calls"
   base_state
 }
 
 preflight_installs() { steps+=check; }
 run_installs() { steps+=install; }
+
+# exit75: leave through on_exit as boot.sh does after a registry or S3 retry.
+exit75() {
+  (
+    trap 'on_exit' EXIT
+    exit 75
+  ) || [ $? = 75 ]
+}
+
+retry_status_calls() { wc -l < "$work/status-calls"; }
+retry_last_status() { tail -n 1 "$work/status-calls"; }
 
 # Include the caller's final status write for successful stays.
 act() {
@@ -205,6 +218,42 @@ patch_state DISK1_INSTALL yes
 : >"$work/runs-published"
 act
 expect_rc retry_still_preflights 0 test "$steps" = checkinstall
+
+reset_run
+fill_complete disk1 one
+memory_mount_disk0
+memory_status runs
+: >"$work/status-calls"
+exit75
+expect_rc retry_publishes_runs_once 0 test "$(retry_status_calls)" = 1
+expect_rc retry_publishes_runs_word 0 test "$(retry_last_status)" = 'runs disk0 one '
+expect_rc retry_flag 0 test -f "$work/runs-published"
+expect_rc retry_retry_flag 0 test -f "$work/runs-retry-published"
+expect_rc retry_skips_stays 1 grep -qx 'stays disk0' "$work/status-calls"
+
+reset_run
+fill_complete disk1 one
+memory_mount_disk0
+memory_status runs
+: >"$work/runs-retry-published"
+: >"$work/status-calls"
+exit75
+expect_rc retry_skips_second_publish 0 test "$(retry_status_calls)" = 0
+
+reset_run
+fill_complete disk1 one
+memory_mount_disk0
+memory_status runs
+: >"$work/status-calls"
+status_rc=1
+exit75
+expect_rc retry_retries_after_fail 0 test "$(retry_status_calls)" = 1
+expect_rc retry_no_flag_after_fail 1 test -f "$work/runs-retry-published"
+status_rc=0
+: >"$work/status-calls"
+exit75
+expect_rc retry_flag_after_success 0 test "$(retry_status_calls)" = 1
+expect_rc retry_retry_flag_after_success 0 test -f "$work/runs-retry-published"
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

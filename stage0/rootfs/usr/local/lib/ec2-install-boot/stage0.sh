@@ -14,6 +14,9 @@ on_exit() {
     [ "$rc" = 0 ] || say "FAILED, staying in the memory OS. The reason is above."
     memory_status stays
   fi
+  if [ "$rc" = 75 ] && [ "$memory_disk0_mounted" = yes ] && [ ! -f "$work/runs-retry-published" ]; then
+    boot_status runs disk0 "$work/runs-retry-published"
+  fi
   if [ "$memory_disk0_mounted" = yes ]; then
     umount "$disk0" || say "cannot unmount disk 0"
   fi

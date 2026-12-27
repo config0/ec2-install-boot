@@ -456,7 +456,9 @@ Run `workflow watch` afterward to follow the same request.
 - Stage 2 hangs or never answers SSM after it should be up. Use `workflow repair`, inspect on the memory OS, then
   `workflow deploy` to the bad disk or `workflow boot` to the good one.
 - `STATUS` is `stays` and `STATUS_LOG` says stage 1 could not start the OS. Fix settings or redeploy that disk.
-- `STATUS` is `runs` and the log grows. Registry or S3 may be unreachable. The memory OS retries by itself.
+- `STATUS` is `runs` and `STATUS_LOG` names the first registry or S3 error, such as `connection refused`,
+  after the memory OS retries once. Further retries do not refresh status. Registry or S3 may stay unreachable.
+  The memory OS retries by itself until they answer.
 - S3 has a mistake (`STATE` is `0` or `ERRORS` is non empty). Fix or delete the bad objects. `ec2-install-boot check`
   scans the bucket and names broken requests on live instances.
 - Many machines stuck in the memory OS after you changed a definition or script. Run `check`.
