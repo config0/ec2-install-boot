@@ -394,6 +394,12 @@ keep_disks() { sum0=$(sha256sum < "$dir/disk0") sum1=$(sha256sum < "$dir/disk1")
 same_disks() {
   [ "$(sha256sum < "$dir/disk0")" = "$sum0" ] && [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "a disk changed: $1"
 }
+# keep_install_disks / unchanged_install_disks: disk 0 may change when stage 0 mounts it; disk 1 and empty boot areas must not.
+keep_install_disks() { sum1=$(sha256sum < "$dir/disk1"); }
+unchanged_install_disks() {
+  [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed: $1"
+  empty_boot_areas
+}
 
 # The product image stays as it is. Only the test's copy of the GRUB file points at the fakes.
 cp --sparse=always /out/disk.raw "$dir/disk0"
@@ -649,12 +655,11 @@ case $1 in
     refuses "no STAGE1_IMAGE in $own_disk1" instance install "$id" --disk 1 --boot 1
     mkdir -p "$s3/instances/$id/boot"
     touch "$s3/instances/$id/boot/disk0" "$s3/instances/$id/disk1/install"
-    sum1=$(sha256sum < "$dir/disk1")
+    keep_install_disks
     check_fields "$(show)" STATE=0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes
     boot
     stays "disk 1 cannot be installed: no STAGE1_IMAGE in $own_disk1"
-    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed without STAGE1_IMAGE"
-    empty_boot_areas
+    unchanged_install_disks "missing STAGE1_IMAGE"
     [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
     echo "PASS: a missing STAGE1_IMAGE leaves the OS disk and boot files untouched"
 
@@ -664,8 +669,7 @@ case $1 in
     boot
     stays "looking up $registry/stage1-ubuntu and $registry/gone for disk1" \
       "the registry does not give the image $registry/gone"
-    [ "$(sha256sum < "$dir/disk1")" = "$sum1" ] || fail "disk 1 changed with a missing image"
-    empty_boot_areas
+    unchanged_install_disks "missing image"
     [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
     echo "PASS: a missing registry image leaves the OS disk and boot files untouched"
     ;;
@@ -777,7 +781,7 @@ case $1 in
     echo "PASS: free -m in stage 2 after the switch root, on 2048 MB of RAM: $(probe free). Stage 1 is gone from RAM"
     ;;
   13-scripts)
-    # Nothing in this case may write to a disk. install is pending all the time.
+    # Keep the OS and its boot files untouched, with the install still pending.
     first=10-first-$n.sh install=50-install-$n.sh last=90-last-$n.sh two=20-stage2-$n.sh
     script "$first" true
     script "$install" "$built_in"
@@ -793,54 +797,64 @@ case $1 in
     same_disks "hold with STAGE0_SCRIPTS"
     cli instance clear-hold "$id" --yes
     echo "PASS: hold wins over STAGE0_SCRIPTS: no script runs, and both disks stay byte-identical"
-    # The CLI refuses to delete a script that is named, so it is gone by hand.
-    rm "$s3/scripts/$two"
-    predicts scripts
-    boot
-    stays "SCRIPT $first runs as root" "running scripts/$install" "looking up" "scripts/$two does not exist" "nothing was written" \
-      "scripts/$install ended with status 1"
-    refuse "SCRIPT $last"
-    same_disks "one of STAGE2_SCRIPTS is missing"
-    echo "PASS: one of STAGE2_SCRIPTS is missing: the install stops before the first write. The script that called it has failed, the one after it does not run, and the report names it"
-    rm "$s3/scripts/$last"
-    predicts stage0-fails
-    boot
-    stays "scripts/$last does not exist"
-    refuse SCRIPT
-    same_disks "one of STAGE0_SCRIPTS is missing"
-    echo "PASS: one of STAGE0_SCRIPTS is missing: stage 0 stays before the first script runs, and both disks stay byte-identical"
+    # The CLI refuses to delete a referenced script. Simulate each missing object
+    # separately. The memory OS must reject it before lookup or script execution.
+    for missing_script in "$two" "$last"; do
+      rm "$s3/scripts/$missing_script"
+      shown=$(show)
+      check_fields "$shown" STATE=0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes NEXTBOOT=disk1
+      grep -Fq "scripts/$missing_script does not exist" <<< "$shown" ||
+        fail "instance show did not identify the missing script: $shown"
+      boot
+      stays "disk 1 cannot be installed: .*scripts/$missing_script does not exist"
+      refuse "looking up"
+      refuse "running scripts/"
+      refuse "SCRIPT .* runs as root"
+      unchanged_install_disks "missing $missing_script"
+      [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+      script "$missing_script" true
+      predicts install
+      echo "PASS: missing $missing_script stops installation before any script runs or OS files change"
+    done
     # systemd mostly ends boot.sh before it can look if the script rebooted the machine.
     script "$first" "systemctl reboot"
     cli instance set "$id" --stage0-scripts "$first,$install"
     boot
-    rebooted "$stage0" "SCRIPT $first runs as root"
-    refuse "SCRIPT $install"
-    same_disks "a script rebooted the machine"
+    rebooted "$stage0" "running scripts/$first for disk1" "SCRIPT $first runs as root"
+    refuse "running scripts/$install"
+    unchanged_install_disks "a script rebooted the machine"
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted after a script reboot"
     echo "PASS: a stage 0 script that reboots the machine: no script runs after it, and nothing is written"
     script "$first" true
     cli instance set "$id" --stage0-scripts "$first"
     boot
-    expect "$stage0" "SCRIPT $first runs as root" "the scripts are done: staying in stage 0" "Reached target multi-user.target"
-    refuse "looking up"
-    same_disks "no script called the built-in flow"
-    reports "stage 0 stays" "SCRIPT $first runs as root" "the scripts are done: staying in stage 0"
-    echo "PASS: no script calls the built-in flow: nothing is installed, stage 0 stays, and the report says that the scripts are done"
+    marker="install on disk1 did not finish: the completion marker is missing"
+    expect "$stage0" "looking up $stage1_image and $stage2_image for disk1" "running scripts/$first for disk1" \
+      "SCRIPT $first runs as root" "$marker" "FAILED, staying in the memory OS" "Reached target multi-user.target"
+    refuse "writing the stage 1 files"
+    unchanged_install_disks "no script called the built-in flow"
+    [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "SCRIPT $first runs as root" "$marker"
+    echo "PASS: no script calls the built-in flow: nothing is installed, install stays in S3, and status names the missing completion marker"
     ;;
   19-scripts-install)
     # The lists are not in the order in which the scripts run.
     first=10-first-$n.sh install=50-install-$n.sh last=90-last-$n.sh one=10-stage2-$n.sh two=20-stage2-$n.sh
-    script "$install" "$built_in"
+    script "$install" "echo EIB_DISK=\$EIB_DISK
+$built_in"
     for s in "$first" "$last" "$one" "$two"; do script "$s" true; done
     pair local
     cli instance set "$id" --stage0-scripts "$last,$install,$first" --stage2-scripts "$two,$one"
     orders install
-    predicts scripts
+    predicts install
     boot
     installs
-    in_order "SCRIPT $first runs as root" "SCRIPT $install runs as root" "looking up" "installed $stage2_image" "SCRIPT $last runs as root" \
-      "both stages are installed: rebooting into stage 1" || fail "the log has no '$missing' after the patterns before it"
+    in_order "looking up $stage1_image and $stage2_image for disk1" "running scripts/$first for disk1" "SCRIPT $first runs as root" \
+      "running scripts/$install for disk1" "SCRIPT $install runs as root" "EIB_DISK=1" "installed $stage2_image" \
+      "running scripts/$last for disk1" "SCRIPT $last runs as root" "rebooting into stage 1 of disk1" ||
+      fail "the log has no '$missing' after the patterns before it"
     [ "$(clean | grep -ac 'SCRIPT .* runs as')" = 3 ] || fail "each of the three scripts must run once"
-    echo "PASS: STAGE0_SCRIPTS run once, as root, sorted by name. One calls the built-in flow, which installs, and the reboot comes after the last one"
+    echo "PASS: STAGE0_SCRIPTS run once, as root, sorted by name. Lookup is before the scripts. One calls the built-in flow with EIB_DISK=1, which installs, and the reboot comes after the last one"
     # The image nokernel has an older file in this directory.
     files=$(debugfs -R 'ls -l /etc/ec2-install-boot/stage2.d' "$dir/disk1" 2> /dev/null | awk '$2 ~ /^100/ {print $2, $4, $NF}' | sort)
     [ "$files" = "100755 0 $one"$'\n'"100755 0 $two" ] || fail "stage2.d on disk 1 has: $files"
