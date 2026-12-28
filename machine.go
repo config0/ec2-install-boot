@@ -94,9 +94,10 @@ func present(all ...string) []string {
 type machine struct {
 	id string
 	instance
-	known bool                 // EC2 knows the instance
-	files map[string]time.Time // the files in instances/<id>/, and when each was written
-	hold  bool
+	known       bool                 // EC2 knows the instance
+	files       map[string]time.Time // the files in instances/<id>/, and when each was written
+	hold        bool
+	holdVersion object // from the initial listing for conditional operator writes
 	answer
 	definition string // the definition it uses. Empty: its own file is broken
 	status     status // instances/<id>/status when it is listed
@@ -270,9 +271,15 @@ func (a *account) look(ctx context.Context, ids []string) ([]machine, error) {
 		if err != nil {
 			return nil, err
 		}
+		m.holdVersion = listedHold(entries, id)
 		machines = append(machines, m)
 	}
 	return machines, nil
+}
+
+func listedHold(entries []entry, id string) object {
+	e, found := entryForKey(entries, instanceFile(id, "hold"))
+	return object{found: found, etag: e.etag}
 }
 
 // folders sorts a listing of instances/ by instance.

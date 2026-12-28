@@ -28,7 +28,8 @@ func verifiedWorkflowRequestTime(m machine, req operatorRequest, repair bool) (t
 // writeWorkflowHoldVerify writes or refreshes hold and checks it with a fresh list. Broken settings under hold
 // are reported but do not fail the write.
 func (c *call) writeWorkflowHoldVerify(ctx context.Context, m machine) (time.Time, error) {
-	if err := c.put(ctx, instanceFile(m.id, "hold"), nil, nil); err != nil {
+	token, err := c.writeHold(ctx, m.id, "hold", m.holdVersion)
+	if err != nil {
 		return time.Time{}, err
 	}
 	fresh := c.fresh()
@@ -53,7 +54,7 @@ func (c *call) writeWorkflowHoldVerify(ctx context.Context, m machine) (time.Tim
 	} else {
 		c.say("%s: warning: could not check hold after write: %v", m.label(), err)
 	}
-	return when, nil
+	return when, c.verifyWrittenHold(ctx, m.id, token)
 }
 
 // executeWorkflowPlan writes one planned workflow for one machine, verifies S3, and reboots through EC2 once.
@@ -73,6 +74,14 @@ func (c *call) executeWorkflowPlan(ctx context.Context, m machine, plan workflow
 	if why := c.blind(m); why != "" {
 		return zero, errors.New(why)
 	}
+	// Repair skips the settings snapshot. Read only hold before checking reboot permission.
+	if plan.Repair && m.files == nil {
+		old, err := c.readHold(ctx, m.id)
+		if err != nil {
+			return zero, err
+		}
+		m.holdVersion = old
+	}
 	if err := c.account.reboot(ctx, true, m.id); err != nil {
 		return zero, fmt.Errorf("nothing was written: %w", err)
 	}
@@ -81,6 +90,11 @@ func (c *call) executeWorkflowPlan(ctx context.Context, m machine, plan workflow
 	if plan.Repair {
 		when, err = c.writeWorkflowHoldVerify(ctx, m)
 	} else {
+		if len(prep.writes) != 0 {
+			if err := c.verifyHold(ctx, m.id, m.holdVersion); err != nil {
+				return zero, err
+			}
+		}
 		if err := c.writeWorkflowDefinition(ctx, prep); err != nil {
 			return zero, err
 		}
@@ -95,6 +109,11 @@ func (c *call) executeWorkflowPlan(ctx context.Context, m machine, plan workflow
 	}
 	if err != nil {
 		return zero, err
+	}
+	if !plan.Repair {
+		if err := c.verifyHold(ctx, m.id, object{}); err != nil {
+			return zero, err
+		}
 	}
 	if err := c.account.reboot(ctx, false, m.id); err != nil {
 		return zero, fmt.Errorf("%s: the request is already in S3, but EC2 did not confirm the reboot. Run ec2-install-boot instance show %s before retrying: %w", m.id, m.id, err)
