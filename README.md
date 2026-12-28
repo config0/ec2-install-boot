@@ -225,6 +225,25 @@ with the downloaded scripts, mode 0755. The stage 2 image supplies the service t
   that volume. When the disk of `/data` is missing, the scripts and `multi-user.target` come 90 seconds later. SSM does not wait.
 - A script or a list that you change reaches a machine at its next install of that disk, not at its next boot.
 
+## Standby and instance reuse
+
+The [standby design](docs/standby-membership-design.md) is planned. The released Go utility
+does not manage standby membership yet.
+
+Under the proposed convention, the Go utility creates one empty `used/<instance-id>` marker
+when it first claims a machine for a role. It never removes the marker, even after retirement.
+The marker blocks a second assignment. Normal reboots, upgrades and rollbacks keep the same role.
+
+**To change roles, replace the EC2 instance.** Reuse the Terraform configuration and check
+that the [plan shows a replacement](https://developer.hashicorp.com/terraform/cli/commands/plan).
+EC2 gives the replacement a new instance ID. Leave the old ID in `used/`.
+To keep a fixed IP, explicitly plan the transfer of an Elastic IP or a reusable private
+address. EC2 releases an [automatically assigned public IPv4 address](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-instance-addressing.html) on termination.
+
+**Reusing the same instance ID is discouraged.** Only an operator can deliberately remove
+the marker directly in S3 after [isolating and cleaning the machine](docs/standby-membership-design.md#manual-reuse).
+Removal erases the only record of prior use. It does nothing to disks, credentials or membership.
+
 ## Use your own tool
 
 To inspect a request and the latest status with the AWS CLI, set `B` to the bucket name and `ID`

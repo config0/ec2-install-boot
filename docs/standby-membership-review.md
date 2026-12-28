@@ -2,13 +2,19 @@
 
 **Verdict.** Keep the five readable membership paths. Block automatic enrollment on an empty
 listing and block reuse until the operator can establish ownership, stop old work and verify
-cleanup. The [proposed lifecycle](standby-membership-design.md) incorporates the recommendations.
-No standby code or tests have shipped.
+cleanup.
+
+**Decision after review.** The [proposed lifecycle](standby-membership-design.md) uses one
+empty `used/<instance-id>` object to record a claim. The Go utility never clears it or
+returns an assigned ID to standby. Replace the EC2 instance to change roles. Operators who
+[manually reset the same ID](standby-membership-design.md#manual-reuse) erase the evidence
+and assume responsibility for cleanup. No standby code or tests have shipped.
 
 Two independent design reviews used the same brief and the same
 [released baseline](https://github.com/config0/ec2-install-boot/tree/40fc181c137e584b87634ec1bcb2bb60b3fe797a).
 Opus 5.6 High and Astra 6.3 High reviewed the convention against the source.
-Neither executed the scenarios. The cases below are acceptance criteria for future implementation.
+Neither executed the scenarios. The outcomes below reflect the subsequent design decision.
+The reviewers have not evaluated the revised design.
 
 ## Findings and disposition
 
@@ -18,30 +24,30 @@ A hand edit can produce that marker without any of the steps that make the claim
 | Priority | Shortest failure | Required outcome |
 |---|---|---|
 | Critical | Delete all assignment objects and reboot with the old pool tag, or point the bucket tag at an empty bucket. | No membership write from either boot stage. No new reservation. Report the missing or mismatched identity. |
-| Critical | Hand edit an assigned machine into an apparently clean standby. | Mismatch with the protected record blocks allocation. If the editor also controls that evidence, report the limit of the trust model. |
-| Critical | Two operators claim the same machine for different roles. Each creates a different S3 key. | One shared conditional claim admits at most one operator. No loser may remove the winner's hold or markers. |
-| Critical | Pause an earlier deploy before it deletes hold. Start release, then allow the delayed delete. | The new hold survives. Reused empty marker contents alone cannot distinguish generations. |
-| Critical | Pause an old installer after its final check. Release, then attempt reassignment while the previous process can still write. | Block reuse until old writers are stopped. Rechecking S3 alone cannot stop disk I/O already started. |
-| Critical | Reinstall disk 1, then boot the previous owner's disk 2, modified disk 0, or a volume labelled PERSISTENT. | No old OS can start and no previous owner's data is mounted. Retire old boot artifacts and isolate all volumes before release. |
+| Critical | Hand edit an assigned machine into an apparently clean standby. | An existing `used/<instance-id>` blocks allocation. An editor who also deletes the use marker can conceal prior use. |
+| Critical | Two operators claim the same machine for different roles. Each creates a different S3 key. | Only one conditional creation of `used/<instance-id>` can win. No loser may remove the winner's hold or markers. |
+| Critical | Pause an earlier deploy before it deletes hold. Set a fresh emergency hold, then allow the delayed delete. | The new hold survives. Reused empty marker contents alone cannot distinguish generations. |
+| Critical | Pause an old installer after its final check. Attempt to assign the same ID while the previous process can still write. | Go refuses reassignment. A manual reset requires stopping old writers first. Rechecking S3 alone cannot stop disk I/O already started. |
+| Critical | Reinstall disk 1, then boot the previous owner's disk 2, modified disk 0, or a volume labelled PERSISTENT. | No old OS can start and no previous owner's data is mounted. Retire old boot artifacts and isolate all volumes before any manual reset. |
 | High | Leave either disk override, prior role credentials, instance profile or network permissions in place. | Reject readiness. Old settings cannot override a new role. A retained address cannot silently retain trust. |
 | High | Read fresh held status and an SSM ping after a failed cleanup. | Treat both as progress signals only. Require independent evidence for clean storage and retired access. |
-| High | Delete a role and recreate the same name with a different ID. | Reject the changed identity, including role-specific reservations. Never follow a reused path silently. |
+| High | Delete a role and recreate the same name with a different ID. | Go must refuse changes to referenced IDs. A direct replacement under the same path can go undetected. |
 | High | Run setup, resume, deploy, boot or clear hold on an invalid membership, including with explicit confirmation. | Stop before any normal mutation. Only the deliberate emergency hold and recovery paths remain available. |
-| High | Forget an instance after querying the wrong AWS account or receiving no EC2 match. | Require verified retirement before deleting membership. Preserve the protected record. |
+| High | Forget an instance after querying the wrong AWS account or receiving no EC2 match. | Require verified retirement before deleting membership. Always retain `used/<instance-id>`. |
 | Medium | Create a folder placeholder ending in a slash beside a valid marker. | Detect the malformed reserved name before filtering ordinary S3 folder objects. Show the offending key. |
 
 ### Where the reviews differed
 
 * Opus proposed writing the destination first so a crash leaves two visible markers.
   Astra proposed removing the source first. Neither order is atomic. Prefer removing the
-  source under a protected operation and hold. A gap is blocked and never triggers enrollment.
+  source under hold after winning the conditional claim. A gap is blocked and never triggers enrollment.
   The normal procedure never intentionally publishes both membership types.
 * Opus proposed putting the ID in the assignment path. Keep the owner's short path and check
   the ID independently. A path alone cannot detect a replaced role. A role reservation
   still grants no active assignment.
-* Opus proposed a unique body on every marker. Prefer keeping membership markers empty
-  and putting fresh operation identities in a protected record. Hold needs its own
-  conditional release. Never rely on matching ETags of identical empty objects.
+* Opus proposed a unique body on every marker. The claim only requires conditional
+  creation of an absent key. Hold still needs separate protection against stale deletes.
+  Never rely on matching ETags of identical empty objects.
 * Astra allowed a global fallback at proven creation. Opus preferred explicit placement.
   Recommend an explicit global tag to prevent an omitted launch setting from widening access.
 * Replacing all boot and OS volumes is the conservative starting point across owners.
@@ -68,7 +74,8 @@ A hand edit can produce that marker without any of the steps that make the claim
    registration, missing membership after enrollment and unreadable evidence. Only a verified
    launch may create membership. On reboot, ignore placement tags even if they conflict.
    A changed bucket or instance identity must fail closed.
-2. For assigned and unassigned marker counts, cross zero, one and two or more. Repeat with
+2. For assigned and unassigned marker counts, cross zero, one and two or more.
+   Test each with the use marker present, absent and unreadable. Repeat with
    malformed paths, lookalike names, a trailing slash, an invalid marker on a later list page,
    a missing role, a reused ID and a partial list failure. A valid second marker never cures
    a bad first one. Check a status-only prefix and an entirely empty prefix.
@@ -82,8 +89,10 @@ A hand edit can produce that marker without any of the steps that make the claim
    Check the boot classification, membership finding and permitted action separately.
    Include missing targets, bad definitions, corrupt status and hold over a bad request.
 5. For each allowed move test a repeated request, narrower, broader and unrelated target,
-   unauthorized destination and attempt to skip release. Reassign to the same role after
-   release with a different ownership generation. Refuse the previous generation's rollback.
+   unauthorized destination and attempt to unassign. Verify ordinary repair and rollback
+   preserve the use marker. An existing assignment never receives a second claim.
+6. Replace the instance while retaining its IP. Verify independent enrollment by the new
+   EC2 ID and retention of the old use marker after retirement and `instance forget`.
 
 ### Interruptions and manual changes
 
@@ -92,14 +101,14 @@ boot the machine again. Repeated reads and reboots must make **zero membership w
 
 | Interruption | Expected safe result |
 |---|---|
-| Before enrollment or after only the registration record | Stay in memory. No guest enrolls itself. Only explicit recovery can complete a pending enrollment. |
-| After a claim, before hold or before rechecking the source | The instance is unavailable to a second operator. No install starts on the new owner's behalf. |
+| Before enrollment | Stay in memory. No guest enrolls itself. Only explicit recovery can complete a pending enrollment. |
+| After creating the use marker under hold, before rechecking the source | The instance is unavailable to a second operator. No install starts on the new owner's behalf. |
 | After removal of the old marker, before creation of the new one | Missing membership is visible as a blocked transition. No tag fallback. |
-| After the new marker, before final verification | Pending operation prevents allocation and OS boot. A plausible marker is insufficient. |
-| During settings lookup, stage 1 download, just before formatting or before deleting hold | Recheck operation identity, membership and request. Stop if superseded. A newer emergency hold survives. |
+| After the new marker, before final verification | Hold prevents OS boot. The use marker blocks any new claim. Inspect the assignment before proceeding. |
+| During settings lookup, stage 1 download, just before formatting or before deleting hold | Recheck the use marker, membership and request. Stop if superseded. A newer emergency hold survives. |
 | After disk 1 succeeds and disk 2 fails, or before final boot selection | Current assignment remains. No automatic standby, no unauthorized rollback and no repeat wipe of a completed disk on cleanup retry. |
-| During release, while any old access or volume remains | Keep the old assignment or a blocked transition. No new pool membership is eligible. |
-| After cleanup and final reservation, before the operation commits | Verify the existing intent and cleanup before making the reservation eligible. No automatic retry into a different pool. |
+| Operator manually removes only `used/<instance-id>` | An existing role without its use marker blocks use. No command or reboot recreates the missing marker automatically. |
+| Operator also replaces the role with a valid pool marker | The listing alone cannot reveal prior use. Document the limit and verify the next successful claim recreates the use marker. |
 
 Test through the CLI, API, UI, bucket check and both Go builds. Check mutation counts, exact
 S3 keys, conditional conflicts, no unexpected reboot and no changes to protected disk contents.

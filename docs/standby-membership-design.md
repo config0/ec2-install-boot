@@ -5,7 +5,7 @@ still uses the group tag and has no standby pool. The decisions below describe t
 behavior. The proposed safeguards and review cases need approval before implementation.
 
 * [First enrollment and later boots](#first-enrollment-and-later-boots)
-* [Permitted moves](#allowed-moves) and [release with the same IP](#release-and-reuse-the-same-instance)
+* [Permitted moves](#allowed-moves) and [replacement with the same IP](#replacement-and-fixed-addresses)
 * [Manual changes](#what-a-manual-edit-can-hide) and [quarantine](#errors-quarantine-and-replacement)
 * [Open decisions](#decisions-still-needed-before-implementation) and [review findings](standby-membership-review.md)
 
@@ -14,7 +14,13 @@ behavior. The proposed safeguards and review cases need approval before implemen
 **Boot never changes membership.** The memory OS and stage 1 may read who owns the machine.
 Neither may create, replace, delete or repair membership on a reboot. This includes a failed
 install, a switch back to disk 1, repair, resume and a return to the memory OS.
-Only an explicit operator release can return an assigned machine to a pool.
+The Go utility has no unassign command. An assigned instance stays with its role.
+
+**One marker records prior use.** The first assignment claims the EC2 ID by creating
+`used/<instance-id>` in S3. The empty object's name is the entire record. It means the ID
+has been claimed, even if the install fails. The utility never deletes it, including during
+`instance forget`. There is no separate top level `assigned/` index or event history.
+The path inside `instances/<instance-id>/` still identifies the current role or pool.
 
 An operator launches a machine with a ClickHouse reservation, then assigns it to the server role.
 
@@ -26,12 +32,15 @@ EC2 instance i-0abc123
 ├── First enrollment records the reservation in S3
 │   └── instances/i-0abc123/unassigned/data/clickhouse
 ├── An operator assigns the server role
-│   └── instances/i-0abc123/assigned/data/clickhouse/server
+│   ├── Go creates used/i-0abc123 once
+│   └── Go changes membership to instances/i-0abc123/assigned/data/clickhouse/server
 ├── The operator sets hold and reboots for repair
 │   ├── The memory OS still sees the original EC2 pool tag
 │   └── S3 still says assigned/data/clickhouse/server
-└── Only after an operator releases the machine and verifies cleanup
-    └── instances/i-0abc123/unassigned/data/clickhouse
+└── The operator needs a different role
+    ├── Terraform replaces the instance and EC2 gives it a new ID
+    ├── The operator enrolls the new ID separately
+    └── used/i-0abc123 stays in S3
 ```
 
 An assigned machine can be held. An unassigned machine can be unsafe to allocate.
@@ -44,6 +53,7 @@ a disk definition, `hold`, an SSM ping or the age of a status report.
 ```text
 my-bucket/
 ├── scripts/
+├── used/i-005
 ├── teams/data/clickhouse/server/
 │   ├── definition.env
 │   └── role-7b382c.id
@@ -74,10 +84,11 @@ For a synchronized copy, list marker files at any depth. For S3, list the same k
 ```sh
 find instances -type f \( -name unassigned -o -path '*/unassigned/*' -o -path '*/assigned/*' \)
 aws s3 ls s3://my-bucket/instances/ --recursive
+aws s3 ls s3://my-bucket/used/
 ```
 
 Use listings for inspection. Before acting, the Go utility must check the complete instance
-prefix and the referenced role. A filtered listing can hide a conflicting marker. S3 can
+prefix, the exact `used/<instance-id>` key and the referenced role. A filtered listing can hide a conflicting marker. S3 can
 contain both `unassigned` and `unassigned/data`. A local filesystem cannot represent a file
 and a directory at the same path. Always validate the raw S3 keys.
 
@@ -116,18 +127,18 @@ The launch template must enable instance tags in metadata.
 
 | Evidence or launch input | Result |
 |---|---|
-| Existing membership matches the enrollment record | Preserve it exactly. Ignore the original pool and role tags, even if changed. |
-| Existing marker conflicts with the record, or markers are inconsistent | Block use. Report the conflict. Never apply launch defaults. |
+| Existing membership and use marker agree | Preserve it exactly. Ignore the original pool and role tags, even if changed. |
+| Membership conflicts with the use marker or another membership | Block use. Report the conflict. Never apply launch defaults. |
 | Incomplete or denied reads, wrong account, region or bucket | Stop. Report which check failed. Never treat a failed read as absence. |
 | No membership on an ordinary boot or on a machine of unknown origin | Stay in memory for inspection. Never add a marker. |
 | Proven new launch, valid `ec2-install-boot-pool` only | Enroll under hold at the specified reservation. |
-| Proven new launch, valid `ec2-install-boot-role-id` only | Resolve exactly one role. Enroll assigned under hold pending preparation. |
+| Proven new launch, valid `ec2-install-boot-role-id` only | Resolve exactly one role. Claim the ID in `used/` before writing the assignment under hold. |
 | Proven new launch, both placement tags | Refuse enrollment, even if the names appear compatible. |
 | Proven new launch, neither placement tag | Recommend requiring explicit `ec2-install-boot-pool=unassigned` for the global pool. See decisions below. |
 | Present but empty tag, malformed value, missing scope or ambiguous role ID | Refuse enrollment. Never fall back to a broader pool. |
 
 A launch racing ahead of enrollment must remain in memory. A retry of a completed enrollment
-is a read only result. An interrupted enrollment requires reconciliation of the original operation.
+is a read only result. An interrupted enrollment stays blocked for inspection.
 On rollout, inventory existing instances and explicitly adopt each verified owner under hold.
 The existing `ec2-install-boot-group-id` tag and an existing `definition.env` do not establish ownership.
 
@@ -138,14 +149,15 @@ choosing a candidate. A successful list must include every page. Parse paths bef
 of repeated delimiters or dot segments. The current [S3 listing helper](../aws.go) can omit keys
 ending in a slash. Membership checks need the raw listing including those keys.
 
-| Assigned markers | Unassigned markers | Classification at rest |
+| Membership under a live instance | `used/<instance-id>` absent | `used/<instance-id>` present |
 |---|---|---|
-| 0 | 0 | Missing. Stop and investigate unless enrollment is in progress. |
-| 0 | 1 | Reserved. Check scope, history and readiness before offering the machine. |
-| 1 | 0 | Assigned. Verify the exact role and the machine's right to use each disk. |
-| 1 or more | 1 or more | Conflict. Report every key. Neither side wins. |
-| 2 or more | 0 | Multiple owners. Block every assignment and OS start. |
-| 0 | 2 or more | Multiple reservations. Never prefer the most specific one on the same machine. |
+| One unassigned pool | Check scope and readiness before offering the machine. | Block. The ID has already been claimed. |
+| One assigned role | Block. Missing use marker. | Verify role and disk access. Never allocate again. |
+| Neither | Block except during verified initial enrollment. | Block. Never infer a new machine. |
+| Both, multiple owners or multiple reservations | Block. Report every conflicting key. | Block. Report every conflicting key. |
+
+A retired ID can remain in `used/` after its instance folder is gone. The Go utility never
+offers those IDs as standby. A failed read of the use marker is an error, never proof of absence.
 
 Additional checks apply to every row in the table.
 
@@ -201,10 +213,9 @@ discovering a conflict in S3.
 | Verified standby | Matching role | Claim once. Verify the target and install before serving traffic. |
 | Verified standby | Another pool | Explicitly reserve again. Require authority for both scopes. |
 | Assigned | Same assignment | Reboot, repair, resume, deploy or roll back. Keep the marker and its role ID. |
-| Assigned | A named pool | Drain, isolate and release. Verify cleanup first. |
-| Assigned | Different role | Refuse a direct move. Release to an authorized pool, then claim again. |
+| Assigned | A pool or a different role | Refuse. Replace the instance for the new role. |
 | Missing, conflicting or interrupted | Any normal operation | Refuse. Only inspection, emergency hold, controlled recovery or retirement are allowed. |
-| Retired | Any live state | Refuse. Keep the retirement evidence outside ordinary instance cleanup. |
+| Retired | Any live state | Refuse. Leave the old ID in `used/`. |
 
 Never widen a pool implicitly. A broader pool or a different team requires explicit authority
 over the source and destination and a cleanup suitable for the new owner. An unauthorized
@@ -215,11 +226,16 @@ matching request gets no machine. A narrower reservation still requires a delibe
 1. The Go utility verifies the pool, EC2 identity, hold, clean underlying state 2, current
    memory OS, storage and access checks. The operator confirms the exact instance, role,
    disks, definition and expected wipe. An implicit choice must show the resolved target.
-2. The Go utility obtains exclusive ownership of the change and reads everything again.
-   A stale plan stops. If the old owner can still act on this machine, do not proceed.
-3. Under hold, the utility records the intended move, removes the exact old pool marker
-   and writes the assigned marker. Read back the marker and verify the role ID and scope.
-   A crash between writes is an error. The machine stays out of every pool.
+2. The Go utility creates the empty `used/<instance-id>` object with
+   [`If-None-Match: *`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+   Every contender uses the same key, even for different roles or direct assignment at launch.
+   Only the successful creator may proceed. On conflict or uncertain success, stop. Never
+   delete the marker or another operator's hold. A listing alone cannot reserve an ID.
+3. Under hold, the winner rechecks the source and role, removes the exact reservation if
+   present, writes the assigned membership and verifies the result. The marker and membership
+   are [separate S3 writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel).
+   Until they agree, all other callers must block use. A failed claim sequence leaves the ID
+   unavailable. Never retry by removing `used/<instance-id>` automatically.
 4. Prepare a fresh request for a verified clean disk with no next boot. Validate settings
    and the complete request under hold. The memory OS cannot install while held.
 5. Once the assignment is committed, verify the request and remove only the hold belonging
@@ -234,96 +250,61 @@ change ordinary blue and green deployment within a verified assignment. Only dis
 for the current ownership period can be selected, including for rollback. An image name
 alone cannot prove ownership when two applications use the same base image.
 
-### Release and reuse the same instance
+### Replacement and fixed addresses
 
-Keep the old assignment visible until cleanup succeeds. A failed release must never advertise a
-machine for allocation. An operator can reuse a fixed IP without granting the next application
-access to the previous application's data.
+**Replace the EC2 instance to change its role.** Drain the old application and keep the old
+`used/<instance-id>` marker. Reuse the Terraform configuration and review the plan for an
+actual instance replacement. An unchanged apply can leave the existing instance running.
+Terraform supports [planning an explicit replacement with `-replace`](https://developer.hashicorp.com/terraform/cli/commands/plan).
+Enroll the new EC2 instance ID independently with clean storage and the intended access.
 
-```text
-Operator releases i-0abc123 from data/clickhouse/server
-├── Application owner drains traffic, jobs and cluster membership
-├── Go utility reserves the change and verifies the current owner
-├── Go utility requests hold, reboots and checks a fresh return to memory
-├── Operator prevents old processes, requests and credentials from acting again
-├── Operator isolates data and supplies trusted boot and OS volumes
-├── Go utility checks the cleaned machine and retained network identity
-├── Go utility removes the old assignment under hold
-└── Go utility publishes the chosen reservation last and verifies it
-```
+Plan the network change separately. Reassociate a retained [Elastic IP](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html)
+or move a secondary private IPv4 address where supported. If the configuration specifies a
+primary private IPv4 address, verify that it will be available in the same subnet at launch.
+An [automatically assigned public IPv4 address](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-instance-addressing.html)
+returns to AWS on termination. Verify the address, security groups and application before
+routing traffic. Replacing only the root volume keeps the old instance ID and its use marker.
 
-* Identify the instance, network interface and address before release. Keep traffic isolated
-  until the next application passes its checks. Check security groups, IAM profile, secrets,
-  DNS, load balancer membership and any allowlists that trust the old IP. Detach old access
-  and verify it is no longer usable, including outstanding credentials.
-* Remove both disk overrides, outstanding installs, nextboot and OS boot selections under
-  hold after previous writers have stopped. Retain the release evidence. Never use
-  `instance forget` to repurpose a live instance.
-* Account for every volume. Preserve the previous owner's data separately. Detach all old
-  data disks, including `PERSISTENT`. Retire old OS disks and both sets of stage 1 artifacts
-  on disk 0. For a change of trust boundary, require a trusted replacement for disk 0 and
-  clean replacement OS volumes. Do not use the old guest to certify itself. Never erase
-  application data automatically. Verify the new volume identities outside the guest.
-* Keep the machine held through cleanup. Use trusted external preparation for disk work.
-  The [held memory OS](../stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh) skips disk
-  access and [status](../report.go) can retain old image names. A fresh status and an SSM
-  ping support recovery checks. Neither proves that any disk is clean.
-* Confirm the exact destination, the clean boot request and the verified network identity.
-  Write the pool marker only after approval of the cleanup evidence. Complete the protected
-  operation before any allocator can claim the machine. An interrupted release remains blocked.
+### Manual reuse
 
-AWS documents that [root volume replacement](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/replace-root.html)
-preserves the attached interfaces and addresses for supported instances. It leaves other volumes
-attached, so handle them separately. Check eligibility first. Distinguish a private address or
-Elastic IP from an automatically assigned public address when planning a stop or replacement.
-See [EC2 addressing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-instance-addressing.html).
-Preserving an IP is a goal subject to verification. It never overrides a failed safety check.
+**Reusing an EC2 ID is discouraged.** The Go utility provides no reset, release or force
+option. If an operator deliberately keeps the old ID, the operator takes responsibility
+for cleanup and for erasing the only evidence of prior use.
+
+1. Isolate the instance from traffic, stop old jobs and installers, and suspend competing
+   operators and automation. Keep the instance under `hold`. Revoke old credentials,
+   IAM access and network permissions. Verify that no previous writer can still act.
+2. Protect the previous owner's data. Detach old data volumes including `PERSISTENT`.
+   Verify trusted boot media on disk 0 and clean OS volumes for both slots where present.
+   A held memory OS skips disk access. Neither SSM contact nor a fresh status proves cleanup.
+3. Under hold, manually clear the previous role membership, disk overrides, install requests,
+   nextboot markers and OS selections. Verify the bucket and instance ID. Keep the instance
+   isolated while membership is incomplete.
+4. Only after cleanup, remove the exact use marker with the AWS CLI. For example, for
+   instance `i-0abc123` in `my-bucket` run
+
+   ```sh
+   aws s3 rm s3://my-bucket/used/i-0abc123
+   ```
+
+5. Manually establish one valid reservation under hold and verify it before allowing a new
+   assignment. The next successful claim recreates the use marker. Deleting the marker
+   alone neither enrolls the machine nor changes its role.
 
 ### What a manual edit can hide
 
-An operator can delete `assigned/data/clickhouse/server` and write `unassigned`. The final
-listing can be identical to a legitimate release. No classifier given only that listing
-can tell whether the application drained, old access ended or the disks were cleaned.
-
-**Proposed minimum for detecting a bypass.** Keep the readable marker and an independently
-protected S3 record of the authorized change. The marker remains the human view. The Go
-utility must be able to corroborate the marker before trusting it. Do not turn a listing
-of pool markers into a list of machines ready to claim.
-
-* Use one stable, protected record per instance, outside the prefix erased by `forget`.
-  Bind the expected bucket, account, region, instance, exact marker, role ID when applicable,
-  unique ownership generation, operation ID, source, destination, phase and release evidence.
-  Keep the last committed state during a pending move. Preserve prior transitions separately
-  if an audit of the full journey is required. Never infer an authorized move from timestamps.
-* Give enrollment and membership changes to a trusted operator path. The guest and ordinary
-  bucket editors may not alter the protected record or its history. Restrict direct marker
-  changes. If someone can rewrite both the marker and its proof, the guarantee ends there.
-  Even an unchanged final marker cannot reveal an intervening edit reverted between reads.
-* Claim the same protected key for every operation on one instance. Use conditional creation
-  at enrollment and conditional updates on the expected generation thereafter. Include fresh
-  content on every change. Two operators creating different assignment keys do not contend.
-  Changing an empty object to another empty object does not provide a new generation.
-* Every normal writer must honor an in-progress change. Stop the previous workers and verify
-  their access is gone before reuse. A pending change blocks normal starts and installs even
-  if someone deletes hold. Emergency hold always remains possible and invalidates an older
-  plan. Give each hold a fresh token and remove it conditionally. This would change today's
-  empty hold convention. Membership names stay readable and their objects can stay empty.
-* Recheck the protected record and marker before and after mutations and before destructive
-  actions, including inside the installer. Refuse a stale generation even when the same role
-  returns. A fresh emergency hold must survive an older deployment. A timed out operator
-  cannot simply steal a claim. Stop on conflicting results, failed reads or lost acknowledgments.
-* S3 provides [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
-  and [conditional deletes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)
-  for individual keys. [S3 has no atomic update across keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel).
-  A record, hold and membership marker cannot be changed in one transaction. A conditional
-  write alone cannot prevent an earlier worker already past its last check from finishing
-  disk I/O. If the old writer cannot be stopped and verified, do not reuse the machine.
+Replacing a role with a pool marker while `used/<instance-id>` exists is detectable.
+Removing the use marker while the role remains is also detectable. If someone changes both
+consistently, the Go utility cannot distinguish a reset from a fresh reservation. A direct
+change from one valid role path to another can also go undetected. The single marker records
+no previous role, timestamps or sequence of events. Restrict direct S3 writes accordingly.
+Boot stages may read the marker but must never create, repair or delete it.
 
 ### Errors, quarantine and replacement
 
 Flag inconsistencies on the first read that observes them, before selecting an instance or
-writing a request. The utility does not watch S3 between reads. A manual edit to a running
-machine is detected on the next check, command or boot. Neither the CLI nor the UI should
+writing a request. The utility does not watch S3 between reads. A visible inconsistency is reported
+on the next check, command or boot. Neither the CLI nor the UI should
 display the machine as ready while evidence is incomplete.
 
 Example of the proposed diagnostic for `check`, `instance list` and `instance show`
@@ -332,26 +313,24 @@ Example of the proposed diagnostic for `check`, `instance list` and `instance sh
 i-0abc123   ERROR   conflicting membership   BLOCKED
 ├── instances/i-0abc123/assigned/data/clickhouse/server
 ├── instances/i-0abc123/unassigned/data
-├── Last verified owner   data/clickhouse/server
-└── Request hold and verify the last authorized change before recovery
+├── used/i-0abc123
+└── Keep the machine held and verify ownership before recovery
 ```
 
 The check and any refused mutation return a nonzero exit status. A fleet listing keeps
 the affected instance visible. The API exposes the same error and the UI disables unsafe
 actions. Validate the entire requested batch before changing any member.
 
-Quarantine means exclude from every pool and refuse normal assignments, release, boot,
+Quarantine means exclude from every pool and refuse normal assignments, boot,
 installation, resume, clear hold and ordinary reboot. The Go utility reports the instance,
-conflicting paths, expected owner, failed check and recovery action on every read. Writes fail
+conflicting paths, failed check and recovery action on every read. Writes fail
 before mutation. An explicit emergency hold or return to memory remains available. Never let
 `--yes` bypass ownership checks. The CLI, API and UI must present the same decision.
 
 * **Retry the read** when the evidence is temporarily inaccessible. Never convert access
   denied, an incomplete listing or a missing tag service into an empty pool.
-* **Reconcile under hold** when a trusted record identifies the interrupted change and the
-  source, destination and cleanup evidence can be verified. An authorized operator explicitly
-  resumes the recorded step or restores a verified safe state. Never delete a conflicting
-  marker just because it is older. Do not automatically change membership during inspection.
+* **Inspect under hold** after an interrupted claim. Verify the intended role and actual
+  machine independently. Never choose a marker by age or automatically clear `used/`.
 * **Retire or replace** when ownership cannot be established, disk 0 cannot be trusted or
   recovered, previous writers cannot be stopped, or cleanup cannot be verified. Preserve
   evidence. Require positive retirement evidence before removing membership records. An
@@ -363,12 +342,8 @@ before mutation. An explicit emergency hold or return to memory remains availabl
 |---|---|---|
 | Who registers a new ID? | The trusted launch operation writes once. A guest can request inspection but can never enroll itself. Require an explicit pool or role. | Launch tooling must supply placement. An untagged launch waits for an operator. |
 | Can a standby machine keep a preinstalled OS? | Initially allow only verified clean standby. Require fresh trusted boot and OS volumes across trust boundaries. | Slower assignment and additional volumes. A warm standby needs its own ownership and cleanup proof. |
-| How much history must be provable? | Protect the committed change record, retain an independent record of every approved transition, and exclude ordinary editors from both. | Additional S3 writes, IAM separation and a recovery procedure. Unlimited write access to the evidence defeats the guarantee. |
-| How should an interrupted change behave? | Hold, report and require explicit reconciliation. Use a fresh hold token and one operation per instance. | A crashed operator can leave the instance unavailable until inspected. All writers must adopt the protocol. |
-| How are role IDs bound? | Keep the readable path. Bind the immutable ID to the approved assignment and to role-specific reservations in the protected record. | Role moves and renames require a managed change. |
+| How should a new hold survive a delayed writer? | Verify a fresh hold token before removing hold. | All writers would need to adopt the change to today's empty hold convention. |
+| How are role IDs bound? | Keep the readable path and refuse changes to a referenced role ID. | Direct S3 edits that replace a role with the same name can escape detection. |
 | What replaces the group lookup? | Use the verified role definition, with explicit per-disk choices allowed only within the authorized scope. | Decide how to scope reusable definitions and defaults before moving existing machines. |
 
-Before implementation, settle the exact protected record format, permission boundaries and
-recovery permissions. Make the in-progress condition visible by listing an operation marker
-alongside the current membership. Never treat the absence of that visible marker as proof.
 The [review and test plan](standby-membership-review.md) explains the failure cases.
