@@ -307,7 +307,11 @@ func roleDefinitionName(ctx context.Context, s reader, role string) (string, err
 // assigned role, the role's named definition and finally the shared default.
 // Callers verify membership before passing a role. A standalone definition
 // can also be looked up by name without a role.
-func filesOf(ctx context.Context, s reader, ownKey, group string) ([]file, error) {
+func filesOf(ctx context.Context, s reader, ownKey, role string) ([]file, error) {
+	disk := strings.HasPrefix(ownKey, "instances/")
+	if disk && !validRolePath(role) {
+		return nil, mistakef("%s requires a valid assigned role, got %q", ownKey, role)
+	}
 	own, _, err := readFile(ctx, s, ownKey)
 	if err != nil {
 		return nil, err
@@ -331,21 +335,16 @@ func filesOf(ctx context.Context, s reader, ownKey, group string) ([]file, error
 		}
 		return nil
 	}
-	named := own.d["DEFINITION"]
-	if err := add(named, ownKey); err != nil {
+	if err := add(own.d["DEFINITION"], ownKey); err != nil {
 		return nil, err
 	}
-	if strings.Contains(group, "/") {
-		role, err := readRoleSettings(ctx, s, group)
+	if disk {
+		f, err := readRoleSettings(ctx, s, role)
 		if err != nil {
 			return nil, err
 		}
-		files = append(files, role)
-		if err := add(role.d["DEFINITION"], role.key); err != nil {
-			return nil, err
-		}
-	} else if named == "" && group != "default" {
-		if err := add(group, ""); err != nil {
+		files = append(files, f)
+		if err := add(f.d["DEFINITION"], f.key); err != nil {
 			return nil, err
 		}
 	}
@@ -356,8 +355,8 @@ func filesOf(ctx context.Context, s reader, ownKey, group string) ([]file, error
 }
 
 // diskSettings looks up the settings of one OS disk.
-func diskSettings(ctx context.Context, s reader, id, group string, disk int) (map[string]setting, error) {
-	files, err := filesOf(ctx, s, instanceDiskDefinitionFile(id, disk), group)
+func diskSettings(ctx context.Context, s reader, id, role string, disk int) (map[string]setting, error) {
+	files, err := filesOf(ctx, s, instanceDiskDefinitionFile(id, disk), role)
 	if err != nil {
 		return nil, err
 	}

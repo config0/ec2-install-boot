@@ -100,11 +100,12 @@ func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, e
 		}
 	}
 
+	role := m.verifiedRole()
 	for disk := 1; disk <= 2; disk++ {
-		if !install(disk) || m.group == "" {
+		if !install(disk) || role == "" {
 			continue
 		}
-		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), role)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -131,7 +132,7 @@ func (c *call) reportAffectedLiveMachines(ctx context.Context, affected func(*ac
 	}
 	var failed error
 	for _, m := range machines {
-		if !fresh.uses(m) || m.group == "" {
+		if !fresh.uses(m) || m.verifiedRole() == "" {
 			continue
 		}
 		ok, err := affected(fresh, m)
@@ -365,7 +366,8 @@ func check(ctx context.Context, c *call) error {
 				}
 			}
 		}
-		if m.group == "" {
+		role := m.verifiedRole()
+		if role == "" {
 			continue
 		}
 		for _, key := range []string{"disk1/definition.env", "disk2/definition.env"} {
@@ -377,7 +379,7 @@ func check(ctx context.Context, c *call) error {
 		}
 		c.checkAnswer(ctx, object, m.answer, find)
 		if disk2Counts(m.instance, m.files) || disk2Requested(slices.Sorted(maps.Keys(m.files))) {
-			w, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.group)
+			w, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), role)
 			if err != nil {
 				return err
 			}

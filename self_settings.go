@@ -42,7 +42,7 @@ func kernelOptionsDisk(ctx context.Context, s reader, id, role string, disk int)
 // An invalid definition is reported on its disk. An S3 failure stops the read.
 func bootSettingsForRequest(ctx context.Context, s reader, id, role string, req bootRequest) (bootSettings, error) {
 	var out bootSettings
-	if req.hold || req.problem != "" {
+	if req.hold || req.problem != "" || role == "" {
 		return out, nil
 	}
 	for i, target := range []*diskBootSettings{&out.Disk1, &out.Disk2} {

@@ -14,7 +14,8 @@ func testMachineRunning(t *testing.T) machine {
 	t.Helper()
 	return machine{
 		id:       "i-1",
-		instance: instance{group: webRole, state: "running", volumes: []string{"/dev/sdb"}},
+		member:   webAssignment(),
+		instance: instance{state: "running", volumes: []string{"/dev/sdb"}},
 		known:    true,
 		files:    map[string]time.Time{},
 	}

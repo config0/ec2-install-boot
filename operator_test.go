@@ -69,6 +69,10 @@ func TestBucketDeleteIfMatch(t *testing.T) {
 	w.has(key, false)
 }
 
+func webAssignment() membership {
+	return membership{Marker: "assigned/" + webRole, Role: webRole, RoleID: "role-web", Used: true}
+}
+
 func accountFromStore(store fakeS3) *account {
 	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
 	for k, v := range store {
@@ -90,9 +94,9 @@ func TestEvaluateOperatorE4(t *testing.T) {
 	ctx := context.Background()
 	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
 	base := machine{
-		id:       "i-1",
-		instance: instance{group: "web"},
-		known:    true,
+		id:     "i-1",
+		member: webAssignment(),
+		known:  true,
 		files: map[string]time.Time{
 			"boot/disk1": time.Now(),
 		},
@@ -118,12 +122,13 @@ func TestEvaluateOperatorE4(t *testing.T) {
 	}
 
 	a = accountFromStore(fakeS3{
+		roleFile(webRole):                    "DEFINITION=web",
 		"definitions/default/definition.env": "STAGE1_IMAGE=x\nSTAGE2_IMAGE=y\n",
 		"definitions/web/definition.env":     "STAGE2_IMAGE=web\n",
 		"instances/i-1/disk1/definition.env": "",
 	})
 	nextboot := machine{
-		id: "i-1", instance: instance{group: "web"}, known: false,
+		id: "i-1", member: webAssignment(), known: false,
 		files: map[string]time.Time{
 			"boot/disk0":     time.Now(),
 			"disk1/install":  time.Now(),
@@ -147,7 +152,7 @@ func TestEvaluateOperatorE5(t *testing.T) {
 	const own = "instances/i-1/disk1/definition.env"
 	w.write(own, "STAGE2_SCRIPTS=nope\n")
 	m := machine{
-		id: "i-1", instance: instance{group: "web", bucket: fakeaws.Bucket, state: "running"},
+		id: "i-1", member: webAssignment(), instance: instance{bucket: fakeaws.Bucket, state: "running"},
 		known: true,
 		files: map[string]time.Time{
 			"boot/disk0":    time.Now(),
@@ -174,12 +179,13 @@ func TestEvaluateOperatorE5MalformedInstallImage(t *testing.T) {
 	ctx := context.Background()
 	const own = "instances/i-1/disk1/definition.env"
 	a := accountFromStore(fakeS3{
+		roleFile(webRole):                    "DEFINITION=web",
 		"definitions/default/definition.env": "STAGE1_IMAGE=registry.example/one:1\nSTAGE2_IMAGE=registry.example/two:1\n",
 		"definitions/web/definition.env":     "",
 		own:                                  "STAGE2_IMAGE=--help\n",
 	})
 	install := machine{
-		id: "i-1", instance: instance{group: "web"}, known: true,
+		id: "i-1", member: webAssignment(), known: true,
 		files: map[string]time.Time{
 			"boot/disk0":    time.Now(),
 			"disk1/install": time.Now(),
@@ -249,7 +255,7 @@ func TestEvaluateOperatorE5ReadError(t *testing.T) {
 	w.write("instances/i-1/disk1/definition.env", "STAGE2_SCRIPTS=deny\n")
 	w.write("scripts/deny", "#")
 	m := machine{
-		id: "i-1", instance: instance{group: "web", bucket: fakeaws.Bucket, state: "running"},
+		id: "i-1", member: webAssignment(), instance: instance{bucket: fakeaws.Bucket, state: "running"},
 		known: true,
 		files: map[string]time.Time{"disk1/install": time.Now()},
 	}
@@ -263,9 +269,9 @@ func TestEvaluateOperatorE6(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
-	inst := instance{group: "web", state: "running", bucket: fakeaws.Bucket}
+	inst := instance{state: "running", bucket: fakeaws.Bucket}
 	m := machine{
-		id: "i-1", instance: inst, known: true,
+		id: "i-1", instance: inst, member: webAssignment(), known: true,
 		files: map[string]time.Time{"boot/disk2": time.Now()},
 	}
 	_, errs, _, err := a.evaluateOperator(ctx, m)
@@ -293,7 +299,7 @@ func TestEvaluateOperatorE7Hold(t *testing.T) {
 	ctx := context.Background()
 	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
 	m := machine{
-		id: "i-1", instance: instance{group: "web"}, known: true, hold: true,
+		id: "i-1", member: webAssignment(), known: true, hold: true,
 		files: map[string]time.Time{
 			"hold":       time.Now(),
 			"boot/disk1": time.Now(),
@@ -322,7 +328,7 @@ func TestEvaluateOperatorStaleHold(t *testing.T) {
 	ctx := context.Background()
 	a := &account{objects: map[string]object{}, verdicts: map[string]verdict{}}
 	staleHold := machine{
-		id: "i-1", instance: instance{group: "web"}, known: true, hold: true,
+		id: "i-1", member: webAssignment(), known: true, hold: true,
 		files: map[string]time.Time{
 			"boot/disk1": time.Now(),
 			"boot/disk2": time.Now(),
@@ -335,7 +341,7 @@ func TestEvaluateOperatorStaleHold(t *testing.T) {
 	}
 
 	staleNoHold := machine{
-		id: "i-1", instance: instance{group: "web"}, known: true, hold: false,
+		id: "i-1", member: webAssignment(), known: true, hold: false,
 		files: map[string]time.Time{
 			"hold":       time.Now(),
 			"boot/disk1": time.Now(),
@@ -395,6 +401,24 @@ func TestOperatorShowListSync(t *testing.T) {
 	}
 }
 
+func TestBrokenAssignmentCannotSupplySettings(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"] = fakeaws.New("web")
+	w.webTemplate("STAGE2_IMAGE=web:2")
+	w.write("used/i-1", "not empty")
+	w.write(ownDisk2, "DEFINITION=web")
+	w.Fail = func(call string) (int, string) {
+		if strings.HasSuffix(call, "/definition.env") {
+			t.Errorf("read settings despite invalid claim: %s", call)
+		}
+		return 0, ""
+	}
+	r := w.show("i-1")
+	if r["DISK1_DEFINITION"] != nil || r["DISK2_DEFINITION"] != nil || r["DISK1_STAGE2_IMAGE"] != nil || r["DISK2_STAGE2_IMAGE"] != nil {
+		t.Fatalf("invalid claim inherited settings: %v", r)
+	}
+}
+
 func TestMachineOfLoadsStatus(t *testing.T) {
 	ctx := context.Background()
 	w := newWorld(t)
@@ -408,7 +432,7 @@ func TestMachineOfLoadsStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := folders(entries)["i-1"]
-	m, err := a.machineOf(ctx, "i-1", instance{group: "web", bucket: fakeaws.Bucket}, true, files)
+	m, err := a.machineOf(ctx, "i-1", instance{bucket: fakeaws.Bucket}, true, files)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +450,7 @@ func TestMachineOfLoadsStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	files = folders(entries)["i-1"]
-	m, err = a2.machineOf(ctx, "i-1", instance{group: "web", bucket: fakeaws.Bucket}, true, files)
+	m, err = a2.machineOf(ctx, "i-1", instance{bucket: fakeaws.Bucket}, true, files)
 	if err != nil || m.status.word != "" {
 		t.Fatalf("malformed: err=%v status=%+v", err, m.status)
 	}
@@ -452,12 +476,13 @@ func operatorMachine(t *testing.T, w *world, extra ...func(*world)) (context.Con
 func TestOperatorRequestPreview(t *testing.T) {
 	t.Parallel()
 	a := accountFromStore(fakeS3{
+		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=x\nSTAGE2_IMAGE=y\n",
 		"instances/i-1/disk1/definition.env": "DEFINITION=default\n",
 	})
 	ctx := context.Background()
 	base := machine{
-		id: "i-1", instance: instance{group: "web"}, known: true,
+		id: "i-1", member: webAssignment(), known: true,
 		files: map[string]time.Time{
 			"hold":                 time.Now(),
 			"boot/disk1":           time.Now(),

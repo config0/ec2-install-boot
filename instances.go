@@ -673,7 +673,7 @@ func (c *call) checkSelectedInstallDisks(ctx context.Context, m machine, mask in
 		if mask&(1<<(disk-1)) == 0 {
 			continue
 		}
-		ans, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		ans, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.verifiedRole())
 		if err != nil {
 			return err
 		}

@@ -15,7 +15,8 @@ import (
 func testWorkflowDefinitionMachine() machine {
 	return machine{
 		id:       "i-1",
-		instance: instance{group: webRole, bucket: fakeaws.Bucket, state: "running", volumes: []string{"/dev/sdb", "/dev/sdc"}},
+		member:   webAssignment(),
+		instance: instance{bucket: fakeaws.Bucket, state: "running", volumes: []string{"/dev/sdb", "/dev/sdc"}},
 		known:    true,
 		files:    map[string]time.Time{},
 	}
@@ -51,7 +52,7 @@ func TestWorkflowDefinitionPreviewNoWrites(t *testing.T) {
 	if calls := w.Calls(); len(calls) != 0 {
 		t.Fatalf("preview should not write S3: %v", calls)
 	}
-	ans, err := preview.lookupKeys(ctx, ownDisk1, m.instance.group)
+	ans, err := preview.lookupKeys(ctx, ownDisk1, m.verifiedRole())
 	if err != nil {
 		t.Fatal(err)
 	}

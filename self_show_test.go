@@ -64,13 +64,14 @@ func TestFormatTwoDiskSelfShowInvalidRequest(t *testing.T) {
 func TestTwoDiskSelfShowFullInstallAndNextbootDisk(t *testing.T) {
 	const id = "i-1"
 	store := fakeS3{
+		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=def-1\nSTAGE2_IMAGE=def-2\nKERNEL_OPTIONS=from-def\n",
 		"instances/i-1/disk1/definition.env": "STAGE2_IMAGE=d1-2\nKERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7\n",
 		"instances/i-1/disk2/definition.env": "KERNEL_OPTIONS=on-d2\n",
 		"scripts/10-a.sh":                    "#",
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/nextboot"})
-	set, err := bootSettingsForRequest(t.Context(), store, id, "", req)
+	set, err := bootSettingsForRequest(t.Context(), store, id, webRole, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +104,12 @@ REQUEST_AT=absent
 
 func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
 	store := fakeS3{
+		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two",
 		"instances/i-1/disk1/definition.env": "STAGE0_SCRIPTS=wrong name",
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
-	set, err := bootSettingsForRequest(t.Context(), store, "i-1", "", req)
+	set, err := bootSettingsForRequest(t.Context(), store, "i-1", webRole, req)
 	if err != nil {
 		t.Fatal(err)
 	}

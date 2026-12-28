@@ -105,6 +105,14 @@ type machine struct {
 	status     status // instances/<id>/status when it is listed
 }
 
+// A reported role can still have a missing claim or a broken marker.
+func (m machine) verifiedRole() string {
+	if assignmentProblem(m) != "" {
+		return ""
+	}
+	return m.member.Role
+}
+
 // machineOf reads what the bucket says about one instance. Settings come from disk 1.
 func (a *account) machineOf(ctx context.Context, id string, i instance, known bool, files map[string]time.Time) (machine, error) {
 	return a.machineOfDisk(ctx, id, i, known, files, 1)
@@ -116,7 +124,6 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 		files = map[string]time.Time{} // it has no folder yet
 	}
 	m := machine{id: id, instance: i, known: known, files: files}
-	m.group = ""
 	_, m.hold = files["hold"]
 	roles, catalogErr := a.roleCatalog(ctx)
 	if catalogErr != nil && !errors.As(catalogErr, new(mistake)) {
@@ -129,9 +136,6 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	}
 	if catalogErr != nil {
 		m.member.Problem = strings.Join(present(catalogErr.Error(), m.member.Problem), "; ")
-	}
-	if m.member.Problem == "" {
-		m.group = m.member.Role
 	}
 	if filePresent(files, "prepare") {
 		key := instanceFile(id, "prepare")
@@ -150,7 +154,8 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 		}
 		m.status = parseStatus(data)
 	}
-	if m.group == "" {
+	role := m.verifiedRole()
+	if role == "" {
 		return m, nil
 	}
 	own := instanceDiskDefinitionFile(id, disk)
@@ -158,10 +163,10 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	if _, ok := files[ownName]; !ok {
 		a.objects[own] = object{} // the listing says so already
 	}
-	if m.answer, err = a.lookupKeys(ctx, own, m.group); err != nil {
+	if m.answer, err = a.lookupKeys(ctx, own, role); err != nil {
 		return m, err
 	}
-	d, err := a.definitionOnDisk(ctx, id, m.instance, files, disk)
+	d, err := a.definitionOnDisk(ctx, m, disk)
 	m.definition = d.name
 	return m, err
 }
@@ -194,12 +199,13 @@ type diskDefinition struct {
 }
 
 // definitionOnDisk looks up the definition of one OS disk independently of the other.
-func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, files map[string]time.Time, disk int) (diskDefinition, error) {
+func (a *account) definitionOnDisk(ctx context.Context, m machine, disk int) (diskDefinition, error) {
 	var d diskDefinition
-	if disk == 2 && !disk2Counts(i, files) {
+	role := m.verifiedRole()
+	if role == "" || disk == 2 && !disk2Counts(m.instance, m.files) {
 		return d, nil
 	}
-	ownKey := instanceDiskDefinitionFile(id, disk)
+	ownKey := instanceDiskDefinitionFile(m.id, disk)
 	own, _, err := readFile(ctx, a, ownKey)
 	if errors.As(err, new(mistake)) {
 		d.unknown = true
@@ -212,7 +218,7 @@ func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, f
 		d.name = own.d["DEFINITION"]
 		return d, nil
 	}
-	d.name, err = roleDefinitionName(ctx, a, i.group)
+	d.name, err = roleDefinitionName(ctx, a, role)
 	if errors.As(err, new(mistake)) {
 		return diskDefinition{unknown: true}, nil
 	}
@@ -220,23 +226,21 @@ func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, f
 }
 
 func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, disk2 diskDefinition, err error) {
-	if m.group == "" {
-		return disk1, disk2, nil
-	}
-	disk1, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 1)
+	disk1, err = a.definitionOnDisk(ctx, m, 1)
 	if err != nil {
 		return disk1, disk2, err
 	}
-	disk2, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 2)
+	disk2, err = a.definitionOnDisk(ctx, m, 2)
 	return disk1, disk2, err
 }
 
 // A disk with its own definition can still inherit settings from the role's template.
 func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
-	if m.group == "" {
+	role := m.verifiedRole()
+	if role == "" {
 		return false, nil
 	}
-	shared, err := roleDefinitionName(ctx, a, m.group)
+	shared, err := roleDefinitionName(ctx, a, role)
 	if err != nil && !errors.As(err, new(mistake)) {
 		return false, err
 	}
@@ -252,14 +256,15 @@ func (a *account) usesDefinition(ctx context.Context, m machine, name string) (b
 
 // machineUsesScript says if the effective script lists on disk 1 or on disk 2 when disk 2 counts name the script.
 func (a *account) machineUsesScript(ctx context.Context, m machine, script string) (bool, error) {
-	if m.group == "" {
+	role := m.verifiedRole()
+	if role == "" {
 		return false, nil
 	}
 	for disk := 1; disk <= 2; disk++ {
 		if disk == 2 && !disk2Counts(m.instance, m.files) {
 			continue
 		}
-		w, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		w, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), role)
 		if err != nil {
 			return false, err
 		}
@@ -601,9 +606,10 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	}
 	v.disk1Settings = m.answer
 	v.disk2Attached = disk2Attached(m.instance)
-	v.disk2Active = m.group != "" && disk2Counts(m.instance, m.files)
+	role := m.verifiedRole()
+	v.disk2Active = role != "" && disk2Counts(m.instance, m.files)
 	if v.disk2Active {
-		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.instance.group)
+		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), role)
 		if err != nil {
 			return operatorView{}, err
 		}
