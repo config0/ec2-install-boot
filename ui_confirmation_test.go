@@ -127,3 +127,52 @@ func TestUIInstallConfirmationChecksTarget(t *testing.T) {
 	u.ok("instance hold i-1")
 	u.staleAction(path, approval)
 }
+
+func TestUIConfirmationChecksInheritedInstallImage(t *testing.T) {
+	for _, test := range []struct{ path, body string }{
+		{"/api/workflows/i-1/resume", "{}"},
+		{"/api/instances/clear-hold", `{"ids":["i-1"],"reboot":true}`},
+		{"/api/instances/reboot", `{"ids":["i-1"]}`},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			u := newUI(t)
+			u.webTemplate("STAGE2_IMAGE=" + u.two + "\n")
+			u.ok("instance install i-1 --disk 1 --yes")
+			if test.path != "/api/instances/reboot" {
+				u.ok("instance hold i-1")
+			}
+			approval := u.approveAction(test.path, test.body)
+			u.write(definitionFile("web"), "STAGE2_IMAGE="+push(t, u.two+"b")+"\n")
+			u.staleAction(test.path, approval)
+		})
+	}
+}
+
+func TestUIConfirmationChecksSecondInstallDisk(t *testing.T) {
+	u := newUI(t)
+	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
+	u.ok("instance hold i-1")
+	const path = "/api/instances/install"
+	approval := u.approveAction(path, `{"ids":["i-1"],"disk":"1,2","reboot":true}`)
+	u.write(ownDisk2, "KERNEL_OPTIONS=quiet\n")
+	u.staleAction(path, approval)
+}
+
+func TestUIConfirmationUsesWorkflowDefinition(t *testing.T) {
+	for _, test := range []struct{ action, body string }{
+		{"setup", `{"definition":"next"}`},
+		{"deploy", `{"disk":"1","definition":"next"}`},
+	} {
+		t.Run(test.action, func(t *testing.T) {
+			u := newUI(t)
+			u.ok("instance hold i-1")
+			u.write(ownDisk1, "TRANSITION=switchroot\n")
+			u.write(definitionFile("next"), "TRANSITION=kexec\n")
+			path := u.workflowPOST(test.action, test.body)
+			approval := u.approveAction(path, test.body)
+			u.write(definitionFile("next"), "TRANSITION=switchroot\n")
+			u.staleAction(path, approval)
+			u.workflowNoWait(test.action, u.approveAction(path, test.body))
+		})
+	}
+}

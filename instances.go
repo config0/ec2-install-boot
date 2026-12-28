@@ -490,7 +490,7 @@ func instanceSet(ctx context.Context, c *call) error {
 
 // Bind the preview to the whole batch before any write or EC2 dry run.
 // Check an echoed approval even if the new request no longer needs a warning.
-func (c *call) actionConfirmation(action string, req operatorRequest, machines []machine, cautions []string) (string, error) {
+func (c *call) actionConfirmation(ctx context.Context, action string, req operatorRequest, machines []machine, cautions []string) (string, error) {
 	if c.confirmation == "" && (c.yes || len(cautions) == 0) {
 		return "", nil
 	}
@@ -499,6 +499,25 @@ func (c *call) actionConfirmation(action string, req operatorRequest, machines [
 	for _, m := range machines {
 		fmt.Fprintf(hash, " %q %q %q %q %q", m.id, m.member.Marker, m.member.RoleID, m.requestVersions,
 			[]string{m.status.word, m.status.boot, m.status.disk1, m.status.disk2})
+
+		// Reboot and clear-hold keep each machine's own request. A held reboot cannot install.
+		mask := req.install
+		if action == "instance clear-hold" || action == "instance reboot" && !m.hold {
+			mask = operatorRequestFromFiles(m.files).install
+		}
+		for disk := 1; disk <= 2; disk++ {
+			if mask&(1<<(disk-1)) == 0 {
+				continue
+			}
+			ans, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.verifiedRole())
+			if err != nil {
+				return "", fmt.Errorf("nothing was written: %w", err)
+			}
+			fmt.Fprintf(hash, " disk%d", disk)
+			for _, key := range keys[1:] {
+				fmt.Fprintf(hash, " %q=%q", key, ans.found[key].value)
+			}
+		}
 	}
 	fmt.Fprintf(hash, " %q", cautions)
 	token := fmt.Sprintf("%x", hash.Sum(nil))
@@ -585,7 +604,7 @@ func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold boo
 	if clearHold {
 		action = "instance clear-hold"
 	}
-	confirmation, err := c.actionConfirmation(action, operatorRequest{}, machines, cautions)
+	confirmation, err := c.actionConfirmation(ctx, action, operatorRequest{}, machines, cautions)
 	if err != nil {
 		return err
 	}
@@ -702,7 +721,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	if req.install != 0 {
 		action = "instance install"
 	}
-	confirmation, err := c.actionConfirmation(action, req, machines, cautions)
+	confirmation, err := c.actionConfirmation(ctx, action, req, machines, cautions)
 	if err != nil {
 		return err
 	}

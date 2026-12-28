@@ -93,16 +93,14 @@ func (c *call) sayWorkflowPreview(m machine, plan workflowPlan, prep workflowDef
 	}
 }
 
-func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan workflowPlan, preview *account) error {
+func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan workflowPlan) error {
 	if plan.Repair || plan.Request.install == 0 {
 		return nil
 	}
-	chk := *c
-	chk.account = preview
 	var refused []string
 	refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 	previewM := previewOperatorRequest(m, plan.Request)
-	if err := chk.checkSelectedInstallDisks(ctx, previewM, plan.Request.install, refuse); err != nil {
+	if err := c.checkSelectedInstallDisks(ctx, previewM, plan.Request.install, refuse); err != nil {
 		return fmt.Errorf("nothing was written: %w", err)
 	}
 	if refused != nil {
@@ -111,8 +109,8 @@ func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan w
 	return nil
 }
 
-func workflowConfirmRefusal(c *call, action string, m machine, plan workflowPlan) error {
-	confirmation, err := c.actionConfirmation("workflow "+action, plan.Request, []machine{m}, plan.ConfirmReasons)
+func workflowConfirmRefusal(ctx context.Context, c *call, action string, m machine, plan workflowPlan) error {
+	confirmation, err := c.actionConfirmation(ctx, "workflow "+action, plan.Request, []machine{m}, plan.ConfirmReasons)
 	if err != nil {
 		return err
 	}
@@ -144,10 +142,12 @@ func (c *call) previewWorkflowBeforeExecute(ctx context.Context, action string, 
 		return err
 	}
 	c.sayWorkflowPreview(m, plan, prep)
-	if err := c.checkWorkflowInstallImages(ctx, m, plan, preview); err != nil {
+	chk := *c
+	chk.account = preview
+	if err := chk.checkWorkflowInstallImages(ctx, m, plan); err != nil {
 		return err
 	}
-	return workflowConfirmRefusal(c, action, m, plan)
+	return workflowConfirmRefusal(ctx, &chk, action, m, plan)
 }
 
 // startWorkflow plans one workflow for one instance id in c.args, prints the plan, and runs it on the live bucket.
