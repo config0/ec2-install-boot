@@ -727,8 +727,13 @@ func TestOperatorWriteReadbackFail(t *testing.T) {
 				req.boot = 0
 			}
 			// Change the bucket between the write and the fresh listing.
+			wrote := false
 			w.Fail = func(call string) (int, string) {
-				if call == "s3:ListBucket" {
+				if call == "s3:PutObject instances/i-1/"+bootMark(req.boot) {
+					wrote = true
+				}
+				if call == "s3:ListBucket" && wrote {
+					wrote = false
 					switch change {
 					case "conflicting boot":
 						w.write("instances/i-1/boot/disk2", "")
@@ -868,7 +873,7 @@ func TestOperatorInstallNeedsYesNoNextbootWhileOSRuns(t *testing.T) {
 
 func TestOperatorInstallBatchBadDisk2BlocksAll(t *testing.T) {
 	w := newWorld(t)
-	w.Instances["i-2"] = fakeaws.New("web")
+	w.addAssigned("i-2")
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.Instances["i-2"].Volumes = append(w.Instances["i-2"].Volumes, "/dev/sdc")
 	for _, id := range []string{"i-1", "i-2"} {
@@ -909,8 +914,8 @@ func TestOperatorInstallRefusedNoReboot(t *testing.T) {
 func TestReportAfterDefinitionSet(t *testing.T) {
 	t.Run("unaffected machine invalid request", func(t *testing.T) {
 		w := newWorld(t)
-		w.Instances["i-2"] = fakeaws.New("db")
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.addAssigned("i-2")
+		w.write(definitionFile("web"), "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
 		w.write("definitions/db/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
 		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
 		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
@@ -924,7 +929,7 @@ func TestReportAfterDefinitionSet(t *testing.T) {
 
 	t.Run("unheld invalid on affected", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
 		w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
 		w.write("instances/i-1/boot/disk1", "")
@@ -934,7 +939,7 @@ func TestReportAfterDefinitionSet(t *testing.T) {
 
 	t.Run("held reports underlying error", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
 		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 		w.write("instances/i-1/boot/disk1", "")
@@ -947,7 +952,7 @@ func TestReportAfterDefinitionSet(t *testing.T) {
 		w := newWorld(t)
 		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 		w.write("instances/i-1/status", statusBody(runs, "disk0", "img1", ""))
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\n")
 		w.write("instances/i-1/disk2/install", "")
 		w.write("instances/i-1/boot/disk0", "")
 		w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nSTAGE2_SCRIPTS=missing.sh\n")
@@ -956,7 +961,7 @@ func TestReportAfterDefinitionSet(t *testing.T) {
 
 	t.Run("post-write read failure", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 		w.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
 		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
 		w.write("instances/i-1/boot/disk1", "")
@@ -1007,7 +1012,7 @@ func TestReportAfterInstanceSet(t *testing.T) {
 
 	t.Run("concurrent replacement stops batch", func(t *testing.T) {
 		w := newWorld(t)
-		w.Instances["i-2"] = fakeaws.New("web")
+		w.addAssigned("i-2")
 		wrote := false
 		w.Fail = func(call string) (int, string) {
 			if call == "s3:PutObject "+ownDisk1 {
@@ -1028,13 +1033,13 @@ func TestReportAfterInstanceSet(t *testing.T) {
 		w.write("instances/i-1/disk1/definition.env", "DEFINITION=default\n")
 		w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
 		w.write("instances/i-1/boot/disk1", "")
-		lists := 0
+		wrote := false
 		w.Fail = func(call string) (int, string) {
-			if call == "s3:ListBucket" {
-				lists++
-				if lists >= 2 {
-					return http.StatusForbidden, "AccessDenied"
-				}
+			if call == "s3:PutObject "+ownDisk1 {
+				wrote = true
+			}
+			if wrote && call == "s3:ListBucket" {
+				return http.StatusForbidden, "AccessDenied"
 			}
 			return 0, ""
 		}

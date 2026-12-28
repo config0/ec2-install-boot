@@ -15,7 +15,7 @@ import (
 func testWorkflowDefinitionMachine() machine {
 	return machine{
 		id:       "i-1",
-		instance: instance{group: "web", bucket: fakeaws.Bucket, state: "running", volumes: []string{"/dev/sdb", "/dev/sdc"}},
+		instance: instance{group: webRole, bucket: fakeaws.Bucket, state: "running", volumes: []string{"/dev/sdb", "/dev/sdc"}},
 		known:    true,
 		files:    map[string]time.Time{},
 	}
@@ -23,6 +23,7 @@ func testWorkflowDefinitionMachine() machine {
 
 func workflowDefinitionStore() fakeS3 {
 	return fakeS3{
+		roleFile(webRole):                    "DEFINITION=web\n",
 		"definitions/default/definition.env": "STAGE1_IMAGE=def1\nSTAGE2_IMAGE=def2\n",
 		"definitions/web/definition.env":     "STAGE1_IMAGE=web1\nSTAGE2_IMAGE=web2\n",
 		ownDisk1:                             "STAGE1_IMAGE=own1\nSTAGE2_IMAGE=own2\nTRANSITION=kexec\n",
@@ -32,7 +33,7 @@ func workflowDefinitionStore() fakeS3 {
 
 func TestWorkflowDefinitionPreviewNoWrites(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE=web1\nSTAGE2_IMAGE=web2\n")
+	w.webTemplate("STAGE1_IMAGE=web1\nSTAGE2_IMAGE=web2\n")
 	w.write(ownDisk1, "STAGE1_IMAGE=x\n")
 	ctx := context.Background()
 	a, err := openAccount(ctx, fakeaws.Bucket)
@@ -135,7 +136,7 @@ func TestWorkflowDefinitionUnknownName(t *testing.T) {
 
 func TestWorkflowDefinitionBrokenOldFile(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write(ownDisk1, "broken\n")
 	ctx := context.Background()
 	a, err := openAccount(ctx, fakeaws.Bucket)
@@ -157,7 +158,7 @@ func TestWorkflowDefinitionBrokenOldFile(t *testing.T) {
 
 func TestWorkflowDefinitionConflictPreventsOverwrite(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write(ownDisk1, "STAGE1_IMAGE=x\n")
 	w.write(ownDisk2, "STAGE2_IMAGE=y\n")
 	ctx := context.Background()

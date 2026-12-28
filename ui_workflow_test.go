@@ -125,7 +125,7 @@ func TestUIWorkflowWatchCodes(t *testing.T) {
 func TestUIWorkflowActionsNoWait(t *testing.T) {
 	t.Run("setup", func(t *testing.T) {
 		u := newUI(t)
-		u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+		u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 		u.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 		u.workflowNoWait("setup", `{"yes":true}`, "disk 2 is not attached")
 		u.has("instances/i-1/disk1/install", true)
@@ -143,7 +143,7 @@ func TestUIWorkflowActionsNoWait(t *testing.T) {
 	t.Run("deploy per disk definition", func(t *testing.T) {
 		u := newUI(t)
 		u.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
-		u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+		u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 		u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
 		u.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
 		u.workflowNoWait("deploy", `{"definition":"web","boot":"1"}`, "disk 2")
@@ -175,7 +175,7 @@ func TestUIWorkflowActionsNoWait(t *testing.T) {
 func TestUIWorkflowDestructiveYesAndRefusals(t *testing.T) {
 	u := newUI(t)
 	u.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.write(ownDisk1, "DEFINITION=web\n")
 
 	path := u.workflowPOST("deploy", "")
@@ -193,7 +193,7 @@ func TestUIWorkflowDestructiveYesAndRefusals(t *testing.T) {
 
 	u.Instances["i-1"].Volumes = u.Instances["i-1"].Volumes[:1]
 	u.write("instances/i-1/status", statusBody(runs, "disk0", "a", "b"))
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
 	u.refuses(path, `{"yes":true}`, "pick a disk")
 
@@ -226,7 +226,7 @@ func TestUIWorkflowBadRequests(t *testing.T) {
 
 func TestUIWorkflowDeployRejectsEmptyDiskBeforeWrite(t *testing.T) {
 	u := newUI(t)
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
 	u.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
 	path := u.workflowPOST("deploy", "")

@@ -10,7 +10,7 @@ import (
 // TestAPIDefinitionSetReportsAffectedInstance mirrors TestReportAfterDefinitionSet for the HTTP API.
 func TestAPIDefinitionSetReportsAffectedInstance(t *testing.T) {
 	u := newUI(t)
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.write("instances/i-1/disk1/definition.env", "DEFINITION=web\n")
 	u.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 	u.write("instances/i-1/boot/disk1", "")

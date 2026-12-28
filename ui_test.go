@@ -257,9 +257,9 @@ func TestUIReads(t *testing.T) {
 		t.Errorf("show i-1 warnings: %v", warns)
 	}
 
-	u.Instances["i-d2"] = fakeaws.New("web")
+	u.addAssigned("i-d2")
 	u.Instances["i-d2"].Volumes = append(u.Instances["i-d2"].Volumes, "/dev/sdc")
-	u.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	u.webTemplate("TRANSITION=switchroot\n")
 	u.write("definitions/db/definition.env", "TRANSITION=kexec\n")
 	u.write("instances/i-d2/disk1/definition.env", "DEFINITION=db\nKERNEL_OPTIONS=on-disk1\n")
 	u.write("instances/i-d2/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-disk2\nSTAGE2_IMAGE="+u.two+"\n")
@@ -277,7 +277,7 @@ func TestUIReads(t *testing.T) {
 		t.Errorf("list web keeps disk 2 definition: %v", d2row)
 	}
 
-	u.Instances["i-c0de"] = fakeaws.New("web")
+	u.addAssigned("i-c0de")
 	u.write("instances/i-c0de/boot/disk1", "")
 	noStatus := u.jsonShow("/api/instances/i-c0de")
 	if noStatus["REQUESTED_BOOT"] != "disk1" || noStatus["DISK1"] != diskImageUnknown ||
@@ -362,8 +362,8 @@ func TestUIInstanceActions(t *testing.T) {
 // Each refusal of the CLI, once: the same sentence, a status, and nothing written.
 func TestUIRefusals(t *testing.T) {
 	u := newUI(t)
-	u.Instances["i-2"] = fakeaws.New("")
-	u.Instances["i-3"] = fakeaws.New("")
+	u.addAssigned("i-2")
+	u.addAssigned("i-3")
 	u.Instances["i-3"].State = "stopped"
 
 	for _, path := range []string{"/api/instances/local", "/api/instances/clear-local", "/api/instances/clear-install"} {

@@ -4,29 +4,27 @@ package main
 
 import (
 	"testing"
-
-	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 // DISK2_ATTACHED is EC2 only. DISK2_DEFINITION and disk 2 settings still follow disk2Counts.
 func TestInstanceDisk2AttachedVsDefinition(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	w.webTemplate("TRANSITION=switchroot\n")
 
 	const attached = "i-aa"
-	w.Instances[attached] = fakeaws.New("web")
+	w.addAssigned(attached)
 	w.Instances[attached].Volumes = append(w.Instances[attached].Volumes, "/dev/sdc")
 	w.write("instances/"+attached+"/disk2/definition.env", "DEFINITION=web\nSTAGE2_IMAGE="+w.two+"\n")
 	w.write("instances/"+attached+"/status", statusBody(starts, "disk2", "", w.two))
 
 	const attachedBroken = "i-ab"
-	w.Instances[attachedBroken] = fakeaws.New("web")
+	w.addAssigned(attachedBroken)
 	w.Instances[attachedBroken].Volumes = append(w.Instances[attachedBroken].Volumes, "/dev/sdc")
 	w.write("instances/"+attachedBroken+"/disk2/definition.env", "broken\n")
 	w.write("instances/"+attachedBroken+"/status", statusBody(starts, "disk2", "", w.two))
 
 	const detached = "i-dd"
-	w.Instances[detached] = fakeaws.New("web")
+	w.addAssigned(detached)
 	w.write("instances/"+detached+"/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-detached\n")
 
 	assertDisk2 := func(t *testing.T, row map[string]any, label string, wantAttached bool, wantDef any, wantImage any, wantKern string) {

@@ -49,9 +49,11 @@ func listRequestNames(ctx context.Context, self thisInstance) ([]string, error) 
 	return namesFromListing(self.id, entries), nil
 }
 
-// newWorld has the definition default, and the running instance i-1 with the group web.
+const webRole = "test/app/web"
+
+// newWorld starts i-1 already assigned. The role uses default until a test selects web.
 func newWorld(t *testing.T) *world {
-	w := &world{Server: &fakeaws.Server{Dir: t.TempDir(), Instances: map[string]*fakeaws.Instance{"i-1": fakeaws.New("web")}}, t: t}
+	w := &world{Server: &fakeaws.Server{Dir: t.TempDir(), Instances: map[string]*fakeaws.Instance{}}, t: t}
 	for name, value := range map[string]string{
 		"AWS_ENDPOINT_URL": "http://" + serve(t, w.ServeHTTP), "AWS_REGION": "eu-west-1", "AWS_PROFILE": "",
 		"AWS_ACCESS_KEY_ID": fakeaws.OperatorKey, "AWS_SECRET_ACCESS_KEY": "s", "AWS_SESSION_TOKEN": "",
@@ -62,7 +64,21 @@ func newWorld(t *testing.T) *world {
 	registry := serve(t, newRegistry().ServeHTTP)
 	w.one, w.two = push(t, registry+"/os:1-stage1"), push(t, registry+"/os:1")
 	w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.write("teams/"+webRole+"/role-web.id", "")
+	w.write(roleFile(webRole), "DEFINITION=default\n")
+	w.addAssigned("i-1")
 	return w
+}
+
+func (w *world) addAssigned(id string) {
+	w.Instances[id] = fakeaws.New("")
+	w.write("instances/"+id+"/assigned/"+webRole, "")
+	w.write("used/"+id, "")
+}
+
+func (w *world) webTemplate(body string) {
+	w.write(definitionFile("web"), body)
+	w.write(roleFile(webRole), "DEFINITION=web\n")
 }
 
 // write writes an object by hand, as an operator without the CLI does.
@@ -252,7 +268,7 @@ func TestDefinition(t *testing.T) {
 	w.refused("definition set web --transition kexec", "definition create web")
 	w.ok("definition create web --stage2-image "+w.two+" --transition kexec", "web: STAGE2_IMAGE (not set) -> "+w.two, "the next install")
 	w.refused("definition create web --transition kexec", "definition set web")
-	w.write(web, w.bucket()[web]+"# by hand\n")
+	w.webTemplate(w.bucket()[web] + "# by hand\n")
 	w.ok("definition set web --stage1-image "+w.one, "STAGE1_IMAGE (not set) -> "+w.one)
 	w.ok("definition set web --transition=", "TRANSITION kexec -> (not set)", "the next install")
 	if got, want := w.bucket()[web], "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n"; got != want {
@@ -266,10 +282,12 @@ func TestDefinition(t *testing.T) {
 	}
 	w.refused("definition show db", "does not exist")
 
-	// i-1 uses web only because of its tag. Without web it would use the default, and install that.
+	// The role still needs web after the disk selects db.
 	w.refused("definition delete web", "in use by i-1 (disk 1)", "instance set i-1 --disk 1 --definition OTHER")
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
 	w.ok("instance set i-1 --definition db")
+	w.refused("definition delete web", roleFile(webRole), "role set "+webRole)
+	w.write(roleFile(webRole), "DEFINITION=db\n")
 	w.ok("definition delete web", "web: deleted")
 	w.has(web, false)
 	w.refused("definition delete web", "does not exist")
@@ -316,6 +334,7 @@ func TestKernelOptions(t *testing.T) {
 		return out.String()
 	}
 	w.ok("definition create web --stage2-image "+w.two, "web:")
+	w.write(roleFile(webRole), "DEFINITION=web\n")
 	setOut := runArgv("KERNEL_OPTIONS (not set) -> "+opts, "definition", "set", "web", "--kernel-options", opts)
 	if !strings.Contains(setOut, "when the memory OS next selects the disk") {
 		t.Fatalf("definition set --kernel-options: no timing line:\n%s", setOut)
@@ -437,7 +456,7 @@ func TestScript(t *testing.T) {
 // instance hold writes hold before EC2. hold --reboot never asks for --yes.
 func TestInstanceHold(t *testing.T) {
 	w := newWorld(t)
-	w.Instances["i-2"] = fakeaws.New("")
+	w.addAssigned("i-2")
 	w.Instances["i-2"].Tags["Name"] = "db-1"
 	w.ok("instance hold i-1 i-2", "i-1: hold is set", "i-2 (db-1): hold is set", "touches no disk")
 	w.rebooted("instance hold")
@@ -464,7 +483,7 @@ func TestInstanceHold(t *testing.T) {
 	w.Instances["i-1"].State = "terminated"
 	w.refused("instance install i-1 --disk 1 --yes", "i-1: it is terminated")
 	w.Instances["i-1"].State = "stopped"
-	w.Instances["i-3"] = fakeaws.New("web")
+	w.addAssigned("i-3")
 	w.Instances["i-3"].State = "stopped"
 	w.fails("instance hold i-3 --reboot", "i-3 is stopped", "nothing was rebooted")
 	w.rebooted("reboots without effect")
@@ -571,14 +590,14 @@ func TestRiskierCommands(t *testing.T) {
 		"i-a4": func(i *fakeaws.Instance) { delete(i.Tags, "ec2-install-boot-bucket") },
 		"i-a5": func(*fakeaws.Instance) {},
 	} {
-		w.Instances[id] = fakeaws.New("")
+		w.addAssigned(id)
 		change(w.Instances[id])
 	}
 	w.refused("instance install i-1 i-a1 --disk 1 --reboot --yes", "i-a1: it is stopped, so it cannot be rebooted")
 	w.refused("instance install i-1 i-a2 --disk 1 --yes", "i-a2: tags are not allowed in its metadata")
 	w.refused("instance install i-1 i-a3 --disk 1 --yes", "i-a3: it has no instance profile")
 	w.refused("instance install i-1 i-a4 --disk 1 --yes", "i-a4: it has no tag ec2-install-boot-bucket")
-	w.refused("instance install i-1 i-99 --disk 1 --yes", "EC2 does not know i-99", "instance forget i-99")
+	w.refused("instance install i-1 i-99 --disk 1 --yes", "EC2 does not know i-99")
 	w.refused("instance install i-a5 --disk 2", "/dev/sdc", "nothing was written")
 	w.refused("instance install i-1 i-a1 --disk 1", "this is for 2 instances", "INSTANCE_ID", "--yes")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", w.two, ""))
@@ -609,7 +628,7 @@ func TestRiskierCommands(t *testing.T) {
 	w.refused("instance install i-1 --disk 1", "could not parse reference")
 	w.write(defaultFile, "STAGE2_IMAGE="+w.two+"\n")
 	w.write(ownDisk1, "")
-	w.refused("instance install i-1 --disk 1 --yes", "no STAGE1_IMAGE in "+ownDisk1+", "+defaultFile)
+	w.refused("instance install i-1 --disk 1 --yes", "no STAGE1_IMAGE in "+ownDisk1+", "+roleFile(webRole)+", "+defaultFile)
 	for _, list := range []string{"STAGE0_SCRIPTS=gone.sh", "STAGE2_SCRIPTS=gone.sh"} {
 		w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n"+list+"\n")
 		w.refused("instance install i-1 --disk 1 --yes", ownDisk1+" has "+list+", but scripts/gone.sh does not exist")
@@ -626,7 +645,7 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance install i-1 --disk 1")
 	w.ok("instance reboot i-1 --yes", "i-1: rebooted")
 
-	w.Instances["i-2"] = fakeaws.New("web")
+	w.addAssigned("i-2")
 	w.ok("instance boot i-1 --disk 0")
 	w.write(ownDisk1, "STAGE1_IMAGE="+w.one+"\n")
 	before := w.bucket()
@@ -648,7 +667,7 @@ func TestRiskierCommands(t *testing.T) {
 func TestFailureInTheMiddle(t *testing.T) {
 	w := newWorld(t)
 	for _, id := range []string{"i-2", "i-3", "i-4", "i-5"} {
-		w.Instances[id] = fakeaws.New("web")
+		w.addAssigned(id)
 	}
 	failing := ""
 	w.Fail = func(call string) (int, string) {
@@ -685,6 +704,8 @@ func TestFailureInTheMiddle(t *testing.T) {
 	w.has("instances/i-3/disk1/install", false)
 
 	// forget deletes install first and hold last.
+	w.Instances["i-99"] = fakeaws.New("")
+	w.Instances["i-99"].State = "terminated"
 	for _, name := range []string{"hold", "install", "definition.env", "report"} {
 		w.write("instances/i-99/"+name, "")
 	}
@@ -703,10 +724,10 @@ func TestFailureInTheMiddle(t *testing.T) {
 
 func TestInstanceForgetCLI(t *testing.T) {
 	w := newWorld(t)
-	w.Instances["i-2"] = fakeaws.New("web")
+	w.addAssigned("i-2")
 	w.write("instances/i-2/hold", "")
 	w.write("instances/i-3/hold", "")
-	w.Instances["i-3"] = fakeaws.New("gone")
+	w.addAssigned("i-3")
 	w.Instances["i-3"].State = "terminated"
 
 	w.refused("instance forget i-3 i-1", "nothing was deleted", "running in EC2")
@@ -714,6 +735,8 @@ func TestInstanceForgetCLI(t *testing.T) {
 	w.refused("instance forget i-2", "stopped in EC2")
 
 	// A failed listing for the last ID must leave even the first folder intact.
+	w.Instances["i-98"] = fakeaws.New("")
+	w.Instances["i-98"].State = "terminated"
 	lists := 0
 	w.Fail = func(call string) (int, string) {
 		if call == "s3:ListBucket" {
@@ -724,7 +747,7 @@ func TestInstanceForgetCLI(t *testing.T) {
 		}
 		return 0, ""
 	}
-	w.refused("instance forget i-3 i-99", "nothing was deleted", "AccessDenied")
+	w.refused("instance forget i-3 i-98", "nothing was deleted", "AccessDenied")
 
 	w.Fail = func(call string) (int, string) {
 		if call == "ec2:DescribeInstances" {
@@ -744,14 +767,15 @@ func TestInstanceForgetCLI(t *testing.T) {
 	w.Instances["i-1"].State = "running"
 
 	w.write("instances/i-99/hold", "")
-	w.ok("instance forget i-99", "deleted 1 files: hold")
-	w.has("instances/i-99/hold", false)
+	w.refused("instance forget i-99", "i-99", "nothing was deleted")
+	w.has("instances/i-99/hold", true)
 
 	for _, key := range []string{"hold", "status", "boot/disk1", "disk1/install", "disk1/definition.env", "disk2/nextboot", "stray"} {
 		w.write("instances/i-3/"+key, "")
 	}
 	w.write("instances/i-30/hold", "")
-	w.ok("instance forget i-3", "deleted 7 files", "disk1/install", "hold")
+	w.ok("instance forget i-3", "deleted 8 files", "disk1/install", "hold")
+	w.has("used/i-3", true)
 	w.has("instances/i-30/hold", true)
 	for k := range w.bucket() {
 		if strings.HasPrefix(k, "instances/i-3/") {
@@ -826,7 +850,7 @@ func TestInstanceSet(t *testing.T) {
 }
 
 func instanceShowJSONFieldNames() []string {
-	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "GROUP_ID", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
+	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "MEMBERSHIP", "ROLE", "ROLE_ID", "USED", "PREPARING", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
 		"REQUESTED_BOOT", "DISK1", "DISK2", "DISK2_ATTACHED", "DISK2_SETTINGS_ACTIVE", "HOLD", "HOLD_SINCE", "DISK1_INSTALL", "DISK2_INSTALL", "DISK1_INSTALL_SINCE", "DISK2_INSTALL_SINCE",
 		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DISK1_DEFINITION", "DISK2_DEFINITION"}
 	for _, prefix := range []string{"DISK1_", "DISK2_"} {
@@ -843,15 +867,15 @@ func instanceShowJSONFieldNames() []string {
 // The rows and the fields that automation reads.
 func TestInstanceListAndShow(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	w.webTemplate("TRANSITION=switchroot\n")
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
 	w.write("instances/i-2/disk1/definition.env", "DEFINITION=db\n")
 	w.write("instances/i-3/hold", "") // gone
 	w.write("instances/note.txt", "")
-	w.Instances["i-2"] = fakeaws.New("web")
-	w.Instances["i-4"] = fakeaws.New("web")
+	w.addAssigned("i-2")
+	w.addAssigned("i-4")
 	w.Instances["i-4"].State, w.Instances["i-4"].Ping = "stopped", time.Time{}
-	w.Instances["i-5"] = fakeaws.New("web")
+	w.Instances["i-5"] = fakeaws.New("")
 	w.Instances["i-5"].Tags["ec2-install-boot-bucket"] = "other"
 	w.aged("instances/i-1/status", statusBody(stays, "disk0", w.two, ""), 10*time.Minute)
 	w.aged("instances/i-1/boot/disk0", "", 10*time.Minute)
@@ -865,7 +889,7 @@ func TestInstanceListAndShow(t *testing.T) {
 			strJSON(r["SYNC"]), " ", strJSON(r["STATUS"]), " ", r["DISK1"], " ", r["SSM"]))
 	}
 	want := []string{"i-1 running web <nil> needs a reboot stays " + w.two + " Online", "i-2 running db <nil>   unknown Online",
-		"i-3 gone default <nil>   unknown not registered", "i-4 stopped web <nil>   unknown not registered"}
+		"i-3 gone <nil> <nil>   unknown not registered", "i-4 stopped web <nil>   unknown not registered"}
 	if !slices.Equal(got, want) {
 		t.Errorf("instance list is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
@@ -910,7 +934,7 @@ func TestInstanceListAndShow(t *testing.T) {
 	w.refused("instance install i-1 --disk 1 --yes", "nothing was written")
 	w.Fail = nil
 
-	w.Instances["i-d2"] = fakeaws.New("web")
+	w.addAssigned("i-d2")
 	w.Instances["i-d2"].Volumes = append(w.Instances["i-d2"].Volumes, "/dev/sdc")
 	w.write("instances/i-d2/disk1/definition.env", "DEFINITION=db\nKERNEL_OPTIONS=on-disk1\n")
 	w.write("instances/i-d2/disk2/definition.env", "DEFINITION=web\nKERNEL_OPTIONS=on-disk2\nSTAGE2_IMAGE="+w.two+"\n")
@@ -950,7 +974,7 @@ func TestPages(t *testing.T) {
 	w.PageSize = 5
 	for n := 1; n <= 12; n++ {
 		id := fmt.Sprintf("i-%x", n)
-		w.Instances[id] = fakeaws.New("web")
+		w.addAssigned(id)
 		w.write("instances/"+id+"/hold", "")
 	}
 	var rows []map[string]any
@@ -969,39 +993,41 @@ func TestPages(t *testing.T) {
 func TestCheck(t *testing.T) {
 	w := newWorld(t)
 	// EC2 shows a terminated instance for about an hour. This one never had a folder, so there is nothing to forget.
-	w.Instances["i-3"] = fakeaws.New("web")
+	w.Instances["i-3"] = fakeaws.New("")
 	w.Instances["i-3"].State = "terminated"
-	w.ok("check", "no errors in 1 definitions and 1 instances", "WARNING instance i-1: its tag ec2-install-boot-group-id is web")
+	w.ok("check", "no errors in 1 definitions and 1 instances")
 	type result struct {
 		Instances any `json:"INSTANCES"`
 		Findings  []struct{ LEVEL, OBJECT, PROBLEM string }
 	}
 	var r result
-	if w.json("check", &r); r.Instances != 1.0 || len(r.Findings) != 1 {
+	if w.json("check", &r); r.Instances != 1.0 || len(r.Findings) != 0 {
 		t.Errorf("check --json is %v", r)
 	}
-	// An instance whose own file names the definition does not use its tag, so there is nothing to warn about.
+	// An explicit disk definition also passes the check.
 	w.write("definitions/blue/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
 	w.write(ownDisk1, "DEFINITION=blue\n")
 	if w.json("check", &r); len(r.Findings) != 0 {
 		t.Errorf("check of an instance with DEFINITION says %v", r.Findings)
 	}
 
-	w.write("definitions/web/definition.env", "STAGE2_IMAGE="+w.two+"x\nCOLOR=red\n")
+	w.webTemplate("STAGE2_IMAGE=" + w.two + "x\nCOLOR=red\n")
 	w.write("definitions/web/definiton.env", "")
 	w.write("scripts/fix.sh", "")
+	w.addAssigned("i-99")
+	delete(w.Instances, "i-99")
 	w.write("instances/i-99/hold", "")
 	w.write(ownDisk1, "STAGE0_SCRIPTS=fix.sh,gone.sh\nSTAGE2_SCRIPTS=fix.sh fix.sh\n")
 	w.write("instances/i-1/status", "2026-01-01T00:00:00Z x runs\nBOOT=disk0\nDISK1=img\nDISK2=\n")
 	w.write("instances/i-1/boot/disk0", "")
 	w.aged("instances/i-1/disk1/install", "", time.Hour)
-	w.Instances["i-2"] = fakeaws.New("web")
+	w.addAssigned("i-2")
 	w.Instances["i-2"].NoMetaTags = true
 	w.refused("check",
 		"ERROR definitions/web/definition.env: the registry does not give the image "+w.two+"x",
 		`WARNING definitions/web/definition.env: line 2: the unknown key "COLOR" is ignored`,
 		"WARNING definitions/web/definiton.env: nothing reads an object with this name",
-		"WARNING instance i-99: it is gone, and its folder is still there",
+		"WARNING instance i-99: EC2 did not return the instance. Verify retirement",
 		"ERROR instance i-1: "+ownDisk1+" has STAGE0_SCRIPTS=fix.sh,gone.sh, but scripts/gone.sh does not exist",
 		`ERROR instance i-1: `+ownDisk1+`: STAGE2_SCRIPTS is "fix.sh fix.sh": "fix.sh fix.sh" is not the name of a script`,
 		"WARNING instance i-1: disk1/install was set 60m ago and is still there",
@@ -1032,15 +1058,15 @@ func TestCheck(t *testing.T) {
 	}
 	w.refused("check", "WARNING EC2: the instances are not checked")
 	w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
-	w.write("definitions/web/definition.env", "TRANSITION=kexec\n")
+	w.webTemplate("TRANSITION=kexec\n")
+	w.write(ownDisk1, "")
 	if w.json("check", &r); r.Instances != nil {
 		t.Errorf("INSTANCES is %v, want null", r.Instances)
 	}
 
 	w.Fail = nil
 	w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\nTRANSITION=kexec\n")
-	w.write(ownDisk1, "")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\nTRANSITION=kexec\n")
 
 	// Missing images fail only an install, so check warns and exits 0.
 	for _, key := range []string{
@@ -1052,11 +1078,12 @@ func TestCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	delete(w.Instances, "i-2")
+	w.Instances["i-2"].State = "terminated"
+	w.ok("instance forget i-2")
 	w.write(defaultFile, "")
-	w.write("definitions/web/definition.env", "")
+	w.webTemplate("")
 	w.ok("check", "WARNING instance i-1", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
-	w.Instances["i-4"] = fakeaws.New("web")
+	w.addAssigned("i-4")
 	w.ok("check", "WARNING instance i-4", "no STAGE1_IMAGE and no STAGE2_IMAGE", "no errors in")
 
 	// One image without the other, and a missing script, are errors with exit 1, as on main.
@@ -1123,7 +1150,7 @@ func TestCheckOperatorFindings(t *testing.T) {
 	})
 	t.Run("unknown file warning", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 		w.write("instances/i-1/stray", "")
 		var r result
 		var stray, local int
@@ -1192,13 +1219,13 @@ func TestCheckOperatorFindings(t *testing.T) {
 			t.Errorf("suggested deletion without EC2 information: %s", out)
 		}
 	})
-	t.Run("disk2 inherits group on attached volume", func(t *testing.T) {
+	t.Run("disk2 inherits role settings on attached volume", func(t *testing.T) {
 		w := newWorld(t)
 		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 		w.write("instances/i-1/status", statusBody(starts, "disk2", "", "img2"))
 		w.write("instances/i-1/boot/disk2", "")
 		w.write(ownDisk1, "")
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"x\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "x\n")
 		w.refused("check", "the registry does not give the image "+w.two+"x")
 	})
 	t.Run("disk2 install missing script", func(t *testing.T) {
@@ -1234,12 +1261,12 @@ func TestOnTheInstance(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
 	t.Setenv("AWS_REGION", "")
-	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "").ServeHTTP))
 	journal = func(context.Context) ([]byte, error) { return []byte("line 1\nline 2\n"), nil }
 
 	w.write("instances/i-1/disk1/install", "")
 	w.write("scripts/fix.sh", "#!/bin/sh\n")
-	w.ok("self show", "INSTANCE_ID=i-1\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\nDISK1_INSTALL=yes\nDISK1_BROKEN=\n", "DISK1_STAGE2_IMAGE="+w.two)
+	w.ok("self show", "INSTANCE_ID=i-1\nROLE_ID=role-web\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\nDISK1_INSTALL=yes\nDISK1_BROKEN=\n", "DISK1_STAGE2_IMAGE="+w.two)
 	// Stage 0 gets the scripts in the order in which they run. A mistake in a list keeps it from starting, except with hold.
 	for _, name := range []string{"10-a.sh", "50-b.sh", "1.sh", "2.sh"} {
 		w.write("scripts/"+name, "#!/bin/sh\n")
@@ -1315,7 +1342,7 @@ func withInstanceRole(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
 	t.Setenv("AWS_REGION", "")
-	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "web").ServeHTTP))
+	t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://"+serve(t, fakeaws.Metadata("i-1", "").ServeHTTP))
 }
 
 func TestSelfStatusHandoverFailedMarker(t *testing.T) {
@@ -1384,8 +1411,14 @@ func TestSelfBoot(t *testing.T) {
 	w.write("instances/i-2/boot/disk1", "")
 	w.write("instances/i-2/disk2/install", "")
 
+	w.refused("self boot disk1", "hold is set")
+	if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/hold")); err != nil {
+		t.Fatal(err)
+	}
+	w.refused("self boot disk1", "install is still set")
+	w.ok("self delete instances/i-1/disk1/nextboot")
+	w.ok("self delete instances/i-1/disk1/install")
 	w.write("instances/i-1/boot/disk2", "")
-	w.write("instances/i-1/boot/typo", "")
 	w.write("instances/i-1/disk2/definition.env", "DEFINITION=default\n")
 	w.Calls()
 	if err := run([]string{"self", "boot", "disk1"}, nil); err != nil {
@@ -1394,20 +1427,18 @@ func TestSelfBoot(t *testing.T) {
 	if w.bucket()["instances/i-1/status"] != status {
 		t.Fatal("self boot changed status")
 	}
-	w.has("instances/i-1/hold", true)
+	w.has("instances/i-1/hold", false)
 	w.has("instances/i-2/boot/disk1", true)
-	w.has("instances/i-1/disk1/install", true)
-	w.has("instances/i-1/disk1/nextboot", true)
+	w.has("instances/i-1/disk1/install", false)
+	w.has("instances/i-1/disk1/nextboot", false)
 	w.has("instances/i-1/boot/disk1", true)
 	w.has("instances/i-1/boot/disk2", false)
-	w.has("instances/i-1/boot/typo", false)
 	if b := w.bucket(); b["instances/i-1/disk2/definition.env"] == "" {
 		t.Fatal("self boot removed unrelated disk2 definition")
 	}
 	calls := w.Calls()
 	wantOrder := []string{
 		"s3:DeleteObject instances/i-1/boot/disk2",
-		"s3:DeleteObject instances/i-1/boot/typo",
 		"s3:PutObject instances/i-1/boot/disk1",
 	}
 	if !slices.Equal(calls, wantOrder) {
@@ -1422,42 +1453,43 @@ func TestSelfBoot(t *testing.T) {
 	w.write("instances/i-1/boot/disk1", "")
 	w.write("instances/i-1/boot/disk2", "")
 	w.write("instances/i-1/boot/wrong", "")
+	w.refused("self boot disk2", "boot/ has more than one file", "boot/wrong")
+	for _, mark := range []string{"wrong", "disk2"} {
+		if err := os.Remove(filepath.Join(w.Dir, "instances/i-1/boot", mark)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	w.ok("self boot disk2")
 	w.has("instances/i-1/boot/disk2", true)
 	w.has("instances/i-1/boot/disk1", false)
-	w.has("instances/i-1/boot/wrong", false)
 
-	w.write("instances/i-1/boot/disk2", "")
-	w.write("instances/i-1/boot/stale", "")
 	deletes := 0
 	w.Fail = func(call string) (int, string) {
-		if call == "s3:DeleteObject instances/i-1/boot/stale" {
+		if call == "s3:DeleteObject instances/i-1/boot/disk2" {
 			deletes++
 			return http.StatusForbidden, "AccessDenied"
 		}
 		return 0, ""
 	}
 	w.Calls()
-	w.fails("self boot disk2", "stale")
-	if calls := w.Calls(); !slices.Equal(calls, []string{"s3:DeleteObject instances/i-1/boot/stale"}) {
+	w.fails("self boot disk1", "disk2", "AccessDenied")
+	if calls := w.Calls(); !slices.Equal(calls, []string{"s3:DeleteObject instances/i-1/boot/disk2"}) {
 		t.Fatalf("unexpected writes on delete failure: %v", calls)
 	}
 	if deletes != 1 {
 		t.Fatalf("delete attempts %d", deletes)
 	}
-	w.has("instances/i-1/boot/stale", true)
 	w.has("instances/i-1/boot/disk2", true)
 
 	w.Fail = nil
-	w.write("instances/i-1/boot/disk1", "")
 	w.ok("self boot disk1")
-	lists := 0
+	wrote := false
 	w.Fail = func(call string) (int, string) {
-		if call == "s3:ListBucket" {
-			lists++
-			if lists >= 2 {
-				w.write("instances/i-1/boot/disk2", "")
-			}
+		if call == "s3:PutObject instances/i-1/boot/disk1" {
+			wrote = true
+		}
+		if call == "s3:ListBucket" && wrote {
+			w.write("instances/i-1/boot/disk2", "")
 		}
 		return 0, ""
 	}
@@ -1480,7 +1512,10 @@ func TestSelfBoot(t *testing.T) {
 	w.refused("self delete instances/i-2/boot/disk1", "AccessDenied")
 	w.refused("self delete instances/i-2/disk2/install", "AccessDenied")
 	w.refused("self get instances/i-2/boot/disk1", "AccessDenied")
+	w.write("instances/i-1/hold", "hold operator")
 	w.refused("self delete instances/i-1/hold", "AccessDenied")
+	w.write("instances/i-1/disk1/nextboot", "")
+	w.write("instances/i-1/disk1/install", "")
 	w.ok("self delete instances/i-1/disk1/nextboot")
 	w.ok("self delete instances/i-1/disk1/install")
 	w.has("instances/i-1/disk1/nextboot", false)
@@ -1489,8 +1524,8 @@ func TestSelfBoot(t *testing.T) {
 
 func TestQEMUDisk2Attachment(t *testing.T) {
 	w := newWorld(t)
-	w.Instances["i-2"] = fakeaws.New("web")
-	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	w.addAssigned("i-2")
+	w.webTemplate("TRANSITION=switchroot\n")
 	for _, attached := range []string{"", "i-1", "i-2", ""} {
 		w.Edit(func(_ map[string]*fakeaws.Instance) {
 			w.Disk2Attached = func(id string) bool { return id == attached }
@@ -1537,18 +1572,18 @@ func TestDisk2Attachment(t *testing.T) {
 func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w := newWorld(t)
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
-	w.write("definitions/web/definition.env", "TRANSITION=switchroot\n")
+	w.webTemplate("TRANSITION=switchroot\n")
 	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
 
-	// No disk 2 volume and no disk2 file: group on disk 1 must not block an unused definition.
+	// No disk 2 volume and no disk2 file: the role on disk 1 must not block an unused definition.
 	w.ok("definition delete onlyd2", "onlyd2: deleted")
 	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
 
-	w.Instances["i-a2"] = fakeaws.New("web")
+	w.addAssigned("i-a2")
 	w.Instances["i-a2"].Volumes = append(w.Instances["i-a2"].Volumes, "/dev/sdc")
 	w.write("instances/i-a2/disk2/definition.env", "DEFINITION=db\n")
 
-	w.Instances["i-a3"] = fakeaws.New("web")
+	w.addAssigned("i-a3")
 	w.Instances["i-a3"].Volumes = append(w.Instances["i-a3"].Volumes, "/dev/xvdc")
 
 	if got := w.ok("instance list --definition db --ids"); got != "i-a2\n" {
@@ -1560,7 +1595,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.write("instances/i-a2/disk2/definition.env", "DEFINITION=web\n")
 	w.ok("definition delete db", "db: deleted")
 
-	w.Instances["i-a4"] = fakeaws.New("web")
+	w.addAssigned("i-a4")
 	w.Instances["i-a4"].Volumes = append(w.Instances["i-a4"].Volumes, "/dev/sdc")
 	w.write("instances/i-a4/disk2/definition.env", "DEFINITION=onlyd2\n")
 	w.refused("definition delete onlyd2", "in use by i-a4 (disk 2)", "instance set i-a4 --disk 2 --definition OTHER")
@@ -1576,7 +1611,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.refused("definition delete web", "i-a3 (disk 1, disk 2)",
 		"instance set i-a3 --disk 1 --definition OTHER", "instance set i-a3 --disk 2 --definition OTHER")
 
-	w.Instances["i-a6"] = fakeaws.New("web")
+	w.addAssigned("i-a6")
 	w.Instances["i-a6"].Volumes = append(w.Instances["i-a6"].Volumes, "/dev/sdf")
 	w.write("instances/i-a6/disk2/definition.env", "DEFINITION=onlyd2\n")
 	w.write("definitions/onlyd2/definition.env", "TRANSITION=kexec\n")
@@ -1584,7 +1619,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 
 	w.write("definitions/db/definition.env", "TRANSITION=kexec\n")
 	// Disk 1 broken but disk 2 names db: filter and delete protection must still see disk 2.
-	w.Instances["i-b1"] = fakeaws.New("web")
+	w.addAssigned("i-b1")
 	w.Instances["i-b1"].Volumes = append(w.Instances["i-b1"].Volumes, "/dev/sdc")
 	w.write("instances/i-b1/disk1/definition.env", "broken\n")
 	w.write("instances/i-b1/disk2/definition.env", "DEFINITION=db\n")
@@ -1596,7 +1631,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 		"instances/i-b1/disk1/definition.env", "Fix", "instance set i-b1 --disk 2 --definition OTHER")
 
 	// Participating disk 2 with a malformed file blocks delete like a broken disk 1.
-	w.Instances["i-b2"] = fakeaws.New("web")
+	w.addAssigned("i-b2")
 	w.Instances["i-b2"].Volumes = append(w.Instances["i-b2"].Volumes, "/dev/sdc")
 	w.write("instances/i-b2/disk2/definition.env", "broken\n")
 	w.refused("definition delete web", "i-b2 (disk 1, disk 2 broken)",
@@ -1604,8 +1639,8 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.write("definitions/extra/definition.env", "TRANSITION=kexec\n")
 	w.refused("definition delete extra", "i-b2 (disk 2 broken)", "instances/i-b2/disk2/definition.env", "Fix")
 
-	// Disk 1 overrides group; disk 2 inherits group only once the volume is attached.
-	w.Instances["i-b3"] = fakeaws.New("web")
+	// Disk 1 overrides the role; disk 2 inherits role settings only once the volume is attached.
+	w.addAssigned("i-b3")
 	w.write("instances/i-b3/disk1/definition.env", "DEFINITION=db\n")
 	if got := w.ok("instance list --definition web --ids"); strings.Contains(got, "i-b3") {
 		t.Errorf("disk2 not attached, disk1 db: list --definition web must not have i-b3:\n%s", got)
@@ -1620,7 +1655,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	}
 
 	// Malformed disk 2 must not hide a match on disk 1.
-	w.Instances["i-b4"] = fakeaws.New("web")
+	w.addAssigned("i-b4")
 	w.Instances["i-b4"].Volumes = append(w.Instances["i-b4"].Volumes, "/dev/sdc")
 	w.write("instances/i-b4/disk2/definition.env", "broken\n")
 	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b4") || strings.Count(got, "i-b4\n") != 1 {
@@ -1628,7 +1663,7 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	}
 
 	w.write("definitions/twin/definition.env", "TRANSITION=kexec\n")
-	w.Instances["i-c0"] = fakeaws.New("web")
+	w.addAssigned("i-c0")
 	w.Instances["i-c0"].Volumes = append(w.Instances["i-c0"].Volumes, "/dev/sdc")
 	w.write("instances/i-c0/disk1/definition.env", "DEFINITION=twin\n")
 	w.write("instances/i-c0/disk2/definition.env", "DEFINITION=twin\n")
@@ -1708,7 +1743,7 @@ func TestOperatorBootDisk0RequestID(t *testing.T) {
 
 func TestOperatorStaleBootDiskRunsDisk0Uncertain(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.aged("instances/i-1/status", statusBody(runs, "disk0", w.two, ""), 2*time.Hour)
 	w.aged("instances/i-1/boot/disk1", "", 3*time.Hour)
 
@@ -1841,8 +1876,8 @@ func TestInstanceBoot(t *testing.T) {
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.ok("instance boot i-1 --disk 2", "Next boot: boots disk 2")
 
-	w.Instances["i-2"] = fakeaws.New("web")
-	w.Instances["i-3"] = fakeaws.New("web")
+	w.addAssigned("i-2")
+	w.addAssigned("i-3")
 	w.write("instances/i-2/status", statusBody(starts, "disk1", "img1", ""))
 	w.write("instances/i-2/boot/disk1", "")
 	w.write("instances/i-3/status", statusBody(runs, "disk0", "", ""))
@@ -1910,7 +1945,7 @@ func TestPendingInstallReboot(t *testing.T) {
 	if calls := w.Calls(); !slices.Equal(calls, []string{"ec2:RebootInstances(dry run) i-1", "ec2:RebootInstances i-1"}) {
 		t.Fatalf("expected only EC2 calls, got %v", calls)
 	}
-	w.Instances["i-2"] = fakeaws.New("web")
+	w.addAssigned("i-2")
 	w.write("instances/i-1/hold", "")
 	w.write("instances/i-2/hold", "")
 	w.write("instances/i-2/disk2/install", "")

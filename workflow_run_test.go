@@ -36,7 +36,7 @@ func startWorkflowCall(t *testing.T, w *world, action string, fn func(*call)) (w
 
 func TestStartWorkflowImplicitDeployStaleStatusNoWriteEvenWithYes(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
 	w.write("instances/i-1/boot/disk2", "")
@@ -63,7 +63,7 @@ func TestStartWorkflowImplicitDeployOutOfSyncMarkerNoWriteEvenWithYes(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld(t)
-			w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+			w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 			w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 			w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
 			w.write(tc.key, "")
@@ -83,7 +83,7 @@ func TestStartWorkflowImplicitDeployOutOfSyncMarkerNoWriteEvenWithYes(t *testing
 
 func TestStartWorkflowDeployExplicitDisk2UncertainRunNoWriteWithoutYes(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.aged("instances/i-1/status", statusBody(starts, "disk1", "a", "b"), 2*time.Hour)
 	w.write("instances/i-1/boot/disk1", "")
@@ -106,7 +106,7 @@ func TestStartWorkflowDeployExplicitDisk2UncertainRunNoWriteWithoutYes(t *testin
 func TestStartWorkflowImplicitDeployRefused(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "a", "b"))
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 
 	_, _, _, err := startWorkflowCall(t, w, "deploy", nil)
@@ -122,7 +122,7 @@ func TestStartWorkflowImplicitDeployRefused(t *testing.T) {
 
 func TestStartWorkflowSetupReplacesBrokenDefinition(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 	w.write(ownDisk2, "STAGE1_IMAGE=x\nSTAGE2_IMAGE=y\nbroken\n")
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
@@ -149,7 +149,7 @@ func TestStartWorkflowSetupReplacesBrokenDefinition(t *testing.T) {
 func TestStartWorkflowDeployNoWriteOnConfirmRefusal(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write(ownDisk1, "DEFINITION=web\n")
 
 	_, _, out, err := startWorkflowCall(t, w, "deploy", func(c *call) {
@@ -200,7 +200,7 @@ func TestStartWorkflowRepairHoldOnlyBrokenRequest(t *testing.T) {
 
 func TestStartWorkflowPartialRetryAfterDefinitionWrite(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 	w.write(ownDisk1, "STAGE1_IMAGE=x\n")
 	w.Fail = func(call string) (int, string) {
