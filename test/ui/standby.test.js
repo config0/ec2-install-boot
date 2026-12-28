@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 
 const base = 'http://127.0.0.1:8484/';
+const fakeAWS = 'http://127.0.0.1:8486/';
 const id = 'i-0ab100';
 const role = 'data/clickhouse/server';
 const pool = 'unassigned/' + role;
@@ -20,7 +21,7 @@ async function waitForServer() {
 
 (async () => {
   await waitForServer();
-  const launch = await fetch('http://127.0.0.1:8486/control/launch?name=clickhouse-01&standby=1', { method: 'POST' });
+  const launch = await fetch(fakeAWS + 'control/launch?name=clickhouse-01&standby=1', { method: 'POST' });
   assert.equal(await launch.text(), id);
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -46,6 +47,26 @@ async function waitForServer() {
     await machine.getByText('Unregistered', { exact: true }).first().waitFor();
     await machine.getByText('unassigned/data/clickhouse', { exact: true }).waitFor();
     await confirm('Enroll from tags', 'enroll');
+    await machine.getByText(/status must be newer than the standby hold/).waitFor();
+    assert.equal(await machine.getByRole('button').count(), 0);
+
+    // The launch already reported stays. Reboot through fake EC2 under the same hold.
+    const file = async key => (await fetch(fakeAWS + 'control/file?key=instances/' + id + '/' + key)).text();
+    const hold = await file('hold');
+    assert.match(hold, /^standby /);
+    const reboot = await fetch(fakeAWS, {
+      method: 'POST',
+      headers: { Authorization: 'Credential=AKIDOPERATOR/' },
+      body: new URLSearchParams({ Action: 'RebootInstances', 'InstanceId.1': id }),
+    });
+    assert.ok(reboot.ok, await reboot.text());
+    await page.waitForFunction(async id => {
+      const rows = await (await fetch('/api/standby')).json();
+      return rows.some(row => row.INSTANCE_ID === id && row.READY);
+    }, id, { polling: 500 });
+    assert.equal(await file('hold'), hold);
+    assert.match(await file('status'), /hold is in S3/);
+    await page.reload();
     await machine.getByText('Available', { exact: true }).waitFor();
     await machine.getByLabel('Reservation pool').fill(pool);
     await confirm('Reserve', 'reserve', { pool });

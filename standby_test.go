@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
@@ -42,8 +43,89 @@ func standbyCall(t *testing.T, args ...string) *call {
 func standbyFixture(w *world, id, pool string) {
 	w.Instances[id] = fakeaws.New("")
 	w.write(instanceFile(id, pool), "")
-	w.write(instanceFile(id, "hold"), "standby token")
+	w.aged(instanceFile(id, "hold"), "standby token", time.Minute)
 	w.write(instanceFile(id, "status"), statusBody(stays, "disk0", "", ""))
+}
+
+func TestStandbyLaunchBeforeEnrollment(t *testing.T) {
+	w := standbyWorld(t)
+	report := statusBody(stays, "disk0", "", "")
+	w.aged("instances/i-1/status", report, time.Minute)
+	w.ok("standby enroll i-1 --yes")
+	hold := w.bucket()["instances/i-1/hold"]
+	w.ok("standby enroll i-1 --yes", "already enrolled")
+	var rows []struct {
+		READY   bool
+		PROBLEM string
+	}
+	w.json("standby list", &rows)
+	if len(rows) != 1 || rows[0].READY || !strings.Contains(rows[0].PROBLEM, "status") {
+		t.Fatalf("report before enrollment: %+v", rows)
+	}
+	w.refused("standby reserve i-1 unassigned/data --yes", "status")
+	w.refused("standby assign data/db/server --id i-1 --yes", "status")
+	w.refused("standby assign data/db/server --yes", "status")
+
+	// Only S3's timestamp changes. The memory OS can report the same contents.
+	w.aged("instances/i-1/status", report, -time.Second)
+	w.json("standby list", &rows)
+	if len(rows) != 1 || !rows[0].READY {
+		t.Fatalf("report under hold: %+v", rows)
+	}
+	w.ok("standby reserve i-1 unassigned/data --yes")
+	w.ok("standby assign data/db/server --id i-1 --yes")
+	if w.bucket()["instances/i-1/hold"] != hold {
+		t.Fatal("standby hold changed")
+	}
+}
+
+func TestStandbyReportAfterHold(t *testing.T) {
+	at := time.Unix(100, 0)
+	hold := object{found: true, etag: "hold"}
+	report := object{found: true, etag: "report"}
+	h := entry{key: "instances/i-1/hold", modified: at, etag: hold.etag}
+	r := entry{key: "instances/i-1/status", modified: at.Add(time.Millisecond), etag: report.etag}
+	if !standbyReportAfterHold("i-1", []entry{h, r}, hold, report) {
+		t.Fatal("later status in the same second was ignored")
+	}
+	for _, entries := range [][]entry{
+		{h}, {r},
+		{h, {key: r.key, modified: at, etag: r.etag}},
+		{{key: h.key, etag: h.etag}, r},
+		{h, {key: r.key, etag: r.etag}},
+		{{key: h.key, modified: at, etag: "different"}, r},
+	} {
+		if standbyReportAfterHold("i-1", entries, hold, report) {
+			t.Errorf("accepted incomplete or stale listing: %+v", entries)
+		}
+	}
+}
+
+func TestStandbyIncompleteFleet(t *testing.T) {
+	w := standbyWorld(t)
+	standbyFixture(w, "i-1", "unassigned/"+standbyRole)
+	standbyFixture(w, "i-2", "unassigned")
+	deny := "s3:GetObject used/i-2"
+	w.Fail = func(call string) (int, string) {
+		if call == deny {
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	var rows []struct {
+		INSTANCE_ID, PROBLEM string
+		READY                bool
+	}
+	w.json("standby list", &rows)
+	if len(rows) != 2 || rows[0].INSTANCE_ID != "i-1" || !rows[0].READY ||
+		rows[1].INSTANCE_ID != "i-2" || rows[1].READY || !strings.Contains(rows[1].PROBLEM, "used/i-2") {
+		t.Fatalf("incomplete evidence: %+v", rows)
+	}
+	w.refused("standby assign data/db/server --yes", "used/i-2")
+	for _, deny = range []string{"ec2:DescribeInstances", "s3:ListBucket"} {
+		w.fails("standby list", "AccessDenied")
+		w.refused("standby assign data/db/server --yes", "AccessDenied")
+	}
 }
 
 func TestStandbyLifecycle(t *testing.T) {
@@ -75,7 +157,7 @@ func TestStandbyLifecycle(t *testing.T) {
 	if err := standbyAssign(ctx, standbyCall(t, standbyRole, "i-1")); err == nil || !strings.Contains(err.Error(), "status") {
 		t.Fatal(err)
 	}
-	w.write("instances/i-1/status", statusBody(stays, "disk0", "", ""))
+	w.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), -time.Second)
 	w.Instances["i-1"].Tags[roleIDTag] = "role-2"
 	check(standbyReserve, "i-1", "unassigned/data")
 	if err := standbyAssign(ctx, standbyCall(t, "other/app/client", "i-1")); err == nil || !strings.Contains(err.Error(), "outside") {

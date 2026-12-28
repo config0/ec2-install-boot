@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -22,6 +21,15 @@ type standbyMachine struct {
 
 func (s standbyMachine) ready() bool {
 	return s.Problem == "" && validPool(s.Marker)
+}
+
+// Compare times from one S3 listing. A report from the launch can say stays
+// before the memory OS has seen the standby hold.
+func standbyReportAfterHold(id string, entries []entry, hold, report object) bool {
+	h, _ := entryForKey(entries, instanceFile(id, "hold"))
+	r, _ := entryForKey(entries, instanceFile(id, "status"))
+	return report.found && !h.modified.IsZero() && r.modified.After(h.modified) &&
+		h.etag == hold.etag && r.etag == report.etag
 }
 
 // Inspect the request underneath hold. A new launch may not have reported yet.
@@ -140,14 +148,18 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 		return s, err
 	}
 	s.Problem = cleanStandby(id, names, report)
-	if !report.found && s.Problem == "" && !s.unregistered {
+	if s.Problem == "" && !s.unregistered && !standbyReportAfterHold(id, entries, hold, report) {
 		s.awaitingStatus = true
-		s.Problem = instanceFile(id, "status") + " is missing, waiting for the memory OS"
+		if report.found {
+			s.Problem = instanceFile(id, "status") + " must be newer than the standby hold, waiting for the memory OS"
+		} else {
+			s.Problem = instanceFile(id, "status") + " is missing, waiting for the memory OS"
+		}
 	}
 	return s, nil
 }
 
-func (a *account) standbyFleet(ctx context.Context, roles roleCatalog) ([]standbyMachine, error) {
+func (a *account) standbyFleet(ctx context.Context, roles roleCatalog, forSelection bool) ([]standbyMachine, error) {
 	known, err := a.instances(ctx, "tag-key", bucketTag)
 	if err != nil {
 		return nil, err
@@ -174,7 +186,10 @@ func (a *account) standbyFleet(ctx context.Context, roles roleCatalog) ([]standb
 	for _, id := range slices.Sorted(maps.Keys(ids)) {
 		s, err := a.inspectStandby(ctx, id, roles, false)
 		if err != nil {
-			return nil, err
+			if forSelection {
+				return nil, err
+			}
+			s.Problem = err.Error()
 		}
 		if s.unregistered && s.Problem == "" {
 			s.Problem = "missing membership under " + instanceFile(id, "")
@@ -190,7 +205,7 @@ func standbyList(ctx context.Context, c *call) error {
 	if err != nil && !errors.As(err, &invalid) {
 		return err
 	}
-	fleet, err := c.standbyFleet(ctx, roles)
+	fleet, err := c.standbyFleet(ctx, roles, false)
 	if err != nil {
 		return err
 	}
@@ -211,7 +226,7 @@ func standbyList(ctx context.Context, c *call) error {
 
 // The fleet is sorted by ID, so the first machine wins ties at each depth.
 func (a *account) selectStandby(ctx context.Context, roles roleCatalog, role string) (string, error) {
-	fleet, err := a.standbyFleet(ctx, roles)
+	fleet, err := a.standbyFleet(ctx, roles, true)
 	if err != nil {
 		return "", err
 	}
@@ -376,17 +391,14 @@ func (a *account) commitStandby(ctx context.Context, source standbyMachine, targ
 	id := source.id
 	assign := roleID != ""
 	if source.unregistered {
-		source.hold = "standby " + rand.Text()
-		if err := a.put(ctx, instanceFile(id, "hold"), []byte(source.hold), &object{}); err != nil {
-			return err
-		}
-		hold, err := a.bucket.read(ctx, instanceFile(id, "hold"))
+		token, err := a.writeHold(ctx, id, "standby", object{})
 		if err != nil {
 			return err
 		}
-		if string(hold.data) != source.hold {
-			return fmt.Errorf("%s changed", instanceFile(id, "hold"))
+		if err := a.verifyWrittenHold(ctx, id, token); err != nil {
+			return err
 		}
+		source.hold = token
 	}
 	if assign {
 		if err := a.put(ctx, "used/"+id, nil, &object{}); err != nil {

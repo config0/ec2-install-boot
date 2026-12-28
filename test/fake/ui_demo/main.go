@@ -484,16 +484,17 @@ func main() {
 		id := fmt.Sprintf("i-0%016x", time.Now().UnixNano()&0xfffffffffffffff)
 		disk2 := r.URL.Query().Get("disk2") == "1"
 		m := machine(r.URL.Query().Get("name"), 0, disk2)
+		msg := "nothing is pending in S3, and disk 0 has no stage 1: staying in the memory OS. Put disk1/install in S3 to install disk 1"
 		if r.URL.Query().Get("standby") == "1" {
 			id = "i-0ab100"
 			m.Tags["ec2-install-boot-pool"] = "unassigned/data/clickhouse"
+			msg = "refusing the request: missing membership under instances/" + id + "/"
 		} else {
 			assign(id, "default")
 		}
 		srv.Edit(func(all map[string]*fakeaws.Instance) { all[id] = m })
 		at := time.Now()
 		writeBootDisk0At(id, at.Add(-time.Second))
-		msg := "nothing is pending in S3, and disk 0 has no stage 1: staying in the memory OS. Put disk1/install in S3 to install disk 1"
 		writeStatusAt(id, "stays", "disk0", "", "", at, msg)
 		fmt.Fprint(w, id)
 	})

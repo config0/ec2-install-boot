@@ -31,7 +31,7 @@ ec2-install-boot role create ops/web/server --definition web-v41
 Enable instance tags in metadata. Launch with `ec2-install-boot-bucket=my-bucket` and
 `ec2-install-boot-pool=unassigned/ops/web`. Verify the account, region, bucket and new EC2 ID.
 Enrollment with `--yes` confirms a new, clean, trusted launch. Wait for the memory OS to report
-and check `READY` before assigning the instance.
+under the [standby hold](#standby-and-instance-reuse) and check `READY` before assigning the instance.
 
 ```sh
 ec2-install-boot standby enroll i-0abc123 --yes
@@ -282,9 +282,14 @@ Read every page of raw keys, including trailing slashes. A failed read cannot pr
 Inspect errors even under hold. Keep a blocked machine in memory for inspection. Emergency
 hold remains available. Neither `--yes` nor a reboot repairs ownership.
 
-Pool enrollment writes a standby hold. A ready standby needs a running instance reporting
-`stays` in the memory OS under that hold. The underlying request must be state 2, with no OS
-selected, installed image, pending work or disk overrides. An emergency hold blocks allocation.
+Pool enrollment writes a standby hold. Before reservation or assignment, the memory OS must
+report `stays` on `disk0` with both OS images blank. In the same S3 listing, the `LastModified`
+time of `status` must be strictly later than the time of the current `hold`.
+
+If the instance already booted before enrollment, leave the standby hold unchanged. Wait for
+a fresh report or reboot the instance through EC2 so the memory OS reads the hold and reports
+again. Check `standby list` for `READY`. The instance must be running and the underlying request
+must be state 2, with no OS selected, pending work or disk overrides. An emergency hold blocks allocation.
 Held status and SSM cannot prove clean disks or retired access. Verify both independently.
 
 For `ops/web/server`, automatic assignment tries ready machines in `unassigned/ops/web/server`,
