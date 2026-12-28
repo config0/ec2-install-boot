@@ -79,6 +79,32 @@ func TestStandbyLaunchBeforeEnrollment(t *testing.T) {
 	}
 }
 
+func TestStandbyDirectEnrollmentDuringLaunch(t *testing.T) {
+	w := standbyWorld(t)
+	tags := w.Instances["i-1"].Tags
+	delete(tags, poolTag)
+	tags[roleIDTag] = "role-1"
+	report := statusBody(stays, "disk0", "", "") + "missing membership under instances/i-1/\n"
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject used/i-1" {
+			objects := w.bucket()
+			_, claimed := objects["used/i-1"]
+			_, assigned := objects["instances/i-1/assigned/"+standbyRole]
+			if claimed && !assigned {
+				w.write("instances/i-1/status", report)
+			}
+		}
+		return 0, ""
+	}
+	w.ok("standby enroll i-1 --yes")
+	if w.bucket()["instances/i-1/status"] != report {
+		t.Fatal("missing launch report during claim")
+	}
+	for _, key := range []string{"used/i-1", "instances/i-1/hold", "instances/i-1/prepare", "instances/i-1/assigned/" + standbyRole} {
+		w.has(key, true)
+	}
+}
+
 func TestStandbyReportAfterHold(t *testing.T) {
 	at := time.Unix(100, 0)
 	hold := object{found: true, etag: "hold"}
@@ -125,6 +151,79 @@ func TestStandbyIncompleteFleet(t *testing.T) {
 	for _, deny = range []string{"ec2:DescribeInstances", "s3:ListBucket"} {
 		w.fails("standby list", "AccessDenied")
 		w.refused("standby assign data/db/server --yes", "AccessDenied")
+	}
+}
+
+func TestStandbyListBeforeClaimRead(t *testing.T) {
+	w := standbyWorld(t)
+	describes := 0
+	w.Fail = func(call string) (int, string) {
+		if call == "ec2:DescribeInstances" {
+			describes++
+			if describes == 2 { // The fleet was discovered, but inspecting the launch failed.
+				return http.StatusForbidden, "AccessDenied"
+			}
+		}
+		return 0, ""
+	}
+	var rows []map[string]any
+	w.json("standby list", &rows)
+	if len(rows) != 1 || rows[0]["USED"] != nil || rows[0]["ENROLLABLE"] != false ||
+		rows[0]["READY"] != false || !strings.Contains(strJSON(rows[0]["PROBLEM"]), "AccessDenied") {
+		t.Fatalf("unread claim: %v", rows)
+	}
+}
+
+func TestStandbyListUnreadableCatalog(t *testing.T) {
+	w := standbyWorld(t)
+	standbyFixture(w, "i-2", "unassigned")
+	denyCatalog := true
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:ListBucket" && denyCatalog {
+			denyCatalog = false // Only the role catalog listing fails.
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	var rows []map[string]any
+	w.json("standby list", &rows)
+	if len(rows) != 2 {
+		t.Fatalf("standby rows: %v", rows)
+	}
+	for _, row := range rows {
+		if row["ENROLLABLE"] != false || row["READY"] != false || !strings.Contains(strJSON(row["PROBLEM"]), "teams/") {
+			t.Fatalf("unverified role catalog: %v", row)
+		}
+	}
+}
+
+func TestStandbyBlockedEnrollment(t *testing.T) {
+	for _, bad := range []string{"bucket", "hold", "disk1/definition.env", "catalog", "definition", "status"} {
+		t.Run(bad, func(t *testing.T) {
+			w := standbyWorld(t)
+			tags := w.Instances["i-1"].Tags
+			w.write("instances/i-1/status", statusBody(stays, "disk0", "", ""))
+			switch bad {
+			case "bucket":
+				tags[bucketTag] = "other"
+			case "hold":
+				w.write("instances/i-1/hold", "standby interrupted")
+			case "catalog":
+				w.write("teams/data/db/server/role-3.id", "")
+			case "definition":
+				delete(tags, poolTag)
+				tags[roleIDTag] = "role-1"
+				w.write(roleFile(standbyRole), "DEFINITION=missing\n")
+			default:
+				w.write(instanceFile("i-1", bad), "")
+			}
+			var rows []map[string]any
+			w.json("standby list", &rows)
+			if len(rows) != 1 || rows[0]["ENROLLABLE"] != false || rows[0]["READY"] != false || strJSON(rows[0]["PROBLEM"]) == "" {
+				t.Fatalf("blocked launch: %v", rows)
+			}
+			w.refused("standby enroll i-1 --yes")
+		})
 	}
 }
 
@@ -199,6 +298,12 @@ func TestStandbyLaunchPlacement(t *testing.T) {
 			}
 			if tc.role != "-" {
 				tags[roleIDTag] = tc.role
+			}
+			var rows []map[string]any
+			w.json("standby list", &rows)
+			if len(rows) != 1 || rows[0]["ENROLLABLE"] != tc.valid || rows[0]["READY"] != false ||
+				!strings.Contains(strJSON(rows[0]["PROBLEM"]), "missing membership") {
+				t.Fatalf("launch placement: %v", rows)
 			}
 			before := w.bucket()
 			err := standbyEnroll(t.Context(), standbyCall(t, "i-1"))

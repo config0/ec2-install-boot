@@ -17,6 +17,7 @@ type standbyMachine struct {
 	ec2 instance
 	membership
 	hold, markerETag                        string
+	claimRead                               bool
 	preparing, unregistered, awaitingStatus bool
 }
 
@@ -85,6 +86,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 	if err != nil {
 		return s, err
 	}
+	s.claimRead = true
 	if ownClaim {
 		if err := checkEmptyMarker("used/"+id, used); err != nil {
 			return s, err
@@ -192,7 +194,7 @@ func (a *account) standbyFleet(ctx context.Context, roles roleCatalog, forSelect
 			}
 			s.Problem = err.Error()
 		}
-		if s.unregistered && s.Problem == "" {
+		if forSelection && s.unregistered && s.Problem == "" {
 			s.Problem = "missing membership under " + instanceFile(id, "")
 		}
 		fleet = append(fleet, s)
@@ -201,25 +203,44 @@ func (a *account) standbyFleet(ctx context.Context, roles roleCatalog, forSelect
 }
 
 func standbyList(ctx context.Context, c *call) error {
-	roles, err := c.roleCatalog(ctx)
-	var invalid mistake
-	if err != nil && !errors.As(err, &invalid) {
-		return err
-	}
+	roles, catalogErr := c.roleCatalog(ctx)
 	fleet, err := c.standbyFleet(ctx, roles, false)
 	if err != nil {
 		return err
 	}
+	if catalogErr != nil && len(fleet) == 0 {
+		return catalogErr
+	}
 	var rows []record
 	for _, s := range fleet {
-		if invalid != "" {
-			s.Problem = string(invalid)
+		var used any
+		if s.claimRead {
+			used = s.Used
+		}
+		enrollable := false
+		problem := catalogErr
+		if s.unregistered && s.Problem == "" {
+			s.Problem = "missing membership under " + instanceFile(s.id, "")
+			if problem == nil {
+				_, role, err := s.enrollmentPlacement(roles)
+				if err == nil && role != "" {
+					_, err = c.assignmentDefinition(ctx, role)
+				}
+				enrollable = err == nil
+				problem = err
+			}
+		}
+		if problem != nil {
+			if s.Problem != "" {
+				s.Problem += ". "
+			}
+			s.Problem += problem.Error()
 		}
 		rows = append(rows, record{
 			{"INSTANCE_ID", s.id}, {"NAME", s.ec2.name}, {"EC2_STATE", s.ec2.state},
 			{"MEMBERSHIP", s.Marker}, {"ROLE", s.Role}, {"ROLE_ID", s.RoleID},
 			{"POOL_TAG", s.ec2.pool}, {"ROLE_TAG", s.ec2.roleID}, {"PROBLEM", s.Problem},
-			{"USED", s.Used}, {"READY", s.ready()}, {"PREPARING", s.preparing},
+			{"USED", used}, {"ENROLLABLE", enrollable}, {"READY", s.ready()}, {"PREPARING", s.preparing},
 		})
 	}
 	return c.printTable(rows)
@@ -274,6 +295,13 @@ func standbyAssign(ctx context.Context, c *call) error {
 	return c.changeStandby(ctx, id, "", role)
 }
 
+func (s standbyMachine) enrollmentPlacement(roles roleCatalog) (pool, role string, err error) {
+	if s.hold != "" {
+		return "", "", refusal{msg: s.id + ": hold without membership, inspect the interrupted operation"}
+	}
+	return launchPlacement(s.ec2, roles)
+}
+
 func launchPlacement(i instance, roles roleCatalog) (pool, role string, err error) {
 	if i.hasPool == i.hasRoleID {
 		return "", "", fmt.Errorf("set exactly one of %s and %s", poolTag, roleIDTag)
@@ -307,6 +335,12 @@ func (b bucket) assignmentDefinition(ctx context.Context, role string) (assignme
 		return assignmentSettings{}, fmt.Errorf("%s names missing %s", key, definitionFile(name))
 	}
 	return assignmentSettings{name, f.d, shared.d}, nil
+}
+
+// Both an assignment and an exact role pool name a role. Broader pools have no ID.
+func (roles roleCatalog) targetRoleID(target string) string {
+	_, scope, _ := strings.Cut(target, "/")
+	return roles[scope]
 }
 
 // Bind the approval to the resolved move, including automatic selection and
@@ -350,10 +384,7 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 				c.say("%s already enrolled as %s", id, s.Marker)
 				return nil
 			}
-			if s.hold != "" {
-				return refusal{msg: id + ": hold without membership, inspect the interrupted operation"}
-			}
-			pool, role, err = launchPlacement(s.ec2, roles)
+			pool, role, err = s.enrollmentPlacement(roles)
 			if err != nil {
 				return err
 			}
@@ -381,7 +412,8 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 		} else if err := roles.verifyPool(pool); err != nil {
 			return err
 		}
-		confirmation := c.standbyConfirmation(s, target, roles[role], def)
+		roleID := roles.targetRoleID(target)
+		confirmation := c.standbyConfirmation(s, target, roleID, def)
 		if c.yes && c.confirmation != "" && c.confirmation != confirmation {
 			return changedError("the standby preview for " + id)
 		}
@@ -403,7 +435,7 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 			msg := fmt.Sprintf("%s in %s (%v): %s to %s%s. %s with --yes", id, c.account.name, s.ec2.volumes, source, target, detail, confirm)
 			return refusal{yes: true, confirmation: confirmation, msg: msg}
 		}
-		if err := c.commitStandby(ctx, s, target, roles[role], def.name); err != nil {
+		if err := c.commitStandby(ctx, s, target, roleID, def.name); err != nil {
 			return fmt.Errorf("%s: could not verify transition to %s. Inspect membership and hold before retrying: %w", id, target, err)
 		}
 		c.say("%s: %s%s. Hold retained", id, target, detail)
@@ -413,7 +445,7 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 
 func (a *account) commitStandby(ctx context.Context, source standbyMachine, target, roleID, definitionName string) error {
 	id := source.id
-	assign := roleID != ""
+	role, assign := strings.CutPrefix(target, "assigned/")
 	if source.unregistered {
 		token, err := a.writeHold(ctx, id, "standby", object{})
 		if err != nil {
@@ -433,11 +465,10 @@ func (a *account) commitStandby(ctx context.Context, source standbyMachine, targ
 	if err != nil {
 		return err
 	}
+	if roles.targetRoleID(target) != roleID {
+		return fmt.Errorf("role ID changed for %s", target)
+	}
 	if assign {
-		role := strings.TrimPrefix(target, "assigned/")
-		if roles[role] != roleID {
-			return fmt.Errorf("role ID changed for %s", target)
-		}
 		def, err := a.assignmentDefinition(ctx, role)
 		if err != nil {
 			return err
@@ -496,7 +527,7 @@ func (a *account) commitStandby(ctx context.Context, source standbyMachine, targ
 	if result.Problem != "" && !(source.unregistered && result.awaitingStatus) {
 		return errors.New(result.Problem)
 	}
-	if result.Marker != target || result.RoleID != roleID || result.preparing != assign || result.hold != source.hold {
+	if result.Marker != target || roles.targetRoleID(target) != roleID || result.preparing != assign || result.hold != source.hold {
 		return errors.New("membership, preparation or hold changed during verification")
 	}
 	return nil
