@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -227,6 +228,52 @@ func TestMembershipS3Reads(t *testing.T) {
 				}
 			} else if err != nil || (m.Problem == "") != (tc.want == "") || !strings.Contains(m.Problem, tc.want) || !m.Used {
 				t.Fatalf("want problem %q, got %+v, %v", tc.want, m, err)
+			}
+		})
+	}
+}
+
+func TestRoleCatalogListPages(t *testing.T) {
+	for _, size := range []int{0, 1} {
+		t.Run(fmt.Sprintf("last ID size %d", size), func(t *testing.T) {
+			var pages atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if q.Get("prefix") != "teams/" || q.Get("list-type") != "2" {
+					t.Errorf("unexpected request %s", r.URL)
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				pages.Add(1)
+				fmt.Fprint(w, "<ListBucketResult>")
+				switch q.Get("continuation-token") {
+				case "":
+					fmt.Fprint(w, "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>")
+					for i := 1; i <= 3; i++ {
+						fmt.Fprintf(w, "<Contents><Key>teams/t/a/r%d/definition.env</Key><Size>40</Size></Contents>", i)
+						if i < 3 {
+							fmt.Fprintf(w, "<Contents><Key>teams/t/a/r%d/role-%d.id</Key><Size>0</Size></Contents>", i, i)
+						}
+					}
+				case "next":
+					fmt.Fprintf(w, "<Contents><Key>teams/t/a/r3/role-3.id</Key><Size>%d</Size></Contents>", size)
+				default:
+					t.Errorf("unexpected page %s", r.URL)
+				}
+				fmt.Fprint(w, "</ListBucketResult>")
+			}))
+			defer server.Close()
+			b := newBucket(aws.Config{Region: "eu-west-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: &server.URL}, "b")
+			roles, err := b.roleCatalog(t.Context())
+			if pages.Load() != 2 {
+				t.Errorf("got %d list requests, want 2", pages.Load())
+			}
+			if size == 0 {
+				if err != nil || len(roles) != 3 || roles["t/a/r3"] != "role-3" {
+					t.Fatalf("got %v, %v", roles, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "teams/t/a/r3/role-3.id must be empty") {
+				t.Fatalf("expected nonempty ID error, got %v", err)
 			}
 		})
 	}

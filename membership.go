@@ -66,13 +66,16 @@ func (b bucket) roleCatalog(ctx context.Context) (roleCatalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	for role, id := range roles {
-		key := "teams/" + role + "/" + id + ".id"
-		o, err := b.read(ctx, key)
+	// Some S3 fakes omit Size. Only read those IDs after validating all paths.
+	for _, e := range entries {
+		if e.size != nil || !strings.HasSuffix(e.key, ".id") {
+			continue
+		}
+		o, err := b.read(ctx, e.key)
 		if err != nil {
 			return nil, err
 		}
-		if err := checkEmptyMarker(key, o); err != nil {
+		if err := checkEmptyMarker(e.key, o); err != nil {
 			return nil, err
 		}
 	}
@@ -100,6 +103,9 @@ func catalogFromListing(entries []entry) (roleCatalog, error) {
 		}
 		if !roleIDFilePattern.MatchString(file) {
 			return nil, mistakef("invalid role ID file %q", e.key)
+		}
+		if e.size != nil && *e.size != 0 {
+			return nil, mistakef("%s must be empty", e.key)
 		}
 		id := strings.TrimSuffix(file, ".id")
 		if prior := roles[role]; prior != "" {

@@ -256,6 +256,7 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request) {
 	}
 	type content struct {
 		Key          string
+		Size         int64
 		LastModified string
 		ETag         string
 	}
@@ -271,7 +272,7 @@ func (s *Server) listObjects(w http.ResponseWriter, r *http.Request) {
 			if data, readErr := os.ReadFile(name); readErr == nil {
 				tag = etag(data)
 			}
-			all = append(all, content{key, info.ModTime().UTC().Format("2006-01-02T15:04:05.000Z"), tag})
+			all = append(all, content{key, info.Size(), info.ModTime().UTC().Format("2006-01-02T15:04:05.000Z"), tag})
 		}
 		return err
 	})

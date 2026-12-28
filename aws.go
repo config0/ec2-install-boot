@@ -63,6 +63,7 @@ func (b bucket) get(ctx context.Context, key string) (data []byte, found bool, e
 // entry is one object in a listing.
 type entry struct {
 	key      string
+	size     *int64
 	modified time.Time
 	etag     string
 }
@@ -84,7 +85,7 @@ func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders b
 			// The S3 console makes an object with this name for each folder.
 			if includeFolders || !strings.HasSuffix(*o.Key, "/") {
 				entries = append(entries, entry{
-					key: *o.Key, modified: aws.ToTime(o.LastModified), etag: aws.ToString(o.ETag),
+					key: *o.Key, size: o.Size, modified: aws.ToTime(o.LastModified), etag: aws.ToString(o.ETag),
 				})
 			}
 		}
