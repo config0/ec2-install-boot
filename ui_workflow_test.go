@@ -109,6 +109,17 @@ func TestUIWorkflowAdviceStandby(t *testing.T) {
 	u.workflowAdviceReadOnly("i-2", "standby is ready", "standby list")
 }
 
+func TestUIWorkflowAdviceFirstInstall(t *testing.T) {
+	u := newUI(t)
+	u.write("instances/i-1/prepare", "")
+	u.write(holdKey, "standby original")
+	u.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), time.Minute)
+	u.ok("instance install i-1 --disk 1 --yes")
+	u.workflowAdviceReadOnly("i-1", "instance show i-1", "instance reboot i-1", "only if", "has not rebooted")
+	u.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), -time.Second)
+	u.workflowAdviceReadOnly("i-1", "first install failed", "STATUS_LOG", "instance show i-1", "before retrying")
+}
+
 func TestUIWorkflowWatchCodes(t *testing.T) {
 	reqAgo := 30 * time.Minute
 	u := newUI(t)

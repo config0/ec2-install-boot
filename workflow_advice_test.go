@@ -66,14 +66,35 @@ func TestWorkflowAdviceStandbyEnrollment(t *testing.T) {
 }
 
 func TestWorkflowAdviceFirstInstallPending(t *testing.T) {
-	w := newWorld(t)
-	w.write("instances/i-1/prepare", "")
-	w.write("instances/i-1/boot/disk0", "")
-	w.write("instances/i-1/disk1/install", "")
-	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
-	out := w.ok("workflow i-1", "Wait for the memory OS")
-	if strings.Contains(out, "workflow repair") || strings.Contains(out, "reboot") {
-		t.Fatalf("advice could interrupt the first install: %s", out)
+	const prefix = "instances/i-1/"
+	for _, tc := range []struct {
+		name, word                     string
+		bootAge, installAge, reportAge time.Duration
+		want                           string
+	}{
+		{"no report", "", time.Minute, time.Minute, 0, "instance reboot i-1"},
+		{"previous stays", stays, time.Minute, 3 * time.Minute, 2 * time.Minute, "instance reboot i-1"},
+		{"previous runs", runs, 3 * time.Minute, time.Minute, 2 * time.Minute, "instance reboot i-1"},
+		{"installing", runs, 2 * time.Minute, time.Minute, 0, "Wait for the memory OS"},
+		{"failed", stays, 2 * time.Minute, time.Minute, 0, "before retrying"},
+		{"stale runs", runs, 13 * time.Minute, 12 * time.Minute, 11 * time.Minute, "workflow watch i-1 --once"},
+		{"overdue", runs, lateInstall + time.Minute, lateInstall + time.Minute, 0, "15 minutes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.aged(prefix+"prepare", "", time.Hour)
+			w.aged(prefix+bootDisk0, "", tc.bootAge)
+			w.aged(prefix+"disk1/install", "", tc.installAge)
+			if tc.word != "" {
+				w.aged(prefix+"status", statusBody(tc.word, "disk0", "", ""), tc.reportAge)
+			}
+			out := w.ok("workflow i-1", tc.want, "instance show i-1")
+			for _, bad := range []string{"workflow resume", "workflow repair", "--yes", "Wait for the memory OS", "instance reboot i-1"} {
+				if bad != tc.want && strings.Contains(out, bad) {
+					t.Errorf("unexpected %q in first install advice: %s", bad, out)
+				}
+			}
+		})
 	}
 }
 

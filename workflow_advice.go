@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 func workflowAdviceCLI(ctx context.Context, c *call) error {
@@ -24,6 +25,9 @@ func workflowAdviceCLI(ctx context.Context, c *call) error {
 }
 
 func workflowRunsDescription(m machine, op operatorView) string {
+	if op.preparing && operatorInstallPending(m) && op.statusWord == runs {
+		return "the memory OS last reported runs"
+	}
 	run := operatorRunningOS(m)
 	if !run.Certain {
 		if op.statusWord == "" {
@@ -121,6 +125,32 @@ func (c *call) sayStandbyAdvice(ctx context.Context, m machine) error {
 	return nil
 }
 
+func (c *call) sayFirstInstallAdvice(m machine, op operatorView) {
+	watch, ok := inferWorkflowWatch(m.files)
+	// The utility writes boot/disk0 first. A retry can keep an older install marker.
+	if !ok || !op.statusSince.After(watch.RequestAt) || !op.statusSince.After(op.disk1InstallSince) ||
+		!op.statusSince.After(op.disk2InstallSince) || op.currentBoot != "disk0" {
+		c.say("The first install is queued. Verify the target disk with ec2-install-boot instance show %s", m.id)
+		c.say("Run ec2-install-boot instance reboot %s only if you confirm the instance has not rebooted for this install.", m.id)
+		return
+	}
+	if op.statusWord == stays {
+		c.say("The first install failed. The memory OS reported stays with the install still pending.")
+		c.say("Check STATUS_LOG with ec2-install-boot instance show %s and fix the cause before retrying.", m.id)
+		return
+	}
+	now := time.Now()
+	if reason, overdue := workflowWatchInstallOverdue(m, watch, now); overdue {
+		c.say("%s. Inspect STATUS_LOG with ec2-install-boot instance show %s", reason, m.id)
+		return
+	}
+	if now.Sub(op.statusSince) >= workflowWatchHearTimeout {
+		c.say("The last runs report is stale. Check ec2-install-boot instance show %s and use ec2-install-boot workflow watch %s --once to check SSM progress.", m.id, m.id)
+		return
+	}
+	c.say("Wait for the memory OS to finish the first install and report stays. Check ec2-install-boot instance show %s", m.id)
+}
+
 func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView) error {
 	if m.state == "running" {
 		c.say("%s: %s", m.label(), workflowRunsDescription(m, op))
@@ -163,7 +193,7 @@ func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView
 	}
 	if op.actionLimit != "" {
 		if op.preparing && operatorInstallPending(m) && !op.hold && len(op.errs) == 0 {
-			c.say("Wait for the memory OS to finish the first install and report stays. Check ec2-install-boot instance show %s", id)
+			c.sayFirstInstallAdvice(m, op)
 		} else {
 			c.say("%s: %s", m.label(), op.actionLimit)
 		}
