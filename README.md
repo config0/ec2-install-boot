@@ -613,6 +613,8 @@ Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACT
 | `GET /api/check` | Findings JSON |
 | `GET /api/instances` | All machines. `?definition=NAME` filters |
 | `GET /api/instances/ID` | One machine, same fields as `instance show --json` |
+| `GET /api/roles` | Array of application roles with `ROLE`, `ROLE_ID`, `DEFINITION` and `PROBLEM` |
+| `GET /api/standby` | Array of all known IDs with `INSTANCE_ID`, `NAME`, `EC2_STATE`, `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `POOL_TAG`, `ROLE_TAG`, `PROBLEM` and booleans `USED`, `READY`, `PREPARING` |
 | `GET /api/definitions` | Definition names |
 | `GET /api/definitions/NAME` | Keys, sources and `ETAG` for edits |
 | `GET /api/scripts` | Script names |
@@ -623,6 +625,25 @@ Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACT
 Use `DISK2_ATTACHED` to tell whether EC2 sees disk 2. `DISK2_SETTINGS_ACTIVE` tells you whether the Go utility
 looks up settings for disk 2. Settings can remain in S3 after the operator detaches
 the volume. A broken definition can also leave `DISK2_DEFINITION` empty while the volume is attached.
+
+**Application roles and standby machines**
+
+Instance list and show include `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `USED` and `PREPARING`. See `ERRORS` for problems.
+Use lowercase team/application/role paths. A pool starts with `unassigned` and may include the first one,
+two or all three components of a role path.
+
+| Method and path | JSON body |
+|---|---|
+| `POST /api/roles/create` | `{"role":"data/db/server","definition":"web"}` |
+| `POST /api/roles/set` | `{"role":"data/db/server","definition":"web"}` |
+| `POST /api/roles/delete` | `{"role":"data/db/server","yes":true}` |
+| `POST /api/standby/enroll` | `{"id":"i-0abc123","yes":true}` |
+| `POST /api/standby/reserve` | `{"id":"i-0abc123","pool":"unassigned/data/db","yes":true}` |
+| `POST /api/standby/assign` | `{"role":"data/db/server","id":"i-0abc123","yes":true}` |
+
+Omit `yes` to review the confirmation. On enrollment, `yes` confirms a new, clean, trusted launch.
+The Go utility reads the EC2 pool or role ID tag. For assignment, omit `id` for automatic selection.
+Include the selected ID when confirming a specific machine.
 
 **Instance settings and actions**
 
@@ -809,6 +830,19 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       Change the keys given and keep the others. An empty value removes a key: --transition=
   definition delete NAME
       Refused while an instance uses it.
+  role list [--json]
+  role create ROLE --definition NAME
+      ROLE is a lowercase team/application/role path. NAME is a shared definition.
+  role set ROLE --definition NAME
+  role delete ROLE [--yes]
+  standby list [--json]
+      Show membership and readiness for every known instance.
+  standby enroll ID [--yes]
+      Use the EC2 pool or role ID tag. --yes confirms a new, clean, trusted launch.
+  standby reserve ID POOL [--yes]
+      POOL is unassigned, optionally followed by /team, /team/application or /team/application/role.
+  standby assign ROLE [--id ID] [--yes]
+      Without --id the Go utility selects a matching standby instance.
   script list [--json]
   script show NAME
       The script itself, on stdout.
@@ -863,7 +897,7 @@ On the instance, with the bucket from its tags:
   self get KEY
       Write an object of the bucket to stdout.
   self delete KEY
-      Delete an object of the bucket.
+      Delete a bucket object except protected membership, role, preparation, use and lock keys.
   self status runs|stays|starts [BOOT DISK1 DISK2]
       Write instances/<id>/status, with the last lines of the boot service.
   self boot disk1|disk2
