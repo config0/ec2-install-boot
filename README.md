@@ -709,7 +709,7 @@ Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACT
 | `GET /api/instances` | All machines. `?definition=NAME` filters |
 | `GET /api/instances/ID` | One machine, same fields as `instance show --json` |
 | `GET /api/roles` | Array of application roles with `ROLE`, `ROLE_ID`, `DEFINITION` and `PROBLEM` |
-| `GET /api/standby` | Array of all known IDs with `INSTANCE_ID`, `NAME`, `EC2_STATE`, `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `POOL_TAG`, `ROLE_TAG`, `PROBLEM` and booleans `USED`, `READY`, `PREPARING` |
+| `GET /api/standby` | Array of all known IDs with `INSTANCE_ID`, `NAME`, `EC2_STATE`, `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `POOL_TAG`, `ROLE_TAG`, `PROBLEM`, `USED` and booleans `ENROLLABLE`, `READY`, `PREPARING` |
 | `GET /api/definitions` | Definition names |
 | `GET /api/definitions/NAME` | Keys, sources and `ETAG` for edits |
 | `GET /api/scripts` | Script names |
@@ -722,6 +722,9 @@ looks up settings for disk 2. Settings can remain in S3 after the operator detac
 the volume. A broken definition can also leave `DISK2_DEFINITION` empty while the volume is attached.
 
 **Application roles and standby machines**
+
+On the standby list, `USED` is true for a claimed ID, false for an unclaimed ID and `null` when the Go utility
+cannot verify the claim. Only `ENROLLABLE: true` offers enrollment. The Go utility checks again on submission.
 
 Instance list and show include `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `USED` and `PREPARING`. If the Go utility cannot read membership, `USED` is `null`. See `ERRORS` for problems.
 `ALLOWED_ACTIONS` lists actions permitted by membership and preparation. `ACTION_LIMIT` explains restrictions.
@@ -750,11 +753,15 @@ when you confirm, the approval no longer applies.
 
 **Instance settings and actions**
 
+For instance and workflow actions, a `409` with `"need_yes":true` may include a `confirmation` string.
+After approval, repeat the same request with `"yes":true` and copy `confirmation` exactly when supplied.
+Omit `confirmation` otherwise. On `412`, read the reason and request a fresh preview before approving again.
+
 `PUT /api/instances` body: `{"ids":["i-0abc123"],"disk":"1","keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. Omit
 `disk` for disk 1. `DEFINITION` is allowed here only.
 
 `POST /api/instances/ACTION` body fields: `ids` (required), `disk` (`install` and `boot` only), `boot` (`install` only,
-`1` or `2`), `reboot` (install, boot, hold, clear-hold), `yes`.
+`1` or `2`), `reboot` (install, boot, hold, clear-hold), `yes`, `confirmation`.
 
 | Action | CLI equivalent |
 |---|---|
@@ -778,7 +785,7 @@ different content. Optional `If-Match` on put. `DELETE` removes an unused script
 **Workflows on one machine**
 
 `POST /api/workflows/ID/ACTION` where `ACTION` is `setup`, `deploy`, `boot`, `repair`, or `resume`. Body may include
-`yes`, `disk` (`boot` and `deploy`), `boot` (`deploy` only, boot disk after install), `definition` (`setup` and `deploy`).
+`yes`, `confirmation`, `disk` (`boot` and `deploy`), `boot` (`deploy` only, boot disk after install), `definition` (`setup` and `deploy`).
 Each POST is `workflow … --no-wait`. The output tells you to run `workflow watch`. The UI then calls watch once every
 three seconds until code is not `3`. `repair` does not take `yes`. `boot` requires `disk`.
 

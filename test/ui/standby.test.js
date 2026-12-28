@@ -50,7 +50,30 @@ async function waitForServer() {
   try {
     await page.goto(base + '#/machines/' + id);
     await page.locator('#machine .note', { hasText: 'missing membership under instances/' + id }).waitFor();
+    await page.route(base + 'api/standby', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      Object.assign(rows.find(m => m.INSTANCE_ID === id), {
+        USED: null, ENROLLABLE: false, PROBLEM: 'Cannot read used/' + id,
+      });
+      await route.fulfill({ response, json: rows });
+    }, { times: 2 });
+    await page.route(base + 'api/roles', route => route.fulfill({
+      status: 409, json: { error: 'Incomplete role ' + role },
+    }), { times: 1 });
     await page.getByRole('link', { name: 'Standby', exact: true }).click();
+    await page.getByText(/Role catalog unavailable/).first().waitFor();
+    await page.getByText('Incomplete role ' + role, { exact: true }).waitFor();
+    await machine.getByText('Blocked', { exact: true }).waitFor();
+    await machine.getByText('Cannot read used/' + id).waitFor();
+    assert.equal(await page.locator('.standby .cards button').count(), 0);
+
+    // A working catalog alone cannot make an unreadable machine eligible.
+    await page.reload();
+    await machine.getByText('Cannot read used/' + id).waitFor();
+    assert.deepEqual((await machine.locator('dd').allTextContents()).slice(0, 2), ['Unknown', 'Unknown']);
+    assert.equal(await machine.getByRole('button').count(), 0);
+    await page.reload();
     await machine.getByText('Unregistered', { exact: true }).first().waitFor();
     await machine.getByText('unassigned/data/clickhouse', { exact: true }).waitFor();
     // Give the browser a stale token once. The demo API must reject the approval.
@@ -121,7 +144,28 @@ async function waitForServer() {
     assert.equal(await dialog.locator('#action-disk option[value="1,2"]').count(), 0);
     assert.equal(await dialog.locator('#action-boot option').count(), 1);
     assert.equal(await dialog.locator('#action-boot').inputValue(), '');
-    await submit('install', 'Wipe disk 1 and install and reboot');
+    const install = 'Wipe disk 1 and install and reboot';
+    const attempts = [];
+    await page.route(base + 'api/instances/install', route => {
+      const body = route.request().postDataJSON();
+      attempts.push(body);
+      return route.fulfill(body.yes
+        ? { status: 412, json: { error: 'Install target changed' } }
+        : { status: 409, json: { error: 'Review install', need_yes: true, confirmation: 'preview-' + attempts.length } });
+    }, { times: 4 });
+    for (const i of [0, 2]) {
+      await dialog.getByRole('button', { name: install }).click();
+      await dialog.getByText('Review install').waitFor();
+      await dialog.getByRole('button', { name: install }).click();
+      await dialog.getByText('Install target changed').waitFor();
+      await dialog.getByText(/review a new preview/).waitFor();
+      assert.deepEqual(await dialog.getByRole('button').allTextContents(), ['Close']);
+      assert.equal('confirmation' in attempts[i], false);
+      assert.deepEqual(attempts[i + 1], { ...attempts[i], yes: true, confirmation: 'preview-' + (i + 1) });
+      await dialog.getByRole('button', { name: 'Close' }).click();
+      await choose('Install');
+    }
+    await submit('install', install);
     await detail.locator('pre.raw', { hasText: 'the install is done: staying in the memory OS' }).waitFor({ timeout: 90000 });
     const instance = async () => (await page.request.get(base + 'api/instances/' + id)).json();
     const installed = await instance();

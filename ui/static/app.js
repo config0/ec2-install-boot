@@ -224,6 +224,9 @@ function pill(m) {
   return h('span', { class: 'pill' }, svg, s.label);
 }
 
+const claimed = m => m.USED == null ? 'Unknown' : m.USED ? 'Yes' : 'No';
+const membership = m => m.MEMBERSHIP && m.MEMBERSHIP !== 'unregistered'
+  ? m.MEMBERSHIP : m.USED == null ? 'Unknown' : 'Unregistered';
 const label = m => m.NAME || m.INSTANCE_ID;
 const filePills = m => requestPills(m);
 
@@ -383,10 +386,16 @@ async function act(verb, machines) {
   return send(verb, ids, opts, false, who);
 }
 
-async function send(verb, ids, opts, yes, who) {
+function actionFailure(e) {
+  const parts = sentences(e);
+  if (e.status === 412) parts.push(h('p', {}, 'Start the action again to review a new preview.'));
+  return parts;
+}
+
+async function send(verb, ids, opts, yes, who, confirmation) {
   const v = VERBS[verb];
   const reboot = !!opts.reboot;
-  const body = { ids, yes: !!yes };
+  const body = { ids, yes: !!yes, confirmation };
   if (TAKES_REBOOT.has(verb)) body.reboot = reboot;
   if (opts.disk != null && opts.disk !== '') body.disk = String(opts.disk);
   if (opts.boot) body.boot = String(opts.boot);
@@ -398,9 +407,9 @@ async function send(verb, ids, opts, yes, who) {
     if (!(e instanceof ApiError)) throw e;
     if (e.status === 409 && e.needYes && !yes) {
       const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: actionOkLabel(verb, opts), danger: actionDanger(verb, opts) });
-      return go ? send(verb, ids, opts, true, who) : { done: false, reboot: false };
+      return go ? send(verb, ids, opts, true, who, e.confirmation) : { done: false, reboot: false };
     }
-    await ask({ title: `${v.title} ${who}`, parts: sentences(e) });
+    await ask({ title: `${v.title} ${who}`, parts: actionFailure(e) });
     return { done: false, reboot: false };
   }
 }
@@ -559,7 +568,7 @@ async function machinesPage(_, params) {
       h('td', { class: 'c-sel' }, h('input', { type: 'checkbox', 'aria-label': 'Select ' + label(m), checked: chosen.has(m.INSTANCE_ID),
         onchange: e => { e.target.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID); drawTools(); updateSelection(list); } })),
       h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), h('span', { class: 'sub mono' }, m.INSTANCE_ID),
-        h('span', { class: 'sub lines' }, m.ROLE || m.MEMBERSHIP || 'Unregistered', m.PREPARING ? ' · Preparing' : '')),
+        h('span', { class: 'sub lines' }, m.ROLE || membership(m), m.PREPARING ? ' · Preparing' : '')),
       h('td', { 'data-l': 'State' }, pill(m)),
       h('td', { 'data-l': 'Boot' }, bootSummary(m)),
       h('td', { 'data-l': 'Disks' }, diskCell(m)),
@@ -692,9 +701,9 @@ function readWorkflowFields(verb, disk2Available) {
   return { opts };
 }
 
-async function sendWorkflow(verb, id, opts, yes, who, mine) {
+async function sendWorkflow(verb, id, opts, yes, who, mine, confirmation) {
   try {
-    const r = await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes });
+    const r = await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes, confirmation });
     if (mine !== generation) return { done: true };
     toast(r.output);
     setWorkflowOut(r.output);
@@ -704,10 +713,10 @@ async function sendWorkflow(verb, id, opts, yes, who, mine) {
     if (mine !== generation) return { done: false };
     if (e.status === 409 && e.needYes && !yes) {
       const go = await ask({ title: `Workflow ${verb} ${who}?`, parts: sentences(e), ok: workflowOkLabel(verb, opts), danger: verb !== 'repair' && verb !== 'resume' });
-      return go ? sendWorkflow(verb, id, opts, true, who, mine) : { done: false };
+      return go ? sendWorkflow(verb, id, opts, true, who, mine, e.confirmation) : { done: false };
     }
     setWorkflowOut([e.message, e.output].filter(Boolean).join('\n'));
-    await ask({ title: `Workflow ${verb} ${who}`, parts: sentences(e) });
+    await ask({ title: `Workflow ${verb} ${who}`, parts: actionFailure(e) });
     return { done: false };
   }
 }
@@ -1065,10 +1074,10 @@ function paintMachine(page, m, watchState) {
           factRow('Installed disk 2', disk2OnPage(m) ? h('span', {}, installedImageLabel(m.DISK2), !disk2PhysicallyAttached(m) ? h('span', { class: 'soft' }, ' · detached') : null) : faint('no disk 2'), 'status'),
           factRow('SSM agent', m.SSM_LAST_PING ? `${m.SSM}, last ping ${agoText(m.SSM_LAST_PING)}` : String(m.SSM ?? 'not read'), 'SSM'),
           factRow('Instance', m.EC2_STATE, 'EC2'),
-          factRow('Membership', link('#/standby', m.MEMBERSHIP || 'Unregistered'), 'S3'),
+          factRow('Membership', link('#/standby', membership(m)), 'S3'),
           factRow('Application role', m.ROLE || faint('none'), 'S3'),
           factRow('Role ID', m.ROLE_ID || faint('none'), 'S3'),
-          factRow('ID claimed', m.USED ? 'Yes' : 'No', 'S3'),
+          factRow('ID claimed', claimed(m), 'S3'),
           factRow('Preparing', m.PREPARING ? 'Yes' : 'No', 'S3')))),
     h('section', { class: 'sec', id: 's-next' }, h('h2', {}, 'Next boot'), nextBootFacts(m)),
     !isGone(m) ? workflowSection(m, page.definitions || [], page, [
@@ -1218,9 +1227,7 @@ async function standbyAction(path, body, action) {
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       if (e.status === 412 && path.startsWith('standby/')) {
-        await ask({ title: 'Standby preview expired', parts: [
-          ...sentences(e), h('p', {}, 'Start the action again to review a new preview.'),
-        ] });
+        await ask({ title: 'Standby preview expired', parts: actionFailure(e) });
         return;
       }
       if (!e.needYes || body.yes) {
@@ -1237,7 +1244,19 @@ async function standbyAction(path, body, action) {
 }
 
 async function standbyPage() {
-  const [machines, roles, definitions] = await Promise.all(['standby', 'roles', 'definitions'].map(path => api('GET', path)));
+  const errors = [];
+  const catalog = async (path, name) => {
+    try {
+      return await api('GET', path);
+    } catch (e) {
+      errors.push(note('bad', 'error', name + ' unavailable. Standby changes are disabled.', sentences(e)));
+      return [];
+    }
+  };
+  const [machines, roles, definitions] = await Promise.all([
+    api('GET', 'standby'), catalog('roles', 'Role catalog'), catalog('definitions', 'Definitions'),
+  ]);
+  const canChange = errors.length === 0;
   const field = (name, control) => h('label', { class: 'field' }, name, control);
   const choose = (items, current) => h('select', {},
     h('option', { value: '' }, 'Choose…'),
@@ -1263,9 +1282,9 @@ async function standbyPage() {
 
   const machineCard = m => {
     const id = m.INSTANCE_ID;
-    const unregistered = !m.MEMBERSHIP || m.MEMBERSHIP === 'unregistered';
+    const member = membership(m);
     const status = m.PROBLEM ? 'Blocked' : m.PREPARING ? 'Assigned · Preparing' : m.READY ? 'Unassigned · Ready'
-      : m.ROLE ? 'Assigned' : unregistered ? 'Unregistered' : 'Unavailable';
+      : m.ROLE ? 'Assigned' : member === 'Unregistered' ? member : 'Unavailable';
     const pool = h('input', { value: m.MEMBERSHIP, placeholder: 'unassigned/team/application' });
     const role = choose(roles.map(r => r.ROLE));
     const fact = (title, value) => value && [h('dt', {}, title), h('dd', {}, code(value))];
@@ -1274,14 +1293,14 @@ async function standbyPage() {
       h('p', { class: 'soft' }, m.NAME && [code(id), ' · '], m.EC2_STATE),
       h('div', {}, h('span', { class: 'tag' + (m.PROBLEM ? ' warn' : '') }, status)),
       h('dl', { class: 'kv' },
-        fact('Membership', unregistered ? 'Unregistered' : m.MEMBERSHIP),
-        fact('Role', m.ROLE), fact('Role ID', m.ROLE_ID), fact('ID claimed', m.USED ? 'Yes' : 'No'),
+        fact('Membership', member),
+        fact('Role', m.ROLE), fact('Role ID', m.ROLE_ID), fact('ID claimed', claimed(m)),
         fact('Launch pool', m.POOL_TAG), fact('Launch role ID', m.ROLE_TAG)),
       problem(m.PROBLEM),
       m.PREPARING && !m.PROBLEM && h('p', {}, preparation),
-      unregistered && !m.USED && h('div', { class: 'btns' },
+      canChange && m.ENROLLABLE === true && h('div', { class: 'btns' },
         button('Enroll from tags', 'standby/enroll', () => ({ id, yes: false }))),
-      m.READY && !m.PROBLEM && [
+      canChange && m.READY && !m.PROBLEM && [
         field('Reservation pool', pool),
         h('div', { class: 'btns' }, button('Reserve', 'standby/reserve', () => ({ id, pool: pool.value, yes: false }))),
         field('Application role', role),
@@ -1292,11 +1311,12 @@ async function standbyPage() {
     h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Standby'),
       h('p', {}, 'Enroll new machines from their EC2 launch tags. You can move an available machine to another pool. Assigning a role permanently claims the instance ID.')),
       h('button', { type: 'button', class: 'btn', onclick: () => $('#roles').focus() }, 'Application roles')),
+    errors,
     h('h2', {}, 'Machines'),
     machines.length ? h('ul', { class: 'cards' }, machines.map(machineCard)) : h('p', {}, 'No machines in the bucket.'),
     h('h2', { id: 'roles', tabindex: -1 }, 'Application roles'),
-    h('p', { class: 'soft' }, 'Use lowercase team/application/role names. Select a shared definition from ', link('#/definitions', 'Definitions'), '.'),
-    h('ul', { class: 'cards' }, roleCard(null), roles.map(roleCard)));
+    canChange && h('p', { class: 'soft' }, 'Use lowercase team/application/role names. Select a shared definition from ', link('#/definitions', 'Definitions'), '.'),
+    canChange && h('ul', { class: 'cards' }, roleCard(null), roles.map(roleCard)));
   return { title: 'Standby', crumbs: [['Standby']], node };
 }
 
