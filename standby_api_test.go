@@ -3,9 +3,14 @@
 package main
 
 import (
+	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 func TestStandbyAPIArguments(t *testing.T) {
@@ -21,6 +26,10 @@ func TestStandbyAPIArguments(t *testing.T) {
 		{"roles/delete", `{"role":"data/db/server","yes":false,"yes":true}`},
 		{"standby/enroll", `{"id":"i-1","pool":""}`},
 		{"standby/enroll", `{"id":"i-1","yes":null}`},
+		{"standby/enroll", `{"id":"i-1","yes":true}`},
+		{"standby/reserve", `{"id":"i-1","pool":"unassigned","yes":true}`},
+		{"standby/assign", `{"role":"test/app/web","yes":true}`},
+		{"roles/delete", `{"role":"test/app/web","confirmation":"wrong"}`},
 		{"standby/enroll", `{"id":"i-1"} {}`},
 		{"standby/reserve", `{"id":"i-1","pool":"unassigned/data//server"}`},
 		{"standby/reserve", `{"id":"i-1","pool":"assigned/data/db/server"}`},
@@ -70,4 +79,89 @@ func TestStandbyCLIArguments(t *testing.T) {
 	} {
 		w.refused("self delete "+key, "reserved key")
 	}
+}
+
+func TestStandbyAPIConfirmation(t *testing.T) {
+	const reserve = "/api/standby/reserve"
+	const assign = "/api/standby/assign"
+	const enroll = "/api/standby/enroll"
+	preview := func(u ui, path, body string) string {
+		u.t.Helper()
+		before := u.bucket()
+		r := u.want(u.call("POST", path, body), http.StatusConflict, `"need_yes":true`)
+		token, _ := r.json()["confirmation"].(string)
+		if token == "" || !maps.Equal(before, u.bucket()) {
+			u.t.Fatalf("expected a read only preview with confirmation, got %s", r.body)
+		}
+		return strings.TrimSuffix(body, "}") + fmt.Sprintf(`,"yes":true,"confirmation":%q}`, token)
+	}
+	stale := func(u ui, path, approval string) {
+		u.t.Helper()
+		before := u.bucket()
+		u.want(u.call("POST", path, approval), http.StatusPreconditionFailed)
+		if !maps.Equal(before, u.bucket()) {
+			u.t.Fatal("stale confirmation changed the bucket")
+		}
+	}
+	t.Run("reservation moved", func(t *testing.T) {
+		u := newUI(t)
+		standbyFixture(u.world, "i-2", "unassigned/test")
+		approval := preview(u, reserve, `{"id":"i-2","pool":"unassigned/test/app"}`)
+		u.ok("standby reserve i-2 unassigned/test/app/web --yes")
+		stale(u, reserve, approval)
+	})
+	t.Run("role recreated", func(t *testing.T) {
+		u := newUI(t)
+		u.ok("role create data/db/server --definition default")
+		standbyFixture(u.world, "i-2", "unassigned")
+		approval := preview(u, assign, `{"role":"data/db/server","id":"i-2"}`)
+		u.ok("role delete data/db/server --yes")
+		u.ok("role create data/db/server --definition default")
+		stale(u, assign, approval)
+	})
+	t.Run("launch placement changed", func(t *testing.T) {
+		u := newUI(t)
+		i := fakeaws.New("")
+		u.Instances["i-2"] = i
+		i.Tags[poolTag] = "unassigned"
+		approval := preview(u, enroll, `{"id":"i-2"}`)
+		i.Tags[poolTag] = "unassigned/test"
+		stale(u, enroll, approval)
+	})
+	t.Run("automatic selection changed", func(t *testing.T) {
+		u := newUI(t)
+		standbyFixture(u.world, "i-2", "unassigned")
+		approval := preview(u, assign, `{"role":"test/app/web"}`)
+		standbyFixture(u.world, "i-3", "unassigned/test/app/web")
+		stale(u, assign, approval)
+	})
+	t.Run("hold and definition changed", func(t *testing.T) {
+		u := newUI(t)
+		standbyFixture(u.world, "i-2", "unassigned")
+		const body = `{"role":"test/app/web","id":"i-2"}`
+		approval := preview(u, assign, body)
+		u.aged("instances/i-2/hold", "standby fresh", time.Minute)
+		stale(u, assign, approval)
+		approval = preview(u, assign, body)
+		u.webTemplate(u.bucket()[defaultFile])
+		stale(u, assign, approval)
+		approval = preview(u, assign, body)
+		u.write(definitionFile("web"), u.bucket()[defaultFile]+"TRANSITION=kexec\n")
+		stale(u, assign, approval)
+	})
+	t.Run("unchanged previews", func(t *testing.T) {
+		u := newUI(t)
+		u.Instances["i-2"] = fakeaws.New("")
+		u.Instances["i-2"].Tags[poolTag] = "unassigned"
+		approve := func(path, body string) {
+			t.Helper()
+			u.want(u.call("POST", path, preview(u, path, body)), http.StatusOK, "i-2")
+		}
+		approve(enroll, `{"id":"i-2"}`)
+		u.aged("instances/i-2/status", statusBody(stays, "disk0", "", ""), -time.Second)
+		approve(reserve, `{"id":"i-2","pool":"unassigned/test"}`)
+		approve(assign, `{"role":"test/app/web"}`)
+		u.has("instances/i-2/assigned/test/app/web", true)
+		u.has("used/i-2", true)
+	})
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -284,22 +285,40 @@ func launchPlacement(i instance, roles roleCatalog) (pool, role string, err erro
 	return "", role, err
 }
 
-func (b bucket) assignmentDefinition(ctx context.Context, role string) (string, error) {
+type assignmentSettings struct {
+	name         string
+	role, shared definition
+}
+
+func (b bucket) assignmentDefinition(ctx context.Context, role string) (assignmentSettings, error) {
 	key := roleFile(role)
 	f, found, err := readFile(ctx, b, key)
 	if err != nil {
-		return "", err
+		return assignmentSettings{}, err
 	}
 	name := f.d["DEFINITION"]
 	if !found || !validName.MatchString(name) {
-		return "", fmt.Errorf("%s requires a shared DEFINITION", key)
+		return assignmentSettings{}, fmt.Errorf("%s requires a shared DEFINITION", key)
 	}
-	if _, found, err := readFile(ctx, b, definitionFile(name)); err != nil {
-		return "", err
+	shared, found, err := readFile(ctx, b, definitionFile(name))
+	if err != nil {
+		return assignmentSettings{}, err
 	} else if !found {
-		return "", fmt.Errorf("%s names missing %s", key, definitionFile(name))
+		return assignmentSettings{}, fmt.Errorf("%s names missing %s", key, definitionFile(name))
 	}
-	return name, nil
+	return assignmentSettings{name, f.d, shared.d}, nil
+}
+
+// Bind the approval to the resolved move, including automatic selection and
+// launch placement. The hold token stays in S3, never in the HTTP response.
+func (a *account) standbyConfirmation(s standbyMachine, target, roleID string, def assignmentSettings) string {
+	volumes := slices.Clone(s.ec2.volumes)
+	slices.Sort(volumes)
+	fields := []string{a.name, a.ec2.Options().Region, s.id, s.Marker, s.hold,
+		target, roleID, def.name, def.role.String(), def.shared.String()}
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%q", append(fields, volumes...))
+	return fmt.Sprintf("%x", hash.Sum(nil))
 }
 
 // Only enrollment has neither an explicit pool nor an explicit role.
@@ -345,7 +364,7 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 		}
 		target := pool
 		detail := ""
-		var def string
+		var def assignmentSettings
 		if role != "" {
 			if _, err := roles.verifyRole(role); err != nil {
 				return err
@@ -358,9 +377,13 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 				return err
 			}
 			target = "assigned/" + role
-			detail = fmt.Sprintf(" (%s, DEFINITION=%s). The claim is permanent. A separate install will wipe the selected OS disk", roles[role], def)
+			detail = fmt.Sprintf(" (%s, DEFINITION=%s). The claim is permanent. A separate install will wipe the selected OS disk", roles[role], def.name)
 		} else if err := roles.verifyPool(pool); err != nil {
 			return err
+		}
+		confirmation := c.standbyConfirmation(s, target, roles[role], def)
+		if c.yes && c.confirmation != "" && c.confirmation != confirmation {
+			return changedError("the standby preview for " + id)
 		}
 		if s.Marker == target {
 			c.say("%s already reserved in %s", id, target)
@@ -377,9 +400,10 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 			} else if role != "" {
 				confirm += " for --id " + id
 			}
-			return refusal{yes: true, msg: fmt.Sprintf("%s in %s (%v): %s to %s%s. %s with --yes", id, c.account.name, s.ec2.volumes, source, target, detail, confirm)}
+			msg := fmt.Sprintf("%s in %s (%v): %s to %s%s. %s with --yes", id, c.account.name, s.ec2.volumes, source, target, detail, confirm)
+			return refusal{yes: true, confirmation: confirmation, msg: msg}
 		}
-		if err := c.commitStandby(ctx, s, target, roles[role], def); err != nil {
+		if err := c.commitStandby(ctx, s, target, roles[role], def.name); err != nil {
 			return fmt.Errorf("%s: could not verify transition to %s. Inspect membership and hold before retrying: %w", id, target, err)
 		}
 		c.say("%s: %s%s. Hold retained", id, target, detail)
@@ -418,7 +442,7 @@ func (a *account) commitStandby(ctx context.Context, source standbyMachine, targ
 		if err != nil {
 			return err
 		}
-		if def != definitionName {
+		if def.name != definitionName {
 			return fmt.Errorf("%s changed", roleFile(role))
 		}
 	} else if err := roles.verifyPool(target); err != nil {

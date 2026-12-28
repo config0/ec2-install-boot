@@ -732,13 +732,18 @@ two or all three components of a role path.
 | `POST /api/roles/create` | `{"role":"data/db/server","definition":"web"}` |
 | `POST /api/roles/set` | `{"role":"data/db/server","definition":"web"}` |
 | `POST /api/roles/delete` | `{"role":"data/db/server","yes":true}` |
-| `POST /api/standby/enroll` | `{"id":"i-0abc123","yes":true}` |
-| `POST /api/standby/reserve` | `{"id":"i-0abc123","pool":"unassigned/data/db","yes":true}` |
-| `POST /api/standby/assign` | `{"role":"data/db/server","id":"i-0abc123","yes":true}` |
+| `POST /api/standby/enroll` | `{"id":"i-0abc123"}` |
+| `POST /api/standby/reserve` | `{"id":"i-0abc123","pool":"unassigned/data/db"}` |
+| `POST /api/standby/assign` | `{"role":"data/db/server","id":"i-0abc123"}` |
 
-Omit `yes` to review the confirmation. On enrollment, `yes` confirms a new, clean, trusted launch.
-The Go utility reads the EC2 pool or role ID tag. For assignment, omit `id` for automatic selection.
-Include the selected ID when confirming a specific machine.
+For the three standby actions, send the body above to preview the change. A `409` with
+`"need_yes":true` includes a `confirmation` string. After approval, repeat the request with
+`"yes":true` and the same `confirmation` string. Missing confirmation returns `400`.
+If the move changes, the Go utility returns `412`. Preview again before approving.
+
+Enrollment confirms a new, clean, trusted launch at the EC2 pool or role ID tag.
+Omit `id` for automatic assignment. If the Go utility selects a different instance
+when you confirm, the approval no longer applies.
 
 **Instance settings and actions**
 

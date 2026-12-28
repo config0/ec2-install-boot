@@ -185,6 +185,7 @@ On the instance, with the bucket from its tags:
 type call struct {
 	*account
 	out               io.Writer
+	confirmation      string // standby preview echoed by the HTTP caller
 	typed             string // the command line, to repeat it with --yes
 	args              []string
 	listen            string
@@ -471,8 +472,9 @@ func dispatch(args []string, out io.Writer) error {
 // refusal is a command that stopped before it wrote what it was asked to. yes says that --yes goes on
 // in spite of it. A failure of AWS or a bad value is no refusal.
 type refusal struct {
-	msg string
-	yes bool
+	confirmation string
+	msg          string
+	yes          bool
 }
 
 func (r refusal) Error() string { return r.msg }

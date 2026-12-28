@@ -33,18 +33,22 @@ func (s *uiServer) membershipRoutes(mux *http.ServeMux) {
 	route(http.MethodPost, "/api/roles/create", s.membershipWrite("role create", roleCreate, "role", "definition"))
 	route(http.MethodPost, "/api/roles/set", s.membershipWrite("role set", roleSet, "role", "definition"))
 	route(http.MethodPost, "/api/roles/delete", s.membershipWrite("role delete", roleDelete, "role", "yes"))
-	route(http.MethodPost, "/api/standby/enroll", s.membershipWrite("standby enroll", standbyEnroll, "id", "yes"))
-	route(http.MethodPost, "/api/standby/reserve", s.membershipWrite("standby reserve", standbyReserve, "id", "pool", "yes"))
-	route(http.MethodPost, "/api/standby/assign", s.membershipWrite("standby assign", standbyAssign, "role", "id", "yes"))
+	route(http.MethodPost, "/api/standby/enroll", s.membershipWrite("standby enroll", standbyEnroll, "id", "yes", "confirmation"))
+	route(http.MethodPost, "/api/standby/reserve", s.membershipWrite("standby reserve", standbyReserve, "id", "pool", "yes", "confirmation"))
+	route(http.MethodPost, "/api/standby/assign", s.membershipWrite("standby assign", standbyAssign, "role", "id", "yes", "confirmation"))
 }
 
 func (s *uiServer) membershipWrite(name string, fn func(context.Context, *call) error, fields ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var role, id, pool, definition string
+		var role, id, pool, definition, confirmation string
 		var yes bool
-		values := map[string]any{"role": &role, "id": &id, "pool": &pool, "definition": &definition, "yes": &yes}
+		values := map[string]any{"role": &role, "id": &id, "pool": &pool, "definition": &definition, "yes": &yes, "confirmation": &confirmation}
 		if err := decodeMembershipBody(r, fields, values); err != nil {
 			writeAPIFail(w, err, "")
+			return
+		}
+		if yes && slices.Contains(fields, "confirmation") && confirmation == "" {
+			writeAPIFail(w, errors.New("yes requires confirmation from a standby preview"), "")
 			return
 		}
 		args := []string{role}
@@ -64,6 +68,7 @@ func (s *uiServer) membershipWrite(name string, fn func(context.Context, *call) 
 		}
 		s.writeCommand(w, r, fn, func(c *call) {
 			c.args, c.definition, c.yes = args, definition, yes
+			c.confirmation = confirmation
 			c.typed = "ec2-install-boot " + name + " " + strings.Join(args, " ")
 			if name == "standby assign" && id != "" {
 				c.typed = "ec2-install-boot standby assign " + role + " --id " + id
