@@ -59,7 +59,7 @@ async function api(method, path, body, headers = {}) {
   }
   const r = await fetch('/api/' + path, init);
   const data = await r.json();
-  if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true });
+  if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true, confirmation: data.confirmation });
   if (method !== 'GET') loadCounts();
   return data;
 }
@@ -1217,6 +1217,12 @@ async function standbyAction(path, body, action) {
       return;
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
+      if (e.status === 412 && path.startsWith('standby/')) {
+        await ask({ title: 'Standby preview expired', parts: [
+          ...sentences(e), h('p', {}, 'Start the action again to review a new preview.'),
+        ] });
+        return;
+      }
       if (!e.needYes || body.yes) {
         await ask({ title: 'Not done', parts: sentences(e) });
         return;
@@ -1225,6 +1231,7 @@ async function standbyAction(path, body, action) {
       if (path === 'standby/enroll') parts.push(h('p', {}, 'By enrolling, you confirm a new, clean, trusted launch. Verify the account, region, bucket and instance ID.'));
       if (!await ask({ title: action + ' ' + target + '?', parts, ok: action, danger: true })) return;
       body = { ...body, yes: true };
+      if (e.confirmation) body.confirmation = e.confirmation;
     }
   }
 }
@@ -1257,7 +1264,7 @@ async function standbyPage() {
   const machineCard = m => {
     const id = m.INSTANCE_ID;
     const unregistered = !m.MEMBERSHIP || m.MEMBERSHIP === 'unregistered';
-    const status = m.PROBLEM ? 'Blocked' : m.PREPARING ? 'Assigned · Preparing' : m.READY ? 'Available'
+    const status = m.PROBLEM ? 'Blocked' : m.PREPARING ? 'Assigned · Preparing' : m.READY ? 'Unassigned · Ready'
       : m.ROLE ? 'Assigned' : unregistered ? 'Unregistered' : 'Unavailable';
     const pool = h('input', { value: m.MEMBERSHIP, placeholder: 'unassigned/team/application' });
     const role = choose(roles.map(r => r.ROLE));

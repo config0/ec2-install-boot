@@ -633,7 +633,7 @@ and row labels use only S3 and the status file. They do not use SSM. The page tr
 `starts`, running boot is `disk1` or `disk2`, and sync is `in sync`.
 
 **Roles and standby.** Open **Standby** to create a role with a shared definition or use **Enroll from tags**
-for a new, clean launch. On an **Available** machine, use **Reserve** to change its pool or select an
+for a new, clean launch. On an **Unassigned · Ready** machine, use **Reserve** to change its pool or select an
 **Application role** and press **Assign role**. Check the instance ID before confirming.
 
 ![Assigned machine showing the first install and boot steps](docs/images/standby-preparing.png)
@@ -723,7 +723,10 @@ the volume. A broken definition can also leave `DISK2_DEFINITION` empty while th
 
 **Application roles and standby machines**
 
-Instance list and show include `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `USED` and `PREPARING`. See `ERRORS` for problems.
+Instance list and show include `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `USED` and `PREPARING`. If the Go utility cannot read membership, `USED` is `null`. See `ERRORS` for problems.
+`ALLOWED_ACTIONS` lists actions permitted by membership and preparation. `ACTION_LIMIT` explains restrictions.
+`BOOT_TARGETS` lists permitted disk numbers as strings, including `"0"` for the memory OS when allowed.
+`DEFINITION_NAMES` lists the distinct definitions used by the disks and the verified role.
 Use lowercase team/application/role paths. A pool starts with `unassigned` and may include the first one,
 two or all three components of a role path.
 

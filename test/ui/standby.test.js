@@ -30,14 +30,21 @@ async function waitForServer() {
   const machine = page.locator('#standby-' + id);
   const dialog = page.getByRole('dialog');
   const confirm = async (name, verb, fields = {}) => {
-    const posted = () => page.waitForRequest(r => r.method() === 'POST' && r.url() === base + 'api/standby/' + verb);
+    const posted = () => page.waitForResponse(r => r.request().method() === 'POST' && r.url() === base + 'api/standby/' + verb);
     const first = posted();
     await machine.getByRole('button', { name, exact: true }).click();
-    assert.deepEqual((await first).postDataJSON(), { id, ...fields, yes: false });
+    const preview = await first;
+    assert.deepEqual(preview.request().postDataJSON(), { id, ...fields, yes: false });
+    assert.equal(preview.status(), 409);
+    const { confirmation, need_yes } = await preview.json();
+    assert.equal(need_yes, true);
+    assert.ok(typeof confirmation === 'string' && confirmation.length);
     await dialog.getByRole('heading', { name: name + ' ' + id + '?' }).waitFor();
     const second = posted();
     await dialog.getByRole('button', { name, exact: true }).click();
-    assert.deepEqual((await second).postDataJSON(), { id, ...fields, yes: true });
+    const result = await second;
+    assert.deepEqual(result.request().postDataJSON(), { id, ...fields, yes: true, confirmation });
+    return result.status();
   };
 
   try {
@@ -46,8 +53,18 @@ async function waitForServer() {
     await page.getByRole('link', { name: 'Standby', exact: true }).click();
     await machine.getByText('Unregistered', { exact: true }).first().waitFor();
     await machine.getByText('unassigned/data/clickhouse', { exact: true }).waitFor();
-    await confirm('Enroll from tags', 'enroll');
-    await machine.getByText(/status must be newer than the standby hold/).waitFor();
+    // Give the browser a stale token once. The demo API must reject the approval.
+    await page.route(base + 'api/standby/enroll', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), confirmation: 'stale' } });
+    }, { times: 1 });
+    assert.equal(await confirm('Enroll from tags', 'enroll'), 412);
+    await dialog.getByRole('heading', { name: 'Standby preview expired' }).waitFor();
+    await dialog.getByText('somebody else changed the standby preview for ' + id).waitFor();
+    assert.deepEqual(await dialog.getByRole('button').allTextContents(), ['Close']);
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    assert.equal(await confirm('Enroll from tags', 'enroll'), 200);
+    await machine.getByText(/status must be newer than the standby hold, waiting for the memory OS/).waitFor();
     assert.equal(await machine.getByRole('button').count(), 0);
 
     // The launch already reported stays. Reboot through fake EC2 under the same hold.
@@ -60,19 +77,21 @@ async function waitForServer() {
       body: new URLSearchParams({ Action: 'RebootInstances', 'InstanceId.1': id }),
     });
     assert.ok(reboot.ok, await reboot.text());
-    await page.waitForFunction(async id => {
-      const rows = await (await fetch('/api/standby')).json();
-      return rows.some(row => row.INSTANCE_ID === id && row.READY);
-    }, id, { polling: 500 });
+    const deadline = Date.now() + 30000;
+    let status = await file('status');
+    while (!status.includes('hold is in S3') && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      status = await file('status');
+    }
+    assert.match(status, /hold is in S3/);
     assert.equal(await file('hold'), hold);
-    assert.match(await file('status'), /hold is in S3/);
     await page.reload();
-    await machine.getByText('Available', { exact: true }).waitFor();
+    await machine.getByText('Unassigned · Ready', { exact: true }).waitFor();
     await machine.getByLabel('Reservation pool').fill(pool);
-    await confirm('Reserve', 'reserve', { pool });
+    assert.equal(await confirm('Reserve', 'reserve', { pool }), 200);
     await machine.getByText(pool, { exact: true }).waitFor();
     await machine.getByLabel('Application role').selectOption(role);
-    await confirm('Assign role', 'assign', { role });
+    assert.equal(await confirm('Assign role', 'assign', { role }), 200);
     await machine.getByText('Assigned · Preparing').waitFor();
     await machine.getByText(role, { exact: true }).waitFor();
     assert.equal(await machine.getByRole('button').count(), 0);
