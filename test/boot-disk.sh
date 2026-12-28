@@ -5,6 +5,8 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 boot_disk_sh=$repo/rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh
 disk0=$(mktemp -d)
+value() { sed -n "s/^$1=//p" <<< "$state"; }
+state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c'
 pass=0
 failures=0
 
@@ -37,6 +39,7 @@ assert_markers() {
 fill_complete() {
   local d=$disk0/$1
   mkdir -p "$d"
+  printf '%s\n' "$state" > "$d/owner"
   printf img > "$d/image"
   printf vmlinuz > "$d/stage1-vmlinuz"
   printf initrd > "$d/stage1-initrd.img"
@@ -53,6 +56,31 @@ fill_complete disk1
 expect_rc complete_disk1 0 complete_os disk1
 expect_rc complete_disk2_missing 1 complete_os disk2
 expect_rc complete_disk1_bad_arg 1 complete_os disk0
+
+status_images() {
+  local first second
+  boot_disk_status_images first second
+  printf '%s|%s' "$first" "$second"
+}
+fill_complete disk2
+printf 'INSTANCE_ID=i-test\nROLE_ID=role-8f291a\n' > "$disk0/disk2/owner"
+expect_out ignore_old_role 'img|' status_images
+expect_rc refuse_old_role 1 point_grub disk2
+state=${state/role-7b382c/role-8f291a}
+expect_out reload_assignment '|img' status_images
+state=${state/i-test/i-other}
+expect_rc refuse_other_instance 1 complete_os disk2
+expect_out other_instance_empty '|' status_images
+state=INSTANCE_ID=i-test
+expect_rc refuse_missing_role 1 complete_os disk1
+unset state
+expect_out emergency_without_state '|' status_images
+expect_rc recover_without_state 0 point_grub disk0
+state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c'
+echo extra >> "$disk0/disk1/owner"
+expect_rc refuse_extra_evidence 1 complete_os disk1
+rm "$disk0/disk1/owner"
+expect_rc refuse_missing_owner 1 complete_os disk1
 
 reset_disk0
 mkdir -p "$disk0/disk1"

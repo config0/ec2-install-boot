@@ -62,6 +62,7 @@ ec2-install-boot() {
 install_builtin() {
   [ "\${install_device[\$1]}" = "$work/device-\${1#disk}" ] || die "wrong device"
   echo install_builtin "\$1" >> "$work/child-calls"
+  current_owner > "\$disk0/\$1/owner"
   printf 'from-script\n' > "\$disk0/\$1/image"
 }
 EOF
@@ -81,10 +82,7 @@ stopping() { [ -f "$work/stopping" ]; }
 
 log_call() { echo "$*" >> "$work/calls-log"; calls+=("$*"); }
 memory_status() { log_call "memory_status $*"; }
-begin_install() { log_call "begin_install $1"; rm -f "$disk0/$1/image"; }
-complete_os() {
-  [ -s "$disk0/$1/image" ]
-}
+begin_install() { log_call "begin_install $1"; rm -f "$disk0/$1/image" "$disk0/$1/owner"; }
 complete_install_request_mock() {
   log_call "complete_install_request $1"
   s3_calls+=("complete_install_request $1")
@@ -98,6 +96,7 @@ complete_install_request_mock() {
 complete_install_request() { complete_install_request_mock "$@"; }
 install_builtin() {
   log_call "install_builtin $1"
+  current_owner > "$disk0/$1/owner"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
 }
 
@@ -125,7 +124,7 @@ ec2-install-boot() {
 }
 
 base_state() {
-  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
   state+="REQUEST_AT=$request_at"$'\n'
   state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
@@ -155,6 +154,7 @@ reset_fixture() {
   cancel_on_completion_retry=
   rm -rf "${disk0:?}"/* "${work:?}"/*
   mkdir -p "$disk0/disk1" "$disk0/disk2"
+  for file in "$disk0"/disk{1,2}/stage1-{vmlinuz,initrd.img}; do echo payload > "$file"; done
   printf '2026-06-01T12:00:00Z\n' >"$work/runs-since"
   : >"$work/s3-log"
   : >"$work/calls-log"
@@ -388,6 +388,7 @@ install_builtin() {
   [ "$(disk_setting disk1 STAGE2_IMAGE)" = "$preflight_stage2" ] ||
     die "built-in install used fresh show image, not preflight settings"
   log_call "install_builtin $1"
+  current_owner > "$disk0/$1/owner"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
 }
 run_installs
@@ -405,6 +406,7 @@ set_requested disk1
 enable_s3_stub
 install_builtin() {
   log_call "install_builtin $1"
+  current_owner > "$disk0/$1/owner"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
   show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" < "$work/show.state")
   commit_show
@@ -427,6 +429,7 @@ enable_s3_stub
 cancel_after_disk1_s3=yes
 install_builtin() {
   log_call "install_builtin $1"
+  current_owner > "$disk0/$1/owner"
   printf 'img-%s\n' "$1" > "$disk0/$1/image"
 }
 expect_rc cancel_before_disk2 0 run_installs
@@ -477,6 +480,7 @@ install_builtin() {
   local target=$1
   assert_install_request_unchanged "$target"
   echo "install_builtin $target" >> "$work/child-calls"
+  current_owner > "$disk0/$target/owner"
   printf 'from-script\n' > "$disk0/$target/image"
 }
 CHILD_STUB

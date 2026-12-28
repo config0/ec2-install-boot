@@ -39,6 +39,7 @@ value() { sed -n "s/^$1=//p" <<< "$state"; }
 . "$lib/stage0.sh"
 work=$tmp/work
 # shellcheck source=/dev/null
+. "$repo/rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh"
 . "$install_disk_sh"
 
 . "$repo/test/disk-assertions.sh"
@@ -63,7 +64,7 @@ reset_bucket() {
   self_boot_calls=0
   supersede_on_self_boot_retry=
   memory_reset_install_cancel_observed
-  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\n'
+  state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\n'
   state+="REQUEST_AT=$request_at"$'\n'
   state+="NEXTBOOT=$next"$'\n'
   [ -z "$next" ] || touch_marker "instances/i-test/$next/nextboot"
@@ -105,6 +106,7 @@ ec2-install-boot() {
             touch_marker instances/i-test/boot/disk0
             ;;
           hold) s3_show=$(sed 's/^HOLD=no/HOLD=yes/' <<< "$s3_show") ;;
+          role) s3_show=${s3_show/role-7b382c/role-8f291a} ;;
           other_os) s3_show=$(sed 's/^BOOT=disk0/BOOT=disk2/' <<< "$s3_show") ;;
         esac
       fi
@@ -261,7 +263,7 @@ for partial in disk0_deleted after_write; do
   pass=$((pass + 1))
 done
 
-for case_name in new_disk0 hold other_os; do
+for case_name in new_disk0 hold other_os role; do
   reset_bucket disk1 disk1
   partial_self_boot=disk0_deleted
   supersede_on_self_boot_retry=$case_name

@@ -39,10 +39,12 @@ memory_install_request_superseded_at_exit() {
   memory_install_cancel_observed && return 0
   local snap=${memory_install_request_state:-}
   [ -n "$snap" ] || return 1
-  local state original_at
+  local original_at original_owner
   state=$snap
+  original_owner=$(current_owner) || return 0
   original_at=$(value REQUEST_AT)
-  state=$(ec2-install-boot self show) || return 1
+  state=$(ec2-install-boot self show) || { state=; return 1; }
+  [ "$(current_owner)" = "$original_owner" ] || return 0
   if [ "${EIB_HANDOVER_FAILED:-}" = yes ] &&
      [ "$(value REQUEST_AT)" = absent ] &&
      [ "$(value HOLD)" = no ] &&
@@ -63,7 +65,8 @@ memory_install_request_superseded_at_exit() {
 }
 
 on_exit() {
-  local rc=$?
+  # The exit check refreshes the state used for status, or clears it on failure.
+  local rc=$? state=${state:-}
   if [ "$memory_disk0_mounted" = yes ]; then
     umount -q "$root" 2>/dev/null || true
   fi
@@ -238,7 +241,8 @@ memory_status() {
     boot_status "$word" disk0 "$flag"
     unset EIB_RUNS_SINCE
   else
-    ec2-install-boot self status "$word" ||
+    # Without disk 0 the memory OS cannot verify previously reported images.
+    ec2-install-boot self status "$word" disk0 "" "" ||
       say "cannot write the status to S3, going on"
   fi
 }

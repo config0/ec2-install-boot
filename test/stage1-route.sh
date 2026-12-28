@@ -66,6 +66,7 @@ ec2-install-boot() {
 fill_complete() {
   local diskN=$1 image=${2:-img}
   mkdir -p "$disk0/$diskN"
+  printf '%s\n' $'INSTANCE_ID=i-test\nROLE_ID=role-7b382c' > "$disk0/$diskN/owner"
   printf '%s' "$image" > "$disk0/$diskN/image"
   printf v > "$disk0/$diskN/stage1-vmlinuz"
   printf i > "$disk0/$diskN/stage1-initrd.img"
@@ -76,7 +77,7 @@ reset_run() {
   status_rc=0
   rm -rf "${disk0:?}"/* "${work:?}"/*
   : > "$disk0/grub-disk1"
-  state=$(printf 'HOLD=%s\nPROBLEM=%s\nBOOT=%s\n' "${2:-no}" "${3:-}" "$1")
+  state=$(printf 'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=%s\nPROBLEM=%s\nBOOT=%s\n' "${2:-no}" "${3:-}" "$1")
 }
 
 cmd1='rd.systemd.unit=multi-user.target eib.disk=1 console=ttyS0'
@@ -130,6 +131,13 @@ reset_run disk1
 (stage1_action "$cmd1")
 expect_rc own_incomplete_text 0 grep -q 'no complete OS' "$disk0/note"
 expect_rc own_no_start 1 test -e "$work/start"
+
+reset_run disk1
+fill_complete disk1 web-v1
+state=${state/role-7b382c/role-8f291a}
+(stage1_action "$cmd1")
+expect_out wrong_role_memory disk0 cat "$work/reboot"
+expect_rc wrong_role_no_start 1 test -e "$work/start"
 
 reset_run disk9
 expect_rc invalid_boot 1 stage1_action "$cmd1"
