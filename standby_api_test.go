@@ -50,11 +50,9 @@ func TestStandbyAPIRole(t *testing.T) {
 	if !found {
 		t.Fatalf("missing or invalid role in %v", rows)
 	}
-	before := u.bucket()
-	r := u.want(u.call("POST", "/api/roles/delete", `{"role":"data/db/server"}`), http.StatusConflict)
-	if r.json()["need_yes"] != true || !maps.Equal(before, u.bucket()) {
-		t.Fatalf("expected confirmation without a write, got %s", r.body)
-	}
+	u.needsYes("/api/roles/delete", `{"role":"data/db/server"}`)
+	u.write(roleFile("data/db/server"), "TRANSITION=kexec\n")
+	u.badRequestNoSideEffects("POST", "/api/roles/set", `{"role":"data/db/server","definition":"web"}`, "missing DEFINITION")
 }
 
 func TestStandbyCLIArguments(t *testing.T) {
@@ -63,7 +61,13 @@ func TestStandbyCLIArguments(t *testing.T) {
 	w.refused("standby assign data/db/server i-1", "wrong number")
 	w.refused("standby assign data/db/server --id i-1 --id i-2", "only once")
 	w.refused("standby enroll i-1 i-1", "wrong number")
-	for _, key := range []string{"teams/data/db/server/role-1.id", "used/i-1", "locks/i-1", "instances/i-1/assigned/data/db/server", "instances/i-1/unassigned", "instances/i-1/prepare"} {
+	w.refused("standby reserve i-1 unassigned/Data", "not a valid pool path")
+	w.refused("role delete data//server --yes", "not a valid role path")
+	for _, key := range []string{
+		"membership.lock", "teams/data/db/server/role-1.id", "teams/data/db/server/definition.env", "used/i-1",
+		"instances/i-1/assigned/data/db/server", "instances/i-1/unassigned", "instances/i-1/unassigned/data",
+		"instances/i-1/Assigned/data/db/server", "instances/i-1/prepare",
+	} {
 		w.refused("self delete "+key, "reserved key")
 	}
 }

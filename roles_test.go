@@ -85,6 +85,9 @@ func TestRoleCommands(t *testing.T) {
 	if err := roleCreate(ctx, c); err != nil {
 		t.Fatal(err)
 	}
+	if got := w.bucket()[roleFile(role)]; got != "DEFINITION=default\n" {
+		t.Fatalf("created definition %q", got)
+	}
 	roles, err := c.roleCatalog(ctx)
 	if err != nil || !regexp.MustCompile("^role-[0-9a-f]+$").MatchString(roles[role]) {
 		t.Fatalf("created roles %v, %v", roles, err)
@@ -122,6 +125,29 @@ func TestRoleCommands(t *testing.T) {
 	if len(w.bucket()) != 2 {
 		t.Fatalf("expected only shared definitions: %v", w.bucket())
 	}
+}
+
+func TestRoleSetInvalidSettings(t *testing.T) {
+	w, c := roleTestCall(t)
+	key := roleFile(c.args[0])
+	w.write("teams/data/db/server/role-abc.id", "")
+	for _, body := range []string{"TRANSITION=kexec\n", "DEFINITION=default\nTRANSITION=invalid\n"} {
+		w.write(key, body)
+		before := w.bucket()
+		if err := roleSet(t.Context(), c); err == nil || !strings.Contains(err.Error(), key) || !maps.Equal(before, w.bucket()) {
+			t.Fatalf("set over %q: %v, %v", body, err, w.bucket())
+		}
+	}
+}
+
+func TestRoleWritesRespectMembershipLock(t *testing.T) {
+	w := newWorld(t)
+	w.write("membership.lock", "another operator")
+	w.refused("role create data/db/server --definition default", "membership.lock")
+	w.write("teams/data/db/server/role-abc.id", "")
+	w.write(roleFile("data/db/server"), "DEFINITION=default\n")
+	w.refused("role set data/db/server --definition default", "membership.lock")
+	w.refused("role delete data/db/server --yes", "membership.lock")
 }
 
 func TestRoleCreateInvalid(t *testing.T) {

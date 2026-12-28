@@ -11,10 +11,12 @@ import (
 	"slices"
 )
 
+const membershipLockKey = "membership.lock"
+
 // Role and standby writers share one lock. A failed create or readback may
 // leave a lock in S3. Only the verified owner may try to remove it.
 func (a *account) withMembershipLock(ctx context.Context, fn func() error) error {
-	const key = "membership.lock"
+	const key = membershipLockKey
 	token := rand.Text()
 	if err := a.put(ctx, key, []byte(token), &object{}); err != nil {
 		return fmt.Errorf("cannot acquire %s, inspect it if it persists: %w", key, err)
@@ -141,9 +143,12 @@ func (c *call) writeRole(ctx context.Context, create bool) error {
 		if old.found == create || old.found && old.etag == "" {
 			return changedError(key)
 		}
-		d, err := parseDefinition(key, old.data, warnOnce)
-		if err != nil {
-			return err
+		d := definition{}
+		if old.found {
+			d, err = parseDefinition(key, old.data, warnOnce)
+			if err != nil {
+				return err
+			}
 		}
 		d["DEFINITION"] = c.definition
 		if err := c.checkRoleReferences(ctx, roles, ""); err != nil {

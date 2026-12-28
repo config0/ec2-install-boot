@@ -66,7 +66,7 @@ func init() {
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", instanceHold, nil},
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
-		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
+		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated. It does not terminate anything.", "", instanceForgetCLI, nil},
 		{"workflow", "ID", "What runs now, what is on each disk, and the workflow commands that make sense now.", "", workflowAdviceCLI, nil},
 		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes named-definition no-wait", workflowCLI("setup"), nil},
 		{"workflow boot", "ID --disk 0|1|2 [--yes] [--no-wait]", "Boot the selected disk and cancel any pending install.", "yes disk no-wait", workflowCLI("boot"), nil},
@@ -130,9 +130,8 @@ func selfGet(ctx context.Context, key string, out io.Writer) error {
 func selfDelete(ctx context.Context, key string) error {
 	root, rest, _ := strings.Cut(key, "/")
 	_, marker, _ := strings.Cut(rest, "/")
-	if !fs.ValidPath(key) || root == "used" || root == "teams" || root == "locks" || root == "lock" ||
-		root == "instances" && (strings.HasPrefix(marker, "assigned") || strings.HasPrefix(marker, "unassigned") ||
-			strings.HasPrefix(marker, "lock") || marker == "prepare") {
+	if !fs.ValidPath(key) || root == "used" || root == "teams" || key == membershipLockKey ||
+		root == "instances" && (membershipName(marker) || marker == "prepare") {
 		return fmt.Errorf("self delete refuses reserved key %q", key)
 	}
 	t, err := openThisInstance(ctx)
@@ -275,16 +274,14 @@ func validateMembershipArgs(name string, args []string, definition string) error
 		}
 		fallthrough
 	case "role delete", "standby assign":
-		parts := strings.Split(args[0], "/")
-		if len(parts) != 3 || !validMembershipParts(parts) {
+		if !validRolePath(args[0]) {
 			return fmt.Errorf("%q is not a valid role path", args[0])
 		}
 		if len(args) > 1 {
 			return validIDs(args[1:])
 		}
 	case "standby reserve":
-		parts := strings.Split(args[1], "/")
-		if parts[0] != "unassigned" || len(parts) > 4 || !validMembershipParts(parts[1:]) {
+		if !validPool(args[1]) {
 			return fmt.Errorf("%q is not a valid pool path", args[1])
 		}
 		fallthrough
@@ -292,15 +289,6 @@ func validateMembershipArgs(name string, args []string, definition string) error
 		return validIDs(args[:1])
 	}
 	return nil
-}
-
-func validMembershipParts(parts []string) bool {
-	for _, part := range parts {
-		if !validName.MatchString(part) || strings.ToLower(part) != part {
-			return false
-		}
-	}
-	return true
 }
 
 // dispatch finds the command in the table, reads its flags and runs it.
