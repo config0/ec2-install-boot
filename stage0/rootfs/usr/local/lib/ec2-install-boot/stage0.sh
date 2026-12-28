@@ -240,8 +240,11 @@ memory_status() {
     fi
     boot_status "$word" disk0 "$flag"
     unset EIB_RUNS_SINCE
+  elif [ "$(value HOLD)" = yes ] && current_owner >/dev/null; then
+    # Under hold the memory OS keeps the assignment's last reported images without mounting disk 0.
+    ec2-install-boot self status "$word" ||
+      say "cannot write the status to S3, going on"
   else
-    # Without disk 0 the memory OS cannot verify previously reported images.
     ec2-install-boot self status "$word" disk0 "" "" ||
       say "cannot write the status to S3, going on"
   fi

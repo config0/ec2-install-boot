@@ -480,7 +480,7 @@ hold_installed() {
   [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 during hold"
   ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "the memory OS hold must not set a GRUB marker"
   ! disk0_has note || fail "the memory OS hold must not leave /note on disk 0"
-  reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1= HOLD=yes "SYNC=in sync"
+  reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" DISK2= HOLD=yes "SYNC=in sync"
   echo "PASS: hold the $pair pair on an installed machine: stage 1 hands over, the memory OS holds, boot/disk1 stays in S3, disk 1 stays byte-identical"
 }
 
@@ -1227,7 +1227,11 @@ $built_in"
     [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during repair hold"
     [ "$(sha256sum < "$dir/os2")" = "$sum_os2" ] || fail "disk 2 changed during repair hold"
     [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3 during hold"
-    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1= DISK2= HOLD=yes "SYNC=in sync"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" "DISK2=$stage2_image" HOLD=yes "SYNC=in sync"
+    rm -f "$switches/$id/rebooted"
+    refuses 'confirmation needed' workflow setup "$id" --no-wait
+    [ ! -e "$switches/$id/rebooted" ] || fail "unconfirmed setup rebooted after repair"
+    check_fields "$(show)" HOLD=yes DISK1_INSTALL=no DISK2_INSTALL=no NEXTBOOT=
     echo "PASS: workflow setup installs both OS disks in one memory OS boot, boots disk 1, switches to disk 2 without the memory OS, and repair hold leaves both OS disks and boot/disk2 unchanged"
     ;;
   23-partial-install)

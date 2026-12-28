@@ -120,6 +120,31 @@ func TestStartWorkflowImplicitDeployRefused(t *testing.T) {
 	}
 }
 
+func TestWorkflowSetupAfterRepairRequiresConfirmation(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.write("instances/i-1/boot/disk2", "")
+	w.write("instances/i-1/status", statusBody(starts, "disk2", "img1", "img2"))
+	w.ok("workflow repair i-1 --no-wait")
+	t.Run("memory OS under hold", func(t *testing.T) {
+		withInstanceRole(t)
+		old := journal
+		journal = func(context.Context) ([]byte, error) { return nil, nil }
+		t.Cleanup(func() { journal = old })
+		w.ok("self show", "ROLE_ID=role-web\nHOLD=yes\n")
+		w.ok("self status stays")
+	})
+
+	w.Calls()
+	w.fails("workflow setup i-1 --no-wait", "disk 1 has img1", "disk 2 has img2", "--yes")
+	if calls := w.Calls(); len(calls) != 0 {
+		t.Fatalf("unconfirmed setup after repair wrote or rebooted: %v", calls)
+	}
+	w.ok("workflow resume i-1 --no-wait")
+	w.has("instances/i-1/hold", false)
+	w.has("instances/i-1/boot/disk2", true)
+}
+
 func TestStartWorkflowSetupReplacesBrokenDefinition(t *testing.T) {
 	w := newWorld(t)
 	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")

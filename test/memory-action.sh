@@ -176,8 +176,28 @@ printf pending > "$disk0/note"
 act
 expect_rc hold_no_mount 0 test "$mount_calls" = 0
 expect_rc hold_no_install 0 test -z "$steps"
-expect_rc hold_no_unverified_images 0 test "${status_calls[*]}" = 'stays disk0  '
+expect_rc hold_inherits_images 0 test "${status_calls[*]}" = stays
 expect_out hold_preserves_note pending cat "$disk0/note"
+
+reset_run
+patch_state HOLD yes
+patch_state ROLE_ID ''
+act
+expect_rc standby_blank_images 0 test "${status_calls[*]}" = 'stays disk0  '
+expect_rc standby_no_mount 0 test "$mount_calls" = 0
+
+reset_run
+patch_state HOLD yes
+patch_state ROLE_ID ''
+patch_state PROBLEM 'conflicting membership'
+act
+expect_rc conflict_blank_images 0 test "${status_calls[*]}" = 'stays disk0  '
+expect_rc conflict_no_mount 0 test "$mount_calls" = 0
+
+reset_run
+state=
+exit_trap 1
+expect_rc unverified_launch_blank_images 0 test "$(retry_last_status)" = 'stays disk0  '
 
 reset_run
 patch_state BOOT disk1
