@@ -185,7 +185,7 @@ On the instance, with the bucket from its tags:
 type call struct {
 	*account
 	out               io.Writer
-	confirmation      string // standby preview echoed by the HTTP caller
+	confirmation      string // preview echoed by the HTTP caller
 	typed             string // the command line, to repeat it with --yes
 	args              []string
 	listen            string

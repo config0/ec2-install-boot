@@ -194,12 +194,19 @@ func decodeNamedJSONField(data []byte, field string, dst *string) error {
 	return nil
 }
 
+type jsonConfirmation string
+
+func (v *jsonConfirmation) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "confirmation", (*string)(v))
+}
+
 type instanceBody struct {
-	IDs    []string `json:"ids"`
-	Reboot bool     `json:"reboot"`
-	Yes    bool     `json:"yes"`
-	Disk   jsonDisk `json:"disk"`
-	Boot   jsonBoot `json:"boot"`
+	Confirmation jsonConfirmation `json:"confirmation"`
+	IDs          []string         `json:"ids"`
+	Reboot       bool             `json:"reboot"`
+	Yes          bool             `json:"yes"`
+	Disk         jsonDisk         `json:"disk"`
+	Boot         jsonBoot         `json:"boot"`
 }
 
 // instanceVerbs are the actions of an instance, with the command that does each.
@@ -271,6 +278,9 @@ func validateInstanceAction(verb string, body instanceBody) error {
 	if body.Reboot && !takesReboot[verb] && verb != "reboot" {
 		return errors.New("reboot is not allowed for this action")
 	}
+	if body.Confirmation != "" && (!body.Yes || verb == "hold") {
+		return errors.New("confirmation requires yes for an action with a preview")
+	}
 	if body.Yes && !instanceTakesYes[verb] {
 		return errors.New("yes is not allowed for this action")
 	}
@@ -325,6 +335,7 @@ func runInstanceVerb(ctx context.Context, a *account, verb string, body instance
 		c.args = ids
 		c.reboot = body.Reboot
 		c.yes = body.Yes
+		c.confirmation = string(body.Confirmation)
 		c.typed = instanceActionTyped(verb, ids, body)
 	})
 }

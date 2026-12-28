@@ -94,13 +94,14 @@ func present(all ...string) []string {
 type machine struct {
 	id string
 	instance
-	member         membership
-	memberUnread   bool
-	prepareProblem string
-	known          bool                 // EC2 knows the instance
-	files          map[string]time.Time // the files in instances/<id>/, and when each was written
-	hold           bool
-	holdVersion    object // from the initial listing for conditional operator writes
+	member          membership
+	memberUnread    bool
+	prepareProblem  string
+	known           bool                 // EC2 knows the instance
+	files           map[string]time.Time // the files in instances/<id>/, and when each was written
+	hold            bool
+	holdVersion     object   // from the initial listing for conditional operator writes
+	requestVersions []string // marker names, times and ETags from the same listing
 	answer
 	definition string // the shared definition for the selected disk, if known
 	status     status // instances/<id>/status when it is listed
@@ -315,6 +316,12 @@ func (a *account) look(ctx context.Context, ids []string) ([]machine, error) {
 			return nil, err
 		}
 		m.holdVersion = listedHold(entries, id)
+		// Both hold and boot/disk0 can be replaced within one S3 timestamp.
+		for _, key := range append(operatorMarkerKeys(), "prepare") {
+			if e, ok := entryForKey(entries, instanceFile(id, key)); ok {
+				m.requestVersions = append(m.requestVersions, key, e.modified.UTC().Format(time.RFC3339Nano), e.etag)
+			}
+		}
 		machines = append(machines, m)
 	}
 	return machines, nil

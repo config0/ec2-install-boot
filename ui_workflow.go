@@ -16,10 +16,11 @@ type apiWorkflowWatch struct {
 }
 
 type workflowBody struct {
-	Yes        bool           `json:"yes"`
-	Disk       jsonDisk       `json:"disk"`
-	Boot       jsonBoot       `json:"boot"`
-	Definition jsonDefinition `json:"definition"`
+	Confirmation jsonConfirmation `json:"confirmation"`
+	Yes          bool             `json:"yes"`
+	Disk         jsonDisk         `json:"disk"`
+	Boot         jsonBoot         `json:"boot"`
+	Definition   jsonDefinition   `json:"definition"`
 }
 
 var workflowVerbs = map[string]func(context.Context, *call) error{
@@ -64,6 +65,9 @@ func validateWorkflowAction(verb string, body workflowBody) error {
 	}
 	if body.Definition != "" && !workflowTakesDefinition[verb] {
 		return errors.New("definition is only for setup and deploy")
+	}
+	if body.Confirmation != "" && !body.Yes {
+		return errors.New("confirmation requires yes")
 	}
 	if body.Yes && !workflowTakesYes[verb] {
 		return errors.New("yes is not allowed for this action")
@@ -126,6 +130,7 @@ func runWorkflowVerb(ctx context.Context, a *account, id, verb string, body work
 	}, func(c *call) {
 		c.args = []string{id}
 		c.yes = body.Yes
+		c.confirmation = string(body.Confirmation)
 		if body.Definition != "" {
 			c.definition = string(body.Definition)
 		}

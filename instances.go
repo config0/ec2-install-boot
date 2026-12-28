@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -487,6 +488,26 @@ func instanceSet(ctx context.Context, c *call) error {
 	return nil
 }
 
+// Bind the preview to the whole batch before any write or EC2 dry run.
+// Check an echoed approval even if the new request no longer needs a warning.
+func (c *call) actionConfirmation(action string, req operatorRequest, machines []machine, cautions []string) (string, error) {
+	if c.confirmation == "" && (c.yes || len(cautions) == 0) {
+		return "", nil
+	}
+	hash := sha256.New()
+	fmt.Fprintf(hash, "%q %q %q %t %d %d %q %v", c.name, c.ec2.Options().Region, action, c.reboot, c.disk, c.installNextboot, c.definition, req)
+	for _, m := range machines {
+		fmt.Fprintf(hash, " %q %q %q %q %q", m.id, m.member.Marker, m.member.RoleID, m.requestVersions,
+			[]string{m.status.word, m.status.boot, m.status.disk1, m.status.disk2})
+	}
+	fmt.Fprintf(hash, " %q", cautions)
+	token := fmt.Sprintf("%x", hash.Sum(nil))
+	if c.confirmation != "" && c.confirmation != token {
+		return "", changedError("the preview for " + action)
+	}
+	return token, nil
+}
+
 func instanceReboot(ctx context.Context, c *call) error {
 	c.reboot = true
 	return c.executeOperatorRebootClearHold(ctx, false)
@@ -560,6 +581,14 @@ func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold boo
 	if len(machines) > 1 && c.reboot {
 		cautions = append(cautions, fmt.Sprintf("this is for %d instances", len(machines)))
 	}
+	action := "instance reboot"
+	if clearHold {
+		action = "instance clear-hold"
+	}
+	confirmation, err := c.actionConfirmation(action, operatorRequest{}, machines, cautions)
+	if err != nil {
+		return err
+	}
 	if cautions != nil && !c.yes {
 		var rows []record
 		for _, m := range machines {
@@ -569,7 +598,7 @@ func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold boo
 		if err := c.printTable(rows); err != nil {
 			return err
 		}
-		return refusal{yes: true, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
+		return refusal{yes: true, confirmation: confirmation, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
 	}
 	done := "nothing is written"
 	if clearHold {
@@ -669,6 +698,14 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	if len(machines) > 1 && req.install != 0 {
 		cautions = append(cautions, fmt.Sprintf("this is for %d instances", len(machines)))
 	}
+	action := "instance boot"
+	if req.install != 0 {
+		action = "instance install"
+	}
+	confirmation, err := c.actionConfirmation(action, req, machines, cautions)
+	if err != nil {
+		return err
+	}
 	if cautions != nil && !c.yes {
 		var rows []record
 		for i, m := range machines {
@@ -678,7 +715,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 		if err := c.printTable(rows); err != nil {
 			return err
 		}
-		return refusal{yes: true, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
+		return refusal{yes: true, confirmation: confirmation, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
 	}
 	done := operatorRequestDone(req)
 	return c.reboot1by1(ctx, machines, func(m machine) error {

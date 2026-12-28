@@ -111,7 +111,11 @@ func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan w
 	return nil
 }
 
-func workflowConfirmRefusal(c *call, plan workflowPlan) error {
+func workflowConfirmRefusal(c *call, action string, m machine, plan workflowPlan) error {
+	confirmation, err := c.actionConfirmation("workflow "+action, plan.Request, []machine{m}, plan.ConfirmReasons)
+	if err != nil {
+		return err
+	}
 	if len(plan.ConfirmReasons) == 0 {
 		return nil
 	}
@@ -122,7 +126,7 @@ func workflowConfirmRefusal(c *call, plan workflowPlan) error {
 	if c.typed != "" {
 		msg = fmt.Sprintf("%s\nTo go on: %s --yes", msg, c.typed)
 	}
-	return refusal{yes: true, msg: msg}
+	return refusal{yes: true, confirmation: confirmation, msg: msg}
 }
 
 func workflowHardRefusal(m machine, plan workflowPlan) error {
@@ -135,7 +139,7 @@ func workflowHardRefusal(m machine, plan workflowPlan) error {
 	return refusal{msg: "nothing was written:\n" + m.label() + ": " + plan.Refusal}
 }
 
-func (c *call) previewWorkflowBeforeExecute(ctx context.Context, m machine, plan workflowPlan, prep workflowDefinitionPrep, preview *account) error {
+func (c *call) previewWorkflowBeforeExecute(ctx context.Context, action string, m machine, plan workflowPlan, prep workflowDefinitionPrep, preview *account) error {
 	if err := workflowHardRefusal(m, plan); err != nil {
 		return err
 	}
@@ -143,7 +147,7 @@ func (c *call) previewWorkflowBeforeExecute(ctx context.Context, m machine, plan
 	if err := c.checkWorkflowInstallImages(ctx, m, plan, preview); err != nil {
 		return err
 	}
-	return workflowConfirmRefusal(c, plan)
+	return workflowConfirmRefusal(c, action, m, plan)
 }
 
 // startWorkflow plans one workflow for one instance id in c.args, prints the plan, and runs it on the live bucket.
@@ -160,7 +164,7 @@ func (c *call) startWorkflow(ctx context.Context, action string) (workflowPlan, 
 	if err != nil {
 		return plan, zero, err
 	}
-	if err := c.previewWorkflowBeforeExecute(ctx, m, plan, prep, preview); err != nil {
+	if err := c.previewWorkflowBeforeExecute(ctx, action, m, plan, prep, preview); err != nil {
 		return plan, zero, err
 	}
 	when, err := c.executeWorkflowPlan(ctx, m, plan, prep)
