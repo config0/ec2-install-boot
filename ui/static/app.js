@@ -126,7 +126,9 @@ const errorsOf = m => [].concat(m.ERRORS || []).filter(Boolean);
 const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
 const definitionProblems = doc => (doc.PROBLEM || '').split('; ').filter(Boolean);
 
-const definitionsOf = m => [m.DISK1_DEFINITION, m.DISK2_DEFINITION].filter(Boolean);
+const definitionsOf = m => m.DEFINITION_NAMES || [];
+const allowed = (m, action) => m.ALLOWED_ACTIONS?.includes(action);
+const actionLimit = m => m.PREPARING && allowed(m, 'install') ? preparation : m.ACTION_LIMIT;
 const SETTING_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE', 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
 // Physical OS 2 volume on EC2 (section 4). The API sets DISK2_ATTACHED from DescribeInstances.
 const disk2PhysicallyAttached = m => !!m.DISK2_ATTACHED;
@@ -311,14 +313,15 @@ function whoList(ids, labels) {
 }
 
 // askActionChoices asks for disk and boot before install or boot. Cancel resolves null.
-function askActionChoices(verb, who, ids, labels, running, preparing) {
+function askActionChoices(verb, who, ids, labels, running, machines) {
   const v = VERBS[verb];
   const names = whoList(ids, labels);
-  const diskOpts = v.pickDisk === 'boot' ? BOOT_DISK_OPTS
-    : INSTALL_DISK_OPTS.filter(o => !preparing || o.value !== '1,2');
+  const diskOpts = v.pickDisk === 'boot'
+    ? BOOT_DISK_OPTS.filter(o => machines.every(m => m.BOOT_TARGETS.includes(o.value)))
+    : INSTALL_DISK_OPTS.filter(o => o.value !== '1,2' || machines.every(m => allowed(m, 'install-both')));
   const diskSel = h('select', { id: 'action-disk', 'aria-label': 'Disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
   const bootSel = v.pickBoot ? h('select', { id: 'action-boot', 'aria-label': 'After install' },
-    INSTALL_BOOT_OPTS.filter(o => !preparing || !o.value).map(o => h('option', { value: o.value }, o.text))) : null;
+    INSTALL_BOOT_OPTS.filter(o => !o.value || machines.every(m => allowed(m, 'install-boot'))).map(o => h('option', { value: o.value }, o.text))) : null;
   let okButton = null;
   const explain = h('div', {});
   const rebootInput = running ? h('input', { type: 'checkbox', checked: true }) : null;
@@ -365,7 +368,7 @@ async function act(verb, machines) {
   const who = labels.length === 1 ? labels[0] : plural(ids.length, 'machine');
   let opts = { reboot: !!v.reboots };
   if (v.pickDisk) {
-    const go = await askActionChoices(verb, who, ids, labels, running, machines.some(m => m.PREPARING));
+    const go = await askActionChoices(verb, who, ids, labels, running, machines);
     if (!go) return null;
     opts = go;
   } else if (v.confirm || v.box || v.reboots) {
@@ -523,11 +526,6 @@ async function machinesPage(_, params) {
     history.replaceState(null, '', '#/machines' + (p.size ? '?' + p : ''));
   };
 
-  const doAll = verb => {
-    const machines = [...chosen].map(id => rows.find(m => m.INSTANCE_ID === id));
-    actThenRoute(verb, machines);
-  };
-
   const drawTools = () => {
     const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, disk definition, image or state', placeholder: 'Find by name, id or disk definition', value: view.q,
       oninput: e => { view.q = e.target.value; keep(); draw(false); } });
@@ -535,8 +533,12 @@ async function machinesPage(_, params) {
       h('option', { value: '' }, 'All definitions'), defs.map(d => h('option', { selected: d === view.def }, d)));
     const pending = h('input', { type: 'checkbox', id: 'pending', checked: view.pending, onchange: e => { view.pending = e.target.checked; keep(); draw(false); } });
     if (chosen.size) {
+      const machines = [...chosen].map(id => rows.find(m => m.INSTANCE_ID === id));
+      const limited = machines.find(m => m.ACTION_LIMIT);
       tools.replaceChildren(h('b', {}, plural(chosen.size, 'machine') + ' selected'),
-        h('div', { class: 'btns' }, ['hold', 'boot', 'reboot', 'install'].map(v => actionButton({ class: v === 'install' ? 'btn sm bad' : 'btn sm', onclick: () => doAll(v) }, VERBS[v].title)),
+        ...(limited ? [h('span', { class: 'lines' }, label(limited) + ': ' + actionLimit(limited))] : []),
+        h('div', { class: 'btns' }, ['hold', 'boot', 'reboot', 'install'].filter(v => machines.every(m => allowed(m, v)))
+          .map(v => actionButton({ class: v === 'install' ? 'btn sm bad' : 'btn sm', onclick: () => actThenRoute(v, machines) }, VERBS[v].title)),
           h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); all.focus(); } }, 'Clear the selection')));
     } else {
       tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
@@ -830,7 +832,8 @@ async function runWorkflowWatchManual(m) {
 }
 
 function workflowSection(m, definitions, page, diskOpts) {
-  const wf = (verb, text, cls = '', off = false) => actionButton({ class: 'btn sm ' + cls, disabled: off, onclick: () => runWorkflow(page, m, verb) }, text);
+  const wf = (verb, text, cls = '') => allowed(m, verb === 'boot' ? 'workflow-boot' : verb) &&
+    actionButton({ class: 'btn sm ' + cls, disabled: !running, onclick: () => runWorkflow(page, m, verb) }, text);
   const gone = isGone(m);
   const running = m.EC2_STATE === 'running';
   const diskSel = h('select', { id: 'workflow-disk', 'aria-label': 'Workflow disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
@@ -839,18 +842,18 @@ function workflowSection(m, definitions, page, diskOpts) {
   const bootOpts = WORKFLOW_BOOT_OPTS.filter(o => o.value !== '2' || disk2PhysicallyAttached(m));
   const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, bootOpts.map(o => h('option', { value: o.value }, o.text)));
   return h('section', { class: 'sec', id: 's-workflows' }, h('h2', {}, 'Workflows'),
-    !m.PREPARING && h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Setup wipes every attached OS disk. Deploy and boot use the disk selector. Definition applies to setup and deploy only.'),
-    !m.PREPARING && h('div', { class: 'stack' },
+    allowed(m, 'setup') && h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Setup wipes every attached OS disk. Deploy and boot use the disk selector. Definition applies to setup and deploy only.'),
+    allowed(m, 'setup') && h('div', { class: 'stack' },
       h('label', { class: 'field' }, h('span', {}, 'Disk'), diskSel),
       h('label', { class: 'field' }, h('span', {}, 'Definition'), defSel),
       h('label', { class: 'field' }, h('span', {}, 'After deploy'), bootSel)),
     h('div', { class: 'btns' },
       actionButton({ class: 'btn sm', disabled: gone, onclick: () => runWorkflowAdvice(m) }, 'Advice'),
-      !m.PREPARING && wf('setup', 'Setup', 'bad', gone || !running),
-      !m.PREPARING && wf('deploy', 'Deploy', 'bad', gone || !running),
-      !m.PREPARING && wf('boot', 'Boot now', '', gone || !running),
-      wf('repair', 'Repair', '', gone || !running),
-      !m.PREPARING && wf('resume', 'Resume', '', gone || !running),
+      wf('setup', 'Setup', 'bad'),
+      wf('deploy', 'Deploy', 'bad'),
+      wf('boot', 'Boot now'),
+      wf('repair', 'Repair'),
+      wf('resume', 'Resume'),
       actionButton({ class: 'btn sm', disabled: gone, onclick: () => runWorkflowWatchManual(m) }, 'Watch')),
     h('div', { id: 'workflow-watch-note' }),
     h('div', { id: 'workflow-out' }, faint('Nothing yet.')));
@@ -968,7 +971,6 @@ async function refreshMachinePage(page, id, still = null) {
 // another page draws nothing there and starts no watch.
 function actThenWatch(page, verb, m) {
   return exclusive(async () => {
-    if (verb === 'hold' && m.HOLD) return;
     if (verb === 'clear-hold' && !m.HOLD) return;
     const mine = generation;
     const r = await act(verb, [m]);
@@ -996,15 +998,16 @@ function paintMachine(page, m, watchState) {
   const openOwn = [1, 2].filter(d => $(`#s-own-${d}`)?.open);
   const id = m.INSTANCE_ID;
   if (page.formSync) for (const fn of page.formSync) fn(m);
-  const button = (verb, text, cls = '', disabled = false) => actionButton({ class: 'btn ' + cls, disabled, onclick: () => actThenWatch(page, verb, m) }, text);
+  const button = (verb, text, cls = '') => allowed(m, verb) && actionButton({ class: 'btn ' + cls, onclick: () => actThenWatch(page, verb, m) }, text);
   const running = m.EC2_STATE === 'running';
   const banner = watchState === 'reading' ? note('info', 'clock', 'Reading again every 3 seconds, until the machine has settled. It stops after 5 minutes.')
     : watchState === 'gave up' ? note('warn', 'warn', 'The machine did not settle in 5 minutes, so the UI stopped reading it. ',
       h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')) : null;
   const factRow = (fact, value, from) => h('tr', {}, h('td', { 'data-l': 'Fact' }, h('b', {}, fact)), h('td', { class: 'wide full', 'data-l': 'Value' }, value), h('td', { 'data-l': 'Told by' }, from));
   const state = stateOf(m);
-  const primary = m.HOLD ? 'clear-hold' : state.group === 'needs' || !running ? 'hold' : 'reboot';
-  const action = (verb, text, disabled) => button(verb, text || (typeof VERBS[verb].ok === 'string' ? VERBS[verb].ok : VERBS[verb].title), verb === primary ? 'pri' : '', disabled);
+  const holdAction = m.HOLD && allowed(m, 'clear-hold') ? 'clear-hold' : 'hold';
+  const primary = m.HOLD ? holdAction : state.group === 'needs' || !running ? 'hold' : 'reboot';
+  const action = (verb, text) => button(verb, text || (typeof VERBS[verb].ok === 'string' ? VERBS[verb].ok : VERBS[verb].title), verb === primary ? 'pri' : '');
 
   const settingRow = (disk, key) => {
     const p = `DISK${disk}_`;
@@ -1037,12 +1040,12 @@ function paintMachine(page, m, watchState) {
     h('div', { class: 'head' }, h('div', {}, h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), pill(m)),
       h('div', { class: 'meta' }, h('span', { class: 'mono' }, id), defMeta(1), disk2SettingsActive(m) ? defMeta(2) : null, h('span', {}, 'EC2: ' + m.EC2_STATE))),
       h('div', { class: 'btns' },
-        action(m.HOLD ? 'clear-hold' : 'hold'),
+        action(holdAction),
         action('boot', 'Boot'),
-        action('reboot', 'Reboot', !running),
+        action('reboot', 'Reboot'),
         button('install', 'Install', 'bad'))),
     banner,
-    m.PREPARING && note('warn', 'info', preparation),
+    m.ACTION_LIMIT && !errorsOf(m).includes(m.ACTION_LIMIT) && note('warn', 'info', actionLimit(m)),
     errorsOf(m).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
     warningsOf(m).map(w => note('warn', 'warn', h('span', { class: 'lines' }, w))),
   ];
@@ -1085,8 +1088,8 @@ function paintMachine(page, m, watchState) {
           m.NEXTBOOT ? requestRow(m.NEXTBOOT === 'disk2' ? 'disk2/nextboot' : 'disk1/nextboot', true, null, 'Boot this disk after every selected install finishes.') : null))),
     h('section', { class: 'sec', id: 's-values' }, h('h2', {}, 'Disk settings'),
       h('p', {}, 'For an assigned machine, disk settings and the definition the disk names override role settings. The role overrides its named definition. Common defaults come from ', code('default'), '.'),
-      h('h3', {}, 'Disk 1'), diskSettingsTable(1), page.forms[0],
-      disk2SettingsActive(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), page.forms[1]) : null),
+      h('h3', {}, 'Disk 1'), diskSettingsTable(1), allowed(m, 'set') && page.forms[0],
+      disk2SettingsActive(m) ? h('div', {}, h('h3', {}, 'Disk 2'), diskSettingsTable(2), allowed(m, 'set') && page.forms[1]) : null),
   ];
   const menuItems = [['s-now', 'Now'], ['s-next', 'Next boot']];
   if (!isGone(m)) menuItems.push(['s-workflows', 'Workflows']);

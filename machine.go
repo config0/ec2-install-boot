@@ -426,6 +426,9 @@ type operatorView struct {
 	member            membership
 	used              any // nil when the Go utility could not verify the claim
 	preparing         bool
+	allowedActions    []string
+	actionLimit       string
+	bootTargets       []string
 	state             int
 	errs, warns       []string
 	sync              string
@@ -580,6 +583,38 @@ func appendUnique(dst []string, items ...string) []string {
 	return dst
 }
 
+// actionPermissions describes the membership and preparation checks for the UI.
+// Commands still check the selected disks and settings before writing. A broken
+// install definition must not prevent a boot or a settings correction.
+func (v *operatorView) actionPermissions(m machine) {
+	v.allowedActions = []string{"hold"}
+	v.bootTargets = []string{}
+	if workflowMustBeRunning(m) == "" {
+		v.allowedActions = append(v.allowedActions, "repair")
+	}
+	v.actionLimit = assignmentProblem(m)
+	if v.actionLimit == "" {
+		v.actionLimit = m.prepareProblem
+	}
+	if v.actionLimit != "" {
+		return
+	}
+
+	v.allowedActions = append(v.allowedActions, "set", "install", "boot")
+	for disk := 0; disk <= 2; disk++ {
+		if preparationProblem(m, operatorRequest{boot: disk}) == "" {
+			v.bootTargets = append(v.bootTargets, fmt.Sprint(disk))
+		}
+	}
+	v.actionLimit = workflowMembershipProblem(m)
+	if v.actionLimit == "" {
+		v.allowedActions = append(v.allowedActions, "clear-hold", "install-both", "install-boot", "setup", "deploy", "workflow-boot", "resume")
+	}
+	if m.state == "running" && (!v.preparing || v.state == 5 || v.state == 8) {
+		v.allowedActions = append(v.allowedActions, "reboot")
+	}
+}
+
 func (a *account) operatorView(ctx context.Context, m machine) (operatorView, error) {
 	state, errs, warns, err := a.evaluateOperator(ctx, m)
 	if err != nil {
@@ -603,6 +638,7 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 		statusCommit:  m.status.commit,
 		statusLog:     append([]string{}, m.status.lines...),
 	}
+	v.actionPermissions(m)
 	if !m.memberUnread {
 		v.used = m.member.Used
 	}
@@ -670,6 +706,9 @@ func (v operatorView) operatorFields(detail bool) record {
 		{"ROLE_ID", v.member.RoleID},
 		{"USED", v.used},
 		{"PREPARING", v.preparing},
+		{"ALLOWED_ACTIONS", v.allowedActions},
+		{"ACTION_LIMIT", v.actionLimit},
+		{"BOOT_TARGETS", v.bootTargets},
 		{"SYNC", v.sync},
 		{"STATE", v.state},
 		{"STATUS", v.statusWord},
