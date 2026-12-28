@@ -359,3 +359,4 @@ dialog[open] + .toasts { visibility: hidden; }
 .lines { white-space: pre-wrap; overflow-wrap: anywhere; }
 .editor { min-height: 320px; }
 .card h2 a { text-decoration: none; }
+.standby .card { overflow-wrap: anywhere; }
