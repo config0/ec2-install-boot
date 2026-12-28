@@ -10,6 +10,7 @@
 //	LIMIT       the registry answers 429, as Docker Hub does when the pull limit is used up
 //	NO-DATA     the registry has the image nokernel, and answers 503 when its data is asked for
 //	DISK2       DescribeInstances lists /dev/sdc on i-N, as when the operator attaches a second OS disk
+//	STANDBY    launch with the test application pool tag
 //	rebooted   the fake makes this file when EC2 is asked to reboot i-N
 //
 // The registry has each IMAGE_DIR/<name>.tar (from docker save) as <name>, an image without files
@@ -64,7 +65,14 @@ func main() {
 		return err == nil
 	}
 	for n := 1; n <= instances; n++ {
-		aws.Instances[fmt.Sprintf("i-%d", n)] = fakeaws.New("web")
+		id := fmt.Sprintf("i-%d", n)
+		instance := fakeaws.New("")
+		if _, err := os.Stat(filepath.Join(switchDir, id, "STANDBY")); err == nil {
+			instance.Tags["ec2-install-boot-pool"] = "unassigned/test/app"
+		} else if !os.IsNotExist(err) {
+			log.Fatal(err)
+		}
+		aws.Instances[id] = instance
 	}
 	for n := 1; n <= instances; n++ {
 		id := fmt.Sprintf("i-%d", n)
@@ -87,7 +95,16 @@ func main() {
 			}
 			images.ServeHTTP(w, r)
 		})
-		mux.Handle("/latest/", fakeaws.Metadata(id, "web"))
+		mux.Handle("/latest/", fakeaws.Metadata(id, ""))
+		if pool := aws.Instances[id].Tags["ec2-install-boot-pool"]; pool != "" {
+			mux.HandleFunc("/latest/meta-data/tags/instance/ec2-install-boot-pool", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Aws-Ec2-Metadata-Token") != "the-token" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				fmt.Fprint(w, pool)
+			})
+		}
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			log.Print(id, " ", r.Method, " ", r.URL.Path)
 			if on("S3-IS-DOWN") && strings.Contains(r.Header.Get("Authorization"), "Credential="+fakeaws.RoleKey+"/") {

@@ -14,10 +14,32 @@ set -euo pipefail
 s3=/tmp/s3 switches=/tmp/switches
 all='17-unreachable 11-memory 1-fresh 2a-rocky10 2b-ubuntu 2c-rocky9 3-reboot 4-hold 5-reinstall 6-blue-green 7-corrupt
   8-missing-image 9-killed-write 10-kexec 12-free 13-scripts 14-no-init 15-which-disk 16-data-disks 18-broken-definition
-  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install 24-bad-second-image 25-missing-os'
+  19-scripts-install 20-no-data 21-switch-refused 22-dual-setup 23-partial-install 24-bad-second-image 25-missing-os 26-standby'
 
 if [ $# = 0 ]; then
-  mkdir -p $s3/definitions $switches/i-{1..30}
+  # Seed the shared bucket once before the fake starts serving parallel cases.
+  mkdir -p $s3/definitions/default $s3/teams/test/app/{web,worker} $s3/used $switches/i-{1..30}
+  echo TRANSITION=switchroot > "$s3/definitions/default/definition.env"
+  echo DEFINITION=default > "$s3/teams/test/app/web/definition.env"
+  touch "$s3/teams/test/app/web/role-web.id"
+  n=0
+  for c in $all; do
+    n=$((n + 1))
+    id=i-$n
+    if [ "$c" = 26-standby ]; then
+      touch "$switches/$id/STANDBY" "$s3/teams/test/app/worker/role-worker.id"
+      registry=10.0.2.2:$((9000 + n))
+      cat > "$s3/teams/test/app/worker/definition.env" <<EOF
+DEFINITION=default
+STAGE1_IMAGE=$registry/stage1-ubuntu
+STAGE2_IMAGE=$registry/nokernel
+KERNEL_OPTIONS=eib.role=test/app/worker
+EOF
+    else
+      mkdir -p "$s3/instances/$id/assigned/test/app"
+      touch "$s3/used/$id" "$s3/instances/$id/assigned/test/app/web"
+    fi
+  done
   # The CLI looks up the images under the address at which the machines reach the fakes.
   ip address add 10.0.2.2/32 dev lo
   # memwatch.img: a second initramfs for stage 0 in case 11. It reports MemAvailable every second.
@@ -445,6 +467,7 @@ holds() {
 hold_installed() {
   local pair=$1 shown sum0 sum1
   orders hold
+  grep -Eq '^hold [^[:space:]]+$' "$s3/instances/$id/hold" || fail "hold has no token"
   predicts hold
   shown=$(show)
   check_fields "$shown" HOLD=yes "SYNC=needs a reboot"
@@ -457,7 +480,7 @@ hold_installed() {
   [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3 during hold"
   ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "the memory OS hold must not set a GRUB marker"
   ! disk0_has note || fail "the memory OS hold must not leave /note on disk 0"
-  reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" HOLD=yes "SYNC=in sync"
+  reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1= HOLD=yes "SYNC=in sync"
   echo "PASS: hold the $pair pair on an installed machine: stage 1 hands over, the memory OS holds, boot/disk1 stays in S3, disk 1 stays byte-identical"
 }
 
@@ -574,7 +597,7 @@ case $1 in
     reports stays REQUESTED_BOOT=disk0 CURRENT_BOOT=disk0 "nothing to do in S3: staying in the memory OS"
     grep -qx "STATUS_COMMIT=$(/out/ec2-install-boot version)" <<< "$(show)" ||
       fail "the status has another commit than the CLI: $(show)"
-    echo "PASS: a new disk 0 and nothing in S3: the memory OS stays, says so on the console and in status, and asks 169.254.169.123 for the time"
+    echo "PASS: a new disk 0 and no boot request in S3: the memory OS stays, says so on the console and in status, and asks 169.254.169.123 for the time"
     ;;
   2a-rocky10) pair_case rocky10 ;;
   2b-ubuntu) pair_case ubuntu ;;
@@ -1204,7 +1227,7 @@ $built_in"
     [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during repair hold"
     [ "$(sha256sum < "$dir/os2")" = "$sum_os2" ] || fail "disk 2 changed during repair hold"
     [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3 during hold"
-    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 "DISK1=$stage2_image" "DISK2=$stage2_image" HOLD=yes "SYNC=in sync"
+    reports stays CURRENT_BOOT=disk0 REQUESTED_BOOT=disk0 DISK1= DISK2= HOLD=yes "SYNC=in sync"
     echo "PASS: workflow setup installs both OS disks in one memory OS boot, boots disk 1, switches to disk 2 without the memory OS, and repair hold leaves both OS disks and boot/disk2 unchanged"
     ;;
   23-partial-install)
@@ -1312,5 +1335,88 @@ $built_in"
     reports stays STATE=0 CURRENT_BOOT=disk0 REQUESTED_BOOT=disk2 "DISK1=$stage2_image" DISK2=
     [ -e "$s3/instances/$id/boot/disk2" ] || fail "boot/disk2 is not in S3"
     echo "PASS: without status the CLI warns about disk 2, stage 1 hands over, and the memory OS stays without changing either OS volume"
+    ;;
+  26-standby)
+    base=$s3/instances/$id
+    role=test/app/worker
+    pool=$base/unassigned/test/app
+    stage1_image=$registry/stage1-ubuntu stage2_image=$registry/nokernel transition=switchroot os=Ubuntu
+    boot
+    stays "missing membership"
+    empty_boot_areas
+    [ ! -e "$s3/used/$id" ] && [ ! -e "$base/assigned" ] && [ ! -e "$base/unassigned" ] ||
+      fail "the memory OS enrolled itself"
+
+    cli standby enroll "$id" --yes
+    [ -f "$pool" ] && [ ! -s "$pool" ] && [ ! -e "$s3/used/$id" ] || fail "wrong reservation"
+    grep -Eq '^standby [^[:space:]]+$' "$base/hold" || fail "missing standby hold token"
+    holds
+    cli standby assign "$role" --id "$id" --yes
+    [ ! -e "$pool" ] && [ -f "$base/prepare" ] && [ ! -s "$base/prepare" ] ||
+      fail "assignment did not replace the pool with preparation"
+    # Detect replacement even if a boot recreates an empty object under the same name.
+    ownership() {
+      stat -c '%n %i %s %y' "$s3/used/$id" "$base/assigned/$role"
+    }
+    claim=$(ownership) || fail "missing claim or assignment"
+    [ ! -s "$s3/used/$id" ] && [ ! -s "$base/assigned/$role" ] || fail "membership markers must be empty"
+    check_fields "$(show)" "ROLE=$role" PREPARING=yes
+    refuses 'prepar\|first install' workflow setup "$id" --yes --no-wait
+    refuses 'prepar\|first install\|--boot' instance install "$id" --disk 1 --boot 1 --yes
+    [ ! -e "$base/disk1/install" ] && [ ! -e "$base/disk1/nextboot" ] && [ ! -e "$switches/$id/rebooted" ] ||
+      fail "refused setup wrote an order or rebooted"
+    cli instance install "$id" --disk 1 --yes --reboot
+    [ -e "$switches/$id/rebooted" ] || fail "first install did not ask EC2 to reboot"
+    check_fields "$(show)" STATE=5 NEXTBOOT= HOLD=no
+    refuses 'prepar\|install\|no OS' instance boot "$id" --disk 1 --yes
+    [ -f "$base/prepare" ] && [ -f "$base/disk1/install" ] && [ ! -e "$base/disk1/nextboot" ] ||
+      fail "early boot changed the first install"
+    boot
+    expect "$stage0" "finished install on disk1: $stage2_image" "the install is done: staying in the memory OS" "Reached target multi-user.target"
+    reports stays CURRENT_BOOT=disk0 "DISK1=$stage2_image" DISK1_INSTALL=no NEXTBOOT= PREPARING=yes "ROLE=$role"
+    expect_os_on_disk0
+    grep -Fq "eib.role=$role" <<< "$(disk0_cat disk1/options.cfg)" || fail "disk 0 lacks the role kernel option"
+    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "first install selected an OS"
+    orders boot --disk 1 --yes
+    [ ! -e "$base/prepare" ] || fail "explicit boot left preparation pending"
+    boot
+    rebooted "$stage0" "rebooting into stage 1 of disk1"
+    to_stage2
+    [[ " $(probe cmdline) " = *" eib.role=$role "* ]] || fail "stage 2 did not receive the role option"
+
+    # The launch pool tag remains visible throughout deployment and rollback.
+    attach_disk2
+    cli instance install "$id" --disk 2 --boot 2 --reboot --yes
+    hands_over
+    boot
+    rebooted "$stage0" "finished install on disk2: $stage2_image" "rebooting into stage 1 of disk2"
+    inject_probe 2
+    boot
+    expect "$stage1" "$switched" "PROBE done"
+    check_probe Ubuntu net 2
+    orders boot --disk 1 --yes
+    boot
+    rebooted 'Command line: BOOT_IMAGE=/disk2/stage1-vmlinuz' "S3 asks for disk1: rebooting"
+    boot
+    expect 'Command line: BOOT_IMAGE=/disk1/stage1-vmlinuz' "$switched" "PROBE done"
+    check_probe Ubuntu net
+    [ "$(ownership)" = "$claim" ] && [ ! -e "$pool" ] || fail "rollback changed membership"
+
+    mkdir -p "$base/unassigned/test"
+    touch "$pool"
+    keep_install_disks
+    sum2=$(sha256sum < "$dir/os2")
+    refuses "conflicting membership" instance install "$id" --disk 1 --yes
+    hands_over "conflicting membership"
+    refuse "$switched"
+    boot
+    stays "conflicting membership"
+    orders hold
+    holds
+    unchanged_install_disks "conflicting membership" installed
+    [ "$(sha256sum < "$dir/os2")" = "$sum2" ] || fail "disk 2 changed during recovery"
+    [ "$(ownership)" = "$claim" ] && [ -f "$pool" ] && [ -f "$base/boot/disk1" ] &&
+      [ ! -e "$base/disk1/install" ] || fail "recovery changed membership or the boot request"
+    echo "PASS: explicit enrollment, preparation and boot, rollback with the launch tag, and safe recovery under hold after a membership conflict"
     ;;
 esac
