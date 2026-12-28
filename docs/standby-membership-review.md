@@ -1,14 +1,14 @@
 # Standby design review and acceptance cases
 
-**Verdict.** Keep the five readable membership paths. Block automatic enrollment on an empty
+**Original verdict.** Keep the five readable membership paths. Block automatic enrollment on an empty
 listing and block reuse until the operator can establish ownership, stop old work and verify
 cleanup.
 
-**Decision after review.** The [proposed lifecycle](standby-membership-design.md) uses one
+**Decision after review.** The [agreed lifecycle](standby-membership-design.md) uses one
 empty `used/<instance-id>` object to record a claim. The Go utility never clears it or
 returns an assigned ID to standby. Replace the EC2 instance to change roles. Operators who
 [manually reset the same ID](standby-membership-design.md#manual-reuse) erase the evidence
-and assume responsibility for cleanup. No standby code or tests have shipped.
+and assume responsibility for cleanup. The cases below are acceptance criteria, not test results.
 
 Two independent design reviews used the same brief and the same
 [released baseline](https://github.com/config0/ec2-install-boot/tree/40fc181c137e584b87634ec1bcb2bb60b3fe797a).
@@ -29,8 +29,8 @@ A hand edit can produce that marker without any of the steps that make the claim
 | Critical | Pause an earlier deploy before it deletes hold. Set a fresh emergency hold, then allow the delayed delete. | The new hold survives. Reused empty marker contents alone cannot distinguish generations. |
 | Critical | Pause an old installer after its final check. Attempt to assign the same ID while the previous process can still write. | Go refuses reassignment. A manual reset requires stopping old writers first. Rechecking S3 alone cannot stop disk I/O already started. |
 | Critical | Reinstall disk 1, then boot the previous owner's disk 2, modified disk 0, or a volume labelled PERSISTENT. | No old OS can start and no previous owner's data is mounted. Retire old boot artifacts and isolate all volumes before any manual reset. |
-| High | Leave either disk override, prior role credentials, instance profile or network permissions in place. | Reject readiness. Old settings cannot override a new role. A retained address cannot silently retain trust. |
-| High | Read fresh held status and an SSM ping after a failed cleanup. | Treat both as progress signals only. Require independent evidence for clean storage and retired access. |
+| High | Leave either disk override, prior role credentials, instance profile or network permissions in place. | Reject disk overrides. The operator must verify access independently. A retained address cannot silently retain trust. |
+| High | Read fresh held status and an SSM ping after a failed cleanup. | Treat both as progress signals only. Require operator verification of clean storage and retired access. |
 | High | Delete a role and recreate the same name with a different ID. | Go must refuse changes to referenced IDs. A direct replacement under the same path can go undetected. |
 | High | Run setup, resume, deploy, boot or clear hold on an invalid membership, including with explicit confirmation. | Stop before any normal mutation. Only the deliberate emergency hold and recovery paths remain available. |
 | High | Forget an instance after querying the wrong AWS account or receiving no EC2 match. | Require verified retirement before deleting membership. Always retain `used/<instance-id>`. |
@@ -49,21 +49,51 @@ A hand edit can produce that marker without any of the steps that make the claim
   creation of an absent key. Hold still needs separate protection against stale deletes.
   Never rely on matching ETags of identical empty objects.
 * Astra allowed a global fallback at proven creation. Opus preferred explicit placement.
-  Recommend an explicit global tag to prevent an omitted launch setting from widening access.
+  Require an explicit global tag to prevent an omitted launch setting from widening access.
 * Replacing all boot and OS volumes is the conservative starting point across owners.
   Do not authorize automatic disk deletion. Volume attachment time alone cannot establish
   cleanliness. A normal rollback within the same assignment is a different operation.
 
-### Existing behavior checked against source
+### Behavior at the reviewed baseline
 
 | Existing path | Why the membership design needs a separate check |
 |---|---|
-| [S3 listing and metadata](../aws.go) | The guest reads the bucket and group tags. Ordinary listing can omit folder placeholders. |
-| [Definition inheritance](../machine.go) and [lookup](../convention.go) | A group can resolve a default definition, and disk overrides can take precedence. A standby needs no application lookup. |
-| [Operator writes and forget](../instances.go) | Complete request writes can clear hold. Forget accepts a missing EC2 instance. Neither is proof of a safe membership transition. |
-| [Self show](../self_request.go) and [stage 1](../stage1/rootfs/usr/local/lib/ec2-install-boot/stage1.sh) | Stage 1 must check ownership before OS handover without loading application definitions. Preserve the hold path and surface problems through the existing Go to shell interface. |
-| [Memory OS](../stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh) and [status](../report.go) | Hold skips the disk checks. Held status can repeat previous image names. The installer configures a detected PERSISTENT volume for shared data. |
-| [Current scope limits](two-os-disks-design.md#13-what-this-does-not-solve) | Current boot logic assumes one operator. Claiming a shared pool needs a new explicit rule for competing operations. |
+| [S3 listing and metadata](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/aws.go) | The guest reads the bucket and group tags. Ordinary listing can omit folder placeholders. |
+| [Definition inheritance](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/machine.go) and [lookup](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/convention.go) | A group can resolve a default definition, and disk overrides can take precedence. A standby needs no application lookup. |
+| [Operator writes and forget](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/instances.go) | Complete request writes can clear hold. Forget accepts a missing EC2 instance. Neither is proof of a safe membership transition. |
+| [Self show](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/self_request.go) and [stage 1](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/stage1/rootfs/usr/local/lib/ec2-install-boot/stage1.sh) | Stage 1 must check ownership before OS handover without loading application definitions. Preserve the hold path and surface problems through the existing Go to shell interface. |
+| [Memory OS](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/stage0/rootfs/usr/local/lib/ec2-install-boot/stage0.sh) and [status](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/report.go) | Hold skips the disk checks. Held status can repeat previous image names. The installer configures a detected PERSISTENT volume for shared data. |
+| [Current scope limits](https://github.com/config0/ec2-install-boot/blob/40fc181c137e584b87634ec1bcb2bb60b3fe797a/docs/two-os-disks-design.md#13-what-this-does-not-solve) | Current boot logic assumes one operator. Claiming a shared pool needs a new explicit rule for competing operations. |
+
+## Decisions to verify
+
+* Require explicit enrollment with exactly one placement tag. The operator attests to
+  a trusted new launch and clean storage and access. The Go utility can reject stale
+  disk settings and status but cannot inspect old credentials or prove physical cleanup.
+  A pool needs a standby hold and a memory OS report of `stays` on disk 0 with no OS images
+  before allocation. Direct role enrollment goes straight to preparation under hold.
+* Race role deletion, reservation and assignment against one another. Only the conditional
+  creator of the global `membership.lock` may proceed. Check the token and conditional
+  release. A crash can leave the lock behind. No timeout allows another writer to steal
+  it. Stop the old writer and inspect S3 manually before removing an abandoned lock.
+* Replace `standby <token>` with an emergency `hold <token>` during allocation and
+  refresh the emergency hold during a delayed delete. Require fresh tokens each time.
+  Neither allocation nor a stale conditional delete may release the emergency hold.
+* Check disk keys, explicitly named disk template, direct role keys, role template and
+  common defaults in descending priority. Reject a role path as a template. Invalid or
+  unassigned membership inherits nothing, even with a group tag and a default definition.
+* For both assignment paths, verify an empty `prepare` and permanent `used/<id>`.
+  Reject setup, deploy, both disks together, pending boot and install with `--boot`.
+  Install disk 1 alone on a single disk machine or disk 2 alone on a two disk machine.
+  Wait for a current `stays` report with the selected image and no waiting markers.
+  Only explicit selection of the verified disk clears preparation. Then check ordinary
+  deployment and rollback without changing membership or adding a boot state.
+* In the memory OS and stage 1, test each selected disk against its own `diskN/owner`
+  on disk 0. Require exactly `INSTANCE_ID=...` then `ROLE_ID=...`, each newline terminated.
+  Omit the file, change either ID or append a line. Even with identical image names,
+  refuse handover and recover in memory. Owner files do not authenticate modified media.
+* Refuse forget for a missing, running or shutting down ID. Only an explicit EC2
+  `terminated` result permits folder deletion. Preserve the use marker in every case.
 
 ## Acceptance cases
 

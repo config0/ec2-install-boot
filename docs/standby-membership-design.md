@@ -1,13 +1,13 @@
 # Standby machines and role assignment
 
-Design proposal for the next change. The [released boot system](two-os-disks-design.md)
-still uses the group tag and has no standby pool. The decisions below describe the intended
-behavior. The proposed safeguards and review cases need approval before implementation.
+A pool reserves a new EC2 instance for a team, application or role. Assignment gives the
+instance one permanent application role. Keeping the two decisions separate lets an operator
+launch capacity early without giving an idle machine application settings or permission to install.
 
 * [First enrollment and later boots](#first-enrollment-and-later-boots)
 * [Permitted moves](#allowed-moves) and [replacement with the same IP](#replacement-and-fixed-addresses)
 * [Manual changes](#what-a-manual-edit-can-hide) and [quarantine](#errors-quarantine-and-replacement)
-* [Open decisions](#decisions-still-needed-before-implementation) and [review findings](standby-membership-review.md)
+* [First install](#first-install-and-explicit-boot) and [review findings](standby-membership-review.md)
 
 ## Decisions
 
@@ -110,12 +110,12 @@ verified pool first. A valid reservation outside the requested scope is an ordin
 nonmatch. A malformed or conflicting membership is an error, even when one marker matches.
 Never widen a reservation because the requested role is full, unavailable or missing.
 
-## Proposed safeguards
+## Safeguards
 
 ### First enrollment and later boots
 
-The launch operator or provisioning job records membership once for the new ID returned by EC2.
-This is a proposed change to the earlier idea of letting the memory OS register itself.
+The operator runs `standby enroll ID --yes` once. Confirmation attests to a new, trusted
+launch with clean storage and access in the intended account, region and bucket.
 An empty listing looks the same after someone deletes the entire instance prefix.
 A different bucket can also look empty. No boot can prove first use by looking at either
 the tags or the contents of that prefix.
@@ -134,20 +134,38 @@ The launch template must enable instance tags in metadata.
 | Proven new launch, valid `ec2-install-boot-pool` only | Enroll under hold at the specified reservation. |
 | Proven new launch, valid `ec2-install-boot-role-id` only | Resolve exactly one role. Claim the ID in `used/` before writing the assignment under hold. |
 | Proven new launch, both placement tags | Refuse enrollment, even if the names appear compatible. |
-| Proven new launch, neither placement tag | Recommend requiring explicit `ec2-install-boot-pool=unassigned` for the global pool. See decisions below. |
+| Proven new launch, neither placement tag | Refuse enrollment. Use `ec2-install-boot-pool=unassigned` for the global pool. |
 | Present but empty tag, malformed value, missing scope or ambiguous role ID | Refuse enrollment. Never fall back to a broader pool. |
 
 A launch racing ahead of enrollment must remain in memory. A retry of a completed enrollment
 is a read only result. An interrupted enrollment stays blocked for inspection.
-On rollout, inventory existing instances and explicitly adopt each verified owner under hold.
-The existing `ec2-install-boot-group-id` tag and an existing `definition.env` do not establish ownership.
+No group tag or existing disk definition establishes ownership.
+
+### Roles and shared definitions
+
+`role create data/clickhouse/server --definition shared-name` creates a stable role ID
+and writes `DEFINITION=shared-name` in `teams/data/clickhouse/server/definition.env`.
+The role tag takes the ID such as `role-7b382c`, without the file suffix. The operator
+can inspect IDs with `role list`, change the template with `role set ROLE --definition NAME`
+and remove an unreferenced role with `role delete ROLE --yes`.
+
+For a valid assignment the Go utility takes each setting from the first file that supplies it.
+
+1. Explicit keys in `instances/<id>/diskN/definition.env`.
+2. The shared definition explicitly named by disk N, if any.
+3. Direct keys in `teams/<team>/<application>/<role>/definition.env`.
+4. The role's required shared definition, here `definitions/shared-name/definition.env`.
+5. Common defaults in `definitions/default/definition.env`, if present.
+
+Each explicit name must resolve to an existing global definition. A disk may select a
+different template but cannot name another role path. Unassigned, missing or invalid
+membership selects no settings, including defaults. There is no group tag fallback.
 
 ### What the Go utility validates
 
 Use one membership classifier. Evaluate the full set of raw keys before filtering by team or
 choosing a candidate. A successful list must include every page. Parse paths before any cleanup
-of repeated delimiters or dot segments. The current [S3 listing helper](../aws.go) can omit keys
-ending in a slash. Membership checks need the raw listing including those keys.
+of repeated delimiters or dot segments. Use raw listings including keys ending in a slash so folder placeholders cannot hide conflicts.
 
 | Membership under a live instance | `used/<instance-id>` absent | `used/<instance-id>` present |
 |---|---|---|
@@ -193,9 +211,20 @@ membership check separately. Show both results, including errors underneath hold
 | 11 through 13, install both | Preflight both disks before the first write. | Block before any wipe. |
 | 0, invalid request | Report errors. No installation or OS handover. | Same, and exclude from allocation. |
 
-With one OS disk, only 1, 2, 3, 5 and 6 apply. A held standby must have a clean underlying
-state 2, no install or nextboot, no leftover application overrides, and verified clean storage
-and access. A stale installed image, a pending install under hold, or missing evidence disqualifies it.
+With one OS disk, only 1, 2, 3, 5 and 6 apply. Preparation temporarily limits the
+operations allowed within those states. It adds no boot state.
+
+### Readiness
+
+`standby list` includes unregistered, invalid and assigned IDs alongside the pool.
+The Go utility reports why a machine cannot be used. Only a running EC2 instance in the
+intended bucket with one valid pool, no use marker and a standby hold can be ready.
+Under hold the request must be state 2 with no install, nextboot, preparation or local
+definition overrides. Enrollment can precede the first report. Reservation and assignment
+from a pool must wait for the memory OS to report `stays` on `disk0` with both images blank.
+
+The operator verifies storage, credentials and network access independently. A memory OS
+under hold skips disk access. Neither a blank report nor SSM contact proves clean volumes.
 
 Missing, conflicting, unverified or changing membership blocks all ordinary boots and installs
 irrespective of request state. Hold and emergency return to the memory OS remain available.
@@ -203,7 +232,7 @@ A boot that cannot read S3 keeps the existing safe retry and recovery behavior. 
 never grants permission to delete a marker. The utility cannot stop an already running OS just by
 discovering a conflict in S3.
 
-## Proposed lifecycle
+## Lifecycle
 
 ### Allowed moves
 
@@ -221,34 +250,70 @@ Never widen a pool implicitly. A broader pool or a different team requires expli
 over the source and destination and a cleanup suitable for the new owner. An unauthorized
 matching request gets no machine. A narrower reservation still requires a deliberate move.
 
+### Competing writers and holds
+
+Role and standby changes share one bucket wide `membership.lock`. The Go utility creates
+the lock only if absent, reads back its unique token and releases it only with a matching
+ETag. No writer steals a lock based on age. After a crash, stop competing work and verify
+the previous writer has stopped. Inspect the lock, role files, membership, use marker,
+preparation and hold before manually removing an abandoned lock. Removing the lock does
+not complete or undo any of the separate S3 writes.
+
+Each new hold has a fresh token. Enrollment creates `standby <token>` in
+`instances/<id>/hold`. Emergency hold writes `hold <token>`. Both keep the memory OS
+in control. Allocation refuses an emergency hold and never clears any hold. A delayed
+writer must use the original ETag when removing a hold so a newer hold survives.
+
 ### Claim and assign
 
-1. The Go utility verifies the pool, EC2 identity, hold, clean underlying state 2, current
-   memory OS, storage and access checks. The operator confirms the exact instance, role,
-   disks, definition and expected wipe. An implicit choice must show the resolved target.
-2. The Go utility creates the empty `used/<instance-id>` object with
-   [`If-None-Match: *`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
-   Every contender uses the same key, even for different roles or direct assignment at launch.
-   Only the successful creator may proceed. On conflict or uncertain success, stop. Never
-   delete the marker or another operator's hold. A listing alone cannot reserve an ID.
-3. Under hold, the winner rechecks the source and role, removes the exact reservation if
-   present, writes the assigned membership and verifies the result. The marker and membership
-   are [separate S3 writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel).
-   Until they agree, all other callers must block use. A failed claim sequence leaves the ID
-   unavailable. Never retry by removing `used/<instance-id>` automatically.
-4. Prepare a fresh request for a verified clean disk with no next boot. Validate settings
-   and the complete request under hold. The memory OS cannot install while held.
-5. Once the assignment is committed, verify the request and remove only the hold belonging
-   to this operation. Read back before reboot. The memory OS installs using state 5 or 8
-   and stays in memory. Record the verified image and owning assignment for that disk.
-6. The operator verifies completion and explicitly selects the installed disk. Check the
-   running OS and application before routing traffic. A failed install remains assigned
-   and unavailable for another claim. Recover under hold. Never reapply the launch tags.
+1. Use `standby reserve ID POOL --yes` to move a ready machine between pools.
+   `POOL` starts with `unassigned` and has zero to three more components.
+   Use `standby assign ROLE [--id ID] [--yes]` to claim a matching machine.
+   Without an ID the Go utility ranks ready matches by scope and then instance ID.
+   Pin the displayed ID when confirming a specific choice. The UI always does so.
+2. The operator confirms authority, clean storage and access for both scopes. The Go
+   utility checks the role ID and shared definition before assignment. Direct enrollment
+   with a role ID bypasses the pool and uses the same permanent claim.
+3. The Go utility creates empty `used/<id>` only if absent. Only the successful creator
+   may continue. The lock serializes cooperating writers while the use marker outlives
+   the lock and every failed install. A reservation change alone creates no claim.
+4. Under hold the Go utility rechecks the source and target, conditionally removes the
+   old pool marker if present, creates empty `instances/<id>/prepare` for an assignment
+   and writes the new membership. It verifies the result and retains hold. Neither
+   assignment nor reservation installs or reboots. Inspect an interrupted change
+   under hold. Never delete the use marker to retry.
 
-The separate install and boot steps apply to this proposed first assignment. They do not
-change ordinary blue and green deployment within a verified assignment. Only disks prepared
-for the current ownership period can be selected, including for rollback. An image name
-alone cannot prove ownership when two applications use the same base image.
+### First install and explicit boot
+
+The temporary `prepare` request separates the first wipe from the decision to serve
+traffic. A pending boot, setup, deploy, simultaneous install of both disks or install
+with `--boot` cannot skip the first verification.
+
+| Attached OS disks | First install | First boot |
+|---|---|---|
+| Disk 1 | `instance install ID --disk 1 --reboot` uses state 5. | `instance boot ID --disk 1 --reboot` selects state 3. |
+| Disks 1 and 2 | Choose one disk. For disk 2 use `instance install ID --disk 2 --reboot` in state 8. | After installing disk 2 use `instance boot ID --disk 2 --reboot` in state 4. |
+
+The Go utility verifies the install request under hold before releasing the matching
+hold. The memory OS installs and stays in memory. Wait for all install and nextboot
+markers to clear and a current `stays` report showing the installed image on the
+selected disk. Only the verified explicit boot selection clears `prepare`. A failed
+install leaves the ID claimed. After preparation the ordinary 13 states apply, including
+deployment to the other attached disk and rollback to a verified installation.
+
+An image name alone cannot distinguish two roles using the same base image. The memory OS
+records the owner beside each installed image on disk 0 in `disk1/owner` or `disk2/owner`.
+Each file contains exactly two lines with a final newline.
+
+```text
+INSTANCE_ID=i-0abc123
+ROLE_ID=role-7b382c
+```
+
+The memory OS and stage 1 each compare the selected disk's owner file with the current
+instance and verified role ID before handing over. Missing, malformed or mismatched
+ownership blocks the installed OS and leaves recovery in the memory OS. Installing one
+disk never authorizes the other.
 
 ### Replacement and fixed addresses
 
@@ -267,29 +332,13 @@ routing traffic. Replacing only the root volume keeps the old instance ID and it
 
 ### Manual reuse
 
-**Reusing an EC2 ID is discouraged.** The Go utility provides no reset, release or force
-option. If an operator deliberately keeps the old ID, the operator takes responsibility
-for cleanup and for erasing the only evidence of prior use.
-
-1. Isolate the instance from traffic, stop old jobs and installers, and suspend competing
-   operators and automation. Keep the instance under `hold`. Revoke old credentials,
-   IAM access and network permissions. Verify that no previous writer can still act.
-2. Protect the previous owner's data. Detach old data volumes including `PERSISTENT`.
-   Verify trusted boot media on disk 0 and clean OS volumes for both slots where present.
-   A held memory OS skips disk access. Neither SSM contact nor a fresh status proves cleanup.
-3. Under hold, manually clear the previous role membership, disk overrides, install requests,
-   nextboot markers and OS selections. Verify the bucket and instance ID. Keep the instance
-   isolated while membership is incomplete.
-4. Only after cleanup, remove the exact use marker with the AWS CLI. For example, for
-   instance `i-0abc123` in `my-bucket` run
-
-   ```sh
-   aws s3 rm s3://my-bucket/used/i-0abc123
-   ```
-
-5. Manually establish one valid reservation under hold and verify it before allowing a new
-   assignment. The next successful claim recreates the use marker. Deleting the marker
-   alone neither enrolls the machine nor changes its role.
+The Go utility has no release, reset or force option. Replace the instance for another
+role. An intentional reset outside the utility destroys the only record of prior use
+and falls outside the new launch guarantee. The operator would have to isolate traffic,
+stop all previous writers and installers, revoke access and verify trusted disk 0,
+clean OS disks and detached old data volumes including `PERSISTENT`. Editing S3 cannot
+stop an active wipe, clean a volume or revoke credentials. Never attest to a new launch
+on the strength of an empty prefix.
 
 ### What a manual edit can hide
 
@@ -307,7 +356,7 @@ writing a request. The utility does not watch S3 between reads. A visible incons
 on the next check, command or boot. Neither the CLI nor the UI should
 display the machine as ready while evidence is incomplete.
 
-Example of the proposed diagnostic for `check`, `instance list` and `instance show`
+Example of a conflict an operator must investigate
 
 ```text
 i-0abc123   ERROR   conflicting membership   BLOCKED
@@ -333,17 +382,8 @@ before mutation. An explicit emergency hold or return to memory remains availabl
   machine independently. Never choose a marker by age or automatically clear `used/`.
 * **Retire or replace** when ownership cannot be established, disk 0 cannot be trusted or
   recovered, previous writers cannot be stopped, or cleanup cannot be verified. Preserve
-  evidence. Require positive retirement evidence before removing membership records. An
-  unknown instance in one EC2 query is insufficient. No error automatically terminates EC2.
+  evidence. `instance forget` may delete the instance folder only when EC2 explicitly
+  reports `terminated`. A missing result or `shutting-down` is insufficient. The Go utility
+  never terminates EC2 and never removes `used/<id>`.
 
-## Decisions still needed before implementation
-
-| Question | Recommendation | Cost |
-|---|---|---|
-| Who registers a new ID? | The trusted launch operation writes once. A guest can request inspection but can never enroll itself. Require an explicit pool or role. | Launch tooling must supply placement. An untagged launch waits for an operator. |
-| Can a standby machine keep a preinstalled OS? | Initially allow only verified clean standby. Require fresh trusted boot and OS volumes across trust boundaries. | Slower assignment and additional volumes. A warm standby needs its own ownership and cleanup proof. |
-| How should a new hold survive a delayed writer? | Verify a fresh hold token before removing hold. | All writers would need to adopt the change to today's empty hold convention. |
-| How are role IDs bound? | Keep the readable path and refuse changes to a referenced role ID. | Direct S3 edits that replace a role with the same name can escape detection. |
-| What replaces the group lookup? | Use the verified role definition, with explicit per-disk choices allowed only within the authorized scope. | Decide how to scope reusable definitions and defaults before moving existing machines. |
-
-The [review and test plan](standby-membership-review.md) explains the failure cases.
+The [review and acceptance cases](standby-membership-review.md) explain the failure scenarios.
