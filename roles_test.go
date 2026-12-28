@@ -82,6 +82,7 @@ func TestRoleCommands(t *testing.T) {
 	w, c := roleTestCall(t)
 	ctx := t.Context()
 	role := c.args[0]
+	before := w.bucket()
 	if err := roleCreate(ctx, c); err != nil {
 		t.Fatal(err)
 	}
@@ -110,9 +111,20 @@ func TestRoleCommands(t *testing.T) {
 	}
 	out, err := jsonCommand(ctx, c.fresh(), roleList, nil)
 	var rows []map[string]string
-	want := map[string]string{"ROLE": role, "ROLE_ID": roles[role], "DEFINITION": "base", "PROBLEM": ""}
-	if err != nil || json.Unmarshal(out, &rows) != nil || len(rows) != 1 || !maps.Equal(rows[0], want) {
+	if err != nil || json.Unmarshal(out, &rows) != nil || len(rows) != 2 {
 		t.Fatalf("list %s, %v", out, err)
+	}
+	byRole := map[string]map[string]string{}
+	for _, row := range rows {
+		byRole[row["ROLE"]] = row
+	}
+	for _, want := range []map[string]string{
+		{"ROLE": role, "ROLE_ID": roles[role], "DEFINITION": "base", "PROBLEM": ""},
+		{"ROLE": webRole, "ROLE_ID": "role-web", "DEFINITION": "default", "PROBLEM": ""},
+	} {
+		if got := byRole[want["ROLE"]]; !maps.Equal(got, want) {
+			t.Errorf("listed %v, want %v", got, want)
+		}
 	}
 	var r refusal
 	if err := roleDelete(ctx, c); !errors.As(err, &r) || !r.yes {
@@ -122,8 +134,9 @@ func TestRoleCommands(t *testing.T) {
 	if err := roleDelete(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	if len(w.bucket()) != 2 {
-		t.Fatalf("expected only shared definitions: %v", w.bucket())
+	before[definitionFile("base")] = ""
+	if got := w.bucket(); !maps.Equal(got, before) {
+		t.Fatalf("after role delete got %v, want %v", got, before)
 	}
 }
 

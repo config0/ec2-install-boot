@@ -706,20 +706,35 @@ func TestFailureInTheMiddle(t *testing.T) {
 	// forget deletes install first and hold last.
 	w.Instances["i-99"] = fakeaws.New("")
 	w.Instances["i-99"].State = "terminated"
+	w.write("used/i-99", "")
 	for _, name := range []string{"hold", "install", "definition.env", "report"} {
 		w.write("instances/i-99/"+name, "")
 	}
 	w.Calls()
 	failing = "s3:DeleteObject instances/i-99/definition.env"
 	w.fails("instance forget i-99", "Denied")
-	if got, want := w.Calls(), []string{"s3:DeleteObject instances/i-99/install", failing}; !slices.Equal(got, want) {
-		t.Errorf("forget sent %v, want %v", got, want)
-	}
+	w.forgetCalls("i-99", "install", "definition.env")
 	w.has("instances/i-99/hold", true)
 	failing = ""
 	w.ok("instance forget i-99", "deleted 3 files: definition.env report hold")
+	w.forgetCalls("i-99", "definition.env", "report", "hold")
 	w.write("instances/i-1/disk1/install", "")
 	w.refused("instance forget i-1", "nothing was deleted", "running in EC2")
+}
+
+// forgetCalls includes the failed delete, if any, and the lock release.
+func (w *world) forgetCalls(id string, names ...string) {
+	w.t.Helper()
+	want := []string{"s3:PutObject membership.lock"}
+	for _, name := range names {
+		want = append(want, "s3:DeleteObject instances/"+id+"/"+name)
+	}
+	want = append(want, "s3:DeleteObject membership.lock")
+	if got := w.Calls(); !slices.Equal(got, want) {
+		w.t.Errorf("forget sent %v, want %v", got, want)
+	}
+	w.has("membership.lock", false)
+	w.has("used/"+id, true)
 }
 
 func TestInstanceForgetCLI(t *testing.T) {
@@ -774,8 +789,9 @@ func TestInstanceForgetCLI(t *testing.T) {
 		w.write("instances/i-3/"+key, "")
 	}
 	w.write("instances/i-30/hold", "")
+	w.Calls()
 	w.ok("instance forget i-3", "deleted 8 files", "disk1/install", "hold")
-	w.has("used/i-3", true)
+	w.forgetCalls("i-3", "disk1/install", "assigned/"+webRole, "boot/disk1", "disk1/definition.env", "disk2/nextboot", "status", "stray", "hold")
 	w.has("instances/i-30/hold", true)
 	for k := range w.bucket() {
 		if strings.HasPrefix(k, "instances/i-3/") {
@@ -785,6 +801,7 @@ func TestInstanceForgetCLI(t *testing.T) {
 
 	w.Instances["i-4"] = fakeaws.New("")
 	w.Instances["i-4"].State = "terminated"
+	w.write("used/i-4", "")
 	w.write("instances/i-4/hold", "")
 	w.write("instances/i-4/disk2/install", "")
 	w.write("instances/i-4/status", "")
@@ -797,10 +814,7 @@ func TestInstanceForgetCLI(t *testing.T) {
 		return 0, ""
 	}
 	w.fails("instance forget i-4", "Denied")
-	got := w.Calls()
-	if len(got) < 2 || got[0] != "s3:DeleteObject instances/i-4/disk2/install" {
-		t.Errorf("forget order sent %v, want disk2/install first", got)
-	}
+	w.forgetCalls("i-4", "disk2/install", "status")
 	w.has("instances/i-4/hold", true)
 	w.Fail = nil
 }
