@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -89,21 +90,31 @@ func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bo
 		s.calls = append(s.calls, call)
 	}
 	auth := r.Header.Get("Authorization")
+	team := match(object, "teams/*/*/*/definition.env", "teams/*/*/*/role-?*.id")
 	allowed := false
 	switch {
 	case strings.Contains(auth, "Credential="+RoleKey+"/"):
 		// The fake metadata service uses the instance ID as its session token.
 		id := r.Header.Get("X-Amz-Security-Token")
 		rel, own := strings.CutPrefix(object, "instances/"+id+"/")
-		own = own && s.Instances[id] != nil && path.Clean(object) == object
+		known := s.Instances[id] != nil
+		own = own && known
 		allowed = action == "s3:ListBucket" ||
-			action == "s3:GetObject" && (match(object, "definitions/*/*", "scripts/*") || own) ||
+			action == "s3:GetObject" && (match(object, "definitions/*/*", "scripts/*") || own || known && (team || object == "used/"+id)) ||
 			own && action == "s3:PutObject" && match(rel, "status", "boot/disk1", "boot/disk2") ||
 			own && action == "s3:DeleteObject" && (strings.HasPrefix(rel, "boot/") ||
 				match(rel, "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot"))
 	case strings.Contains(auth, "Credential="+OperatorKey+"/"):
 		allowed = !strings.HasPrefix(action, "s3:") || action == "s3:ListBucket" ||
+			team || match(object, "instances/*/assigned/*/*/*", "instances/*/unassigned/*", "instances/*/unassigned/*/*", "instances/*/unassigned/*/*/*") ||
+			match(object, "used/*") && (action == "s3:GetObject" || action == "s3:PutObject") ||
+			object == "membership.lock" && (action == "s3:GetObject" || action == "s3:DeleteObject" ||
+				action == "s3:PutObject" && r.Header.Get("If-None-Match") == "*") ||
 			match(object, "definitions/*/*", "scripts/*", "instances/*/*", "instances/*/boot/*", "instances/*/disk1/*", "instances/*/disk2/*")
+	}
+	// The filesystem must not resolve an authorized key to a different object.
+	if strings.HasPrefix(action, "s3:") && object != "" && path.Clean(object) != object {
+		allowed = false
 	}
 	status, code := http.StatusForbidden, "AccessDenied"
 	if allowed {
@@ -159,7 +170,8 @@ func (s *Server) s3(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	name := filepath.Join(s.Dir, filepath.Clean("/"+key))
 	old, err := os.ReadFile(name)
-	missing := errors.Is(err, fs.ErrNotExist)
+	// A prefix directory is not an object, and a file has no children.
+	missing := errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOTDIR)
 	fail := func(status int, code string) {
 		w.WriteHeader(status)
 		fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
@@ -209,8 +221,14 @@ func (s *Server) s3(w http.ResponseWriter, r *http.Request, key string) {
 				return
 			}
 		}
-		os.Remove(name)
-		os.Remove(filepath.Dir(name)) // S3 has no empty folders
+		if !missing {
+			os.Remove(name)
+			for dir := filepath.Dir(name); dir != filepath.Clean(s.Dir); dir = filepath.Dir(dir) {
+				if os.Remove(dir) != nil {
+					break // S3 has no empty folders
+				}
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
