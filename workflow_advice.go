@@ -20,8 +20,7 @@ func workflowAdviceCLI(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	c.sayWorkflowAdvice(ctx, m, op)
-	return nil
+	return c.sayWorkflowAdvice(ctx, m, op)
 }
 
 func workflowRunsDescription(m machine, op operatorView) string {
@@ -96,7 +95,33 @@ func workflowDiskSummary(disk int, image string, attached bool) string {
 	}
 }
 
-func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView) {
+func (c *call) sayStandbyAdvice(ctx context.Context, m machine) error {
+	roles, err := c.roleCatalog(ctx)
+	if err != nil {
+		return err
+	}
+	s, err := c.inspectStandby(ctx, m.id, roles, false)
+	if err != nil {
+		return err
+	}
+	if s.Problem != "" {
+		c.say("%s: %s", m.label(), s.Problem)
+	}
+	switch {
+	case s.Marker != m.member.Marker:
+		c.say("%s: membership changed during inspection", m.label())
+	case s.awaitingStatus:
+		c.say("Leave the standby hold unchanged. Wait for a fresh memory OS report or reboot %s through EC2 under the same hold.", m.id)
+	case s.ready():
+		c.say("%s: standby is ready in %s. Leave the standby hold unchanged.", m.label(), s.Marker)
+	default:
+		c.say("Inspect the reservation and hold before proceeding.")
+	}
+	c.say("Check READY for %s with ec2-install-boot standby list", m.id)
+	return nil
+}
+
+func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView) error {
 	if m.state == "running" {
 		c.say("%s: %s", m.label(), workflowRunsDescription(m, op))
 	} else {
@@ -122,22 +147,32 @@ func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView
 	}
 	if why := workflowMustBeRunning(m); why != "" {
 		c.say("%s: %s", m.label(), why)
-		return
+		return nil
 	}
 	if c.blind(m) != "" {
-		return
+		return nil
 	}
 
 	id := m.id
-	if why := workflowMembershipProblem(m); why != "" {
-		c.say("%s: %s", m.label(), why)
-		c.say("To reach the memory OS, run ec2-install-boot workflow repair %s", id)
-		return
+	if m.member.Problem != "" || m.prepareProblem != "" {
+		c.say("Inspect membership and hold with ec2-install-boot standby list")
+		return nil
+	}
+	if validPool(m.member.Marker) {
+		return c.sayStandbyAdvice(ctx, m)
+	}
+	if op.actionLimit != "" {
+		if op.preparing && operatorInstallPending(m) && !op.hold && len(op.errs) == 0 {
+			c.say("Wait for the memory OS to finish the first install and report stays. Check ec2-install-boot instance show %s", id)
+		} else {
+			c.say("%s: %s", m.label(), op.actionLimit)
+		}
+		return nil
 	}
 	if op.statusWord == "" {
 		c.say("Check the instance before selecting a disk. Run ec2-install-boot instance show %s", id)
 		c.say("To reach the memory OS, run ec2-install-boot workflow repair %s", id)
-		return
+		return nil
 	}
 	c.say("%s: commands that make sense now", m.label())
 	if op.state != 0 && (op.sync == "needs a reboot" || op.statusWord == runs) {
@@ -170,6 +205,7 @@ func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView
 		add(workflowDeployAdvice(id, disk), planWorkflowDeploy(ctx, m, workflowDeployInput{Disk: disk}, c.evaluateOperator))
 	}
 	c.say("  ec2-install-boot workflow repair %s", id)
+	return nil
 }
 
 func sayWorkflowRepairFollowUp(c *call, id string) {

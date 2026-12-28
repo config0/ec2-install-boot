@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 func (u ui) workflowPOST(action, body string) string {
@@ -92,6 +94,19 @@ func TestUIWorkflowAdviceReadOnly(t *testing.T) {
 	u.workflowAdviceReadOnly("i-1", "hold is set", "workflow resume i-1")
 
 	u.want(u.call("GET", "/api/workflows/x", ""), http.StatusBadRequest, "not a valid instance id")
+}
+
+func TestUIWorkflowAdviceStandby(t *testing.T) {
+	u := newUI(t)
+	u.Instances["i-2"] = fakeaws.New("")
+	u.Instances["i-2"].Tags[poolTag] = "unassigned"
+	u.ok("standby enroll i-2 --yes")
+	u.workflowAdviceReadOnly("i-2", "status is missing", "through EC2", "standby list")
+	report := statusBody(stays, "disk0", "", "")
+	u.aged("instances/i-2/status", report, time.Minute)
+	u.workflowAdviceReadOnly("i-2", "newer than the standby hold", "through EC2", "standby list")
+	u.aged("instances/i-2/status", report, -time.Second)
+	u.workflowAdviceReadOnly("i-2", "standby is ready", "standby list")
 }
 
 func TestUIWorkflowWatchCodes(t *testing.T) {
