@@ -40,7 +40,8 @@ async function waitForServer() {
   };
 
   try {
-    await page.goto(base);
+    await page.goto(base + '#/machines/' + id);
+    await page.locator('#machine .note', { hasText: 'missing membership under instances/' + id }).waitFor();
     await page.getByRole('link', { name: 'Standby', exact: true }).click();
     await machine.getByText('Unregistered', { exact: true }).first().waitFor();
     await machine.getByText('unassigned/data/clickhouse', { exact: true }).waitFor();
@@ -59,6 +60,41 @@ async function waitForServer() {
     await machine.screenshot({ path: '/shots/standby-preparing.png', style: '.toasts { visibility: hidden }' });
     await machine.getByRole('link').click();
     await page.locator('#machine').getByText(/Preparing for first boot/).waitFor();
+    const detail = page.locator('#machine');
+    const workflows = detail.locator('#s-workflows');
+    assert.equal(await workflows.getByRole('button', { name: /^(Setup|Deploy|Resume|Boot now)$/ }).count(), 0);
+    const choose = async verb => {
+      await detail.getByRole('button', { name: verb, exact: true }).click();
+      await dialog.locator('#action-disk').selectOption('1');
+    };
+    const submit = async (verb, name) => {
+      const send = async () => {
+        const response = page.waitForResponse(r => r.url() === base + 'api/instances/' + verb);
+        await dialog.getByRole('button', { name, exact: true }).click();
+        return response;
+      };
+      let response = await send();
+      if (response.status() === 409 && (await response.json()).need_yes) response = await send();
+      assert.ok(response.ok(), await response.text());
+    };
+    await choose('Install');
+    assert.equal(await dialog.locator('#action-disk option[value="1,2"]').count(), 0);
+    assert.equal(await dialog.locator('#action-boot option').count(), 1);
+    assert.equal(await dialog.locator('#action-boot').inputValue(), '');
+    await submit('install', 'Wipe disk 1 and install and reboot');
+    await detail.locator('pre.raw', { hasText: 'the install is done: staying in the memory OS' }).waitFor({ timeout: 90000 });
+    const instance = async () => (await page.request.get(base + 'api/instances/' + id)).json();
+    const installed = await instance();
+    assert.equal(installed.PREPARING, true);
+    assert.equal(installed.STATUS, 'stays');
+    assert.ok(installed.DISK1);
+    assert.ok(!installed.DISK1_INSTALL && !installed.DISK2_INSTALL && !installed.NEXTBOOT);
+    await choose('Boot');
+    await submit('boot', 'Boot disk 1 and reboot');
+    await workflows.getByRole('button', { name: 'Setup' }).waitFor();
+    const selected = await instance();
+    assert.equal(selected.PREPARING, false);
+    assert.equal(selected.REQUESTED_BOOT, 'disk1');
     assert.deepEqual(errors, []);
   } catch (e) {
     await page.screenshot({ path: '/shots/standby-failure.png', fullPage: true }).catch(() => {});

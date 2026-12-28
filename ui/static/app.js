@@ -177,7 +177,7 @@ function issueLines(m) {
   return kids.length ? kids : faint('none');
 }
 
-// EC2 shows a terminated instance for about an hour and then forgets it. Both are gone, and both have a folder to forget.
+// EC2 shows a terminated instance for about an hour and then forgets it. Only confirmed termination permits Forget.
 const isGone = m => m.EC2_STATE === 'gone' || m.EC2_STATE === 'terminated';
 
 // holdActive is true when hold already runs in the memory OS and S3 matches (section 8).
@@ -311,13 +311,14 @@ function whoList(ids, labels) {
 }
 
 // askActionChoices asks for disk and boot before install or boot. Cancel resolves null.
-function askActionChoices(verb, who, ids, labels, running) {
+function askActionChoices(verb, who, ids, labels, running, preparing) {
   const v = VERBS[verb];
   const names = whoList(ids, labels);
-  const diskOpts = v.pickDisk === 'boot' ? BOOT_DISK_OPTS : INSTALL_DISK_OPTS;
+  const diskOpts = v.pickDisk === 'boot' ? BOOT_DISK_OPTS
+    : INSTALL_DISK_OPTS.filter(o => !preparing || o.value !== '1,2');
   const diskSel = h('select', { id: 'action-disk', 'aria-label': 'Disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
   const bootSel = v.pickBoot ? h('select', { id: 'action-boot', 'aria-label': 'After install' },
-    INSTALL_BOOT_OPTS.map(o => h('option', { value: o.value }, o.text))) : null;
+    INSTALL_BOOT_OPTS.filter(o => !preparing || !o.value).map(o => h('option', { value: o.value }, o.text))) : null;
   let okButton = null;
   const explain = h('div', {});
   const rebootInput = running ? h('input', { type: 'checkbox', checked: true }) : null;
@@ -356,12 +357,15 @@ function askActionChoices(verb, who, ids, labels, running) {
 // act does one action on machines, with labels the names to show. The dialog asks first and names the machines with ids.
 // It asks the API without yes first. It resolves when the person and the API are done: null when nothing was sent,
 // else {done, reboot}.
-async function act(verb, ids, labels, running = true) {
+async function act(verb, machines) {
+  const ids = machines.map(m => m.INSTANCE_ID);
+  const labels = machines.map(label);
+  const running = machines.some(m => m.EC2_STATE === 'running');
   const v = VERBS[verb];
   const who = labels.length === 1 ? labels[0] : plural(ids.length, 'machine');
   let opts = { reboot: !!v.reboots };
   if (v.pickDisk) {
-    const go = await askActionChoices(verb, who, ids, labels, running);
+    const go = await askActionChoices(verb, who, ids, labels, running, machines.some(m => m.PREPARING));
     if (!go) return null;
     opts = go;
   } else if (v.confirm || v.box || v.reboots) {
@@ -560,7 +564,7 @@ async function machinesPage(_, params) {
       h('td', { 'data-l': 'Request' }, requestPills(m)),
       h('td', { 'data-l': 'Problems' }, issueLines(m)),
       h('td', { 'data-l': 'Last seen' }, m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : faint(m.SSM || 'not read')),
-      h('td', { class: 'c-act' }, isGone(m) ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
+      h('td', { class: 'c-act' }, m.EC2_STATE === 'terminated' ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
         : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
     if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 9, class: 'none' }, 'No machine matches.')));
     updateSelection(list);
@@ -835,18 +839,18 @@ function workflowSection(m, definitions, page, diskOpts) {
   const bootOpts = WORKFLOW_BOOT_OPTS.filter(o => o.value !== '2' || disk2PhysicallyAttached(m));
   const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, bootOpts.map(o => h('option', { value: o.value }, o.text)));
   return h('section', { class: 'sec', id: 's-workflows' }, h('h2', {}, 'Workflows'),
-    h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Setup wipes every attached OS disk. Deploy and boot use the disk selector. Definition applies to setup and deploy only.'),
-    h('div', { class: 'stack' },
+    !m.PREPARING && h('p', { class: 'soft' }, 'One path: write S3, reboot once, then follow until the goal runs. Setup wipes every attached OS disk. Deploy and boot use the disk selector. Definition applies to setup and deploy only.'),
+    !m.PREPARING && h('div', { class: 'stack' },
       h('label', { class: 'field' }, h('span', {}, 'Disk'), diskSel),
       h('label', { class: 'field' }, h('span', {}, 'Definition'), defSel),
       h('label', { class: 'field' }, h('span', {}, 'After deploy'), bootSel)),
     h('div', { class: 'btns' },
       actionButton({ class: 'btn sm', disabled: gone, onclick: () => runWorkflowAdvice(m) }, 'Advice'),
-      wf('setup', 'Setup', 'bad', gone || !running),
-      wf('deploy', 'Deploy', 'bad', gone || !running),
-      wf('boot', 'Boot now', '', gone || !running),
+      !m.PREPARING && wf('setup', 'Setup', 'bad', gone || !running),
+      !m.PREPARING && wf('deploy', 'Deploy', 'bad', gone || !running),
+      !m.PREPARING && wf('boot', 'Boot now', '', gone || !running),
       wf('repair', 'Repair', '', gone || !running),
-      wf('resume', 'Resume', '', gone || !running),
+      !m.PREPARING && wf('resume', 'Resume', '', gone || !running),
       actionButton({ class: 'btn sm', disabled: gone, onclick: () => runWorkflowWatchManual(m) }, 'Watch')),
     h('div', { id: 'workflow-watch-note' }),
     h('div', { id: 'workflow-out' }, faint('Nothing yet.')));
@@ -888,8 +892,7 @@ function nextBootFacts(m) {
 function actThenRoute(verb, machines, to) {
   return exclusive(async () => {
     const mine = generation;
-    const running = machines.some(m => m.EC2_STATE === 'running');
-    const r = await act(verb, machines.map(m => m.INSTANCE_ID), machines.map(label), running);
+    const r = await act(verb, machines);
     if (r?.done && mine === generation) {
       if (to) location.hash = to;
       else route();
@@ -943,8 +946,7 @@ async function machinePage(id) {
     m = await api('GET', 'instances/' + id);
   } catch (e) {
     if (!(e instanceof ApiError) || !e.message.startsWith('EC2 does not know')) throw e;
-    return { title: id, crumbs: [['Machines', '#/machines'], [id]], node: h('div', {}, h('h1', {}, id), errorNote(e),
-      h('p', {}, actionButton({ class: 'btn', onclick: () => actThenRoute('forget', [{ INSTANCE_ID: id }], '#/machines') }, 'Forget it'))) };
+    return { title: id, crumbs: [['Machines', '#/machines'], [id]], node: h('div', {}, h('h1', {}, id), errorNote(e)) };
   }
   const page = { node: h('div', { id: 'machine' }) };
   page.definitions = await api('GET', 'definitions');
@@ -969,7 +971,7 @@ function actThenWatch(page, verb, m) {
     if (verb === 'hold' && m.HOLD) return;
     if (verb === 'clear-hold' && !m.HOLD) return;
     const mine = generation;
-    const r = await act(verb, [m.INSTANCE_ID], [label(m)], m.EC2_STATE === 'running');
+    const r = await act(verb, [m]);
     if (!r || mine !== generation || (!r.done && wfWatching)) return;
     if (r.done) supersedeMachineWatches();
     let fresh;

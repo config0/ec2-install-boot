@@ -386,13 +386,24 @@ async function waitForServer() {
     const forgetBadYes = await page.request.post(BASE + 'api/instances/forget', { data: { ids: [m1], yes: true } });
     same(forgetBadYes.status(), 400, 'story 10: forget rejects yes');
     has(await forgetBadYes.text(), 'yes is not allowed', 'story 10: forget names the bad field');
+    const missing = await launch('story-missing');
+    const folder = await keys('instances/' + missing + '/');
+    const claim = await file('used/' + missing);
+    await control(`state?id=${missing}&state=gone`, 'POST');
     const m6 = await launch('story-06');
     await control(`state?id=${m6}&state=terminated`, 'POST');
     await open('#/machines', 'Machines');
+    has(await row(missing).innerText(), 'Gone', 'story 10: EC2 does not know the machine');
+    same(await row(missing).getByRole('button', { name: 'Forget' }).count(), 0, 'story 10: no forget for a missing machine');
+    await calls();
+    const refused = await page.request.post(BASE + 'api/instances/forget', { data: { ids: [missing] } });
+    same(refused.status(), 409, 'story 10: missing forget refused');
+    has((await refused.json()).error, 'EC2 must confirm it is terminated', 'story 10: reason for refusal');
+    same(await calls(), [], 'story 10: missing forget touches no file');
+    same(await keys('instances/' + missing + '/'), folder, 'story 10: missing folder stays intact');
+    same(await file('used/' + missing), claim, 'story 10: missing claim stays intact');
+
     has(await row('story-06').innerText(), 'Gone', 'story 10: a terminated machine is gone');
-    await control(`state?id=${m6}&state=gone`, 'POST');
-    await open('#/machines', 'Machines');
-    has(await row('story-06').innerText(), 'Gone', 'story 10: a machine that EC2 does not know is gone');
     await calls();
     await row('story-06').getByRole('button', { name: 'Forget' }).click();
     await dialog.getByRole('button', { name: 'Delete the folder' }).click();
@@ -400,8 +411,9 @@ async function waitForServer() {
     same(await keys('instances/' + m6 + '/'), [], 'story 10: the folder is deleted');
     same(await keys('used/' + m6), [`used/${m6}`], 'story 10: forget retains the claim');
     same(
-      (await calls()).filter(c => c.startsWith('s3:DeleteObject')),
-      [`s3:DeleteObject instances/${m6}/assigned/demo/app/default`, `s3:DeleteObject instances/${m6}/boot/disk0`, `s3:DeleteObject instances/${m6}/status`],
+      await calls(),
+      ['s3:PutObject membership.lock', `s3:DeleteObject instances/${m6}/assigned/demo/app/default`,
+        `s3:DeleteObject instances/${m6}/boot/disk0`, `s3:DeleteObject instances/${m6}/status`, 's3:DeleteObject membership.lock'],
       'story 10: forget deletes from S3',
     );
     // A definition and a script that are in use are refused with the reason. Unused ones go.
@@ -415,7 +427,7 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Delete story-hello.sh' }).click();
     await dialog.getByText('is named by definitions/rocky10/definition.env').waitFor();
     await dialog.getByRole('button', { name: 'Close' }).click();
-    same(await calls(), [], 'story 10: the refusals delete nothing');
+    same(await calls(), ['s3:PutObject membership.lock', 's3:DeleteObject membership.lock'], 'story 10: refusals only take and release the lock');
     has((await keys('definitions/')).join(' '), 'definitions/rocky10/definition.env', 'story 10: the used definition is still there');
     has((await keys('scripts/')).join(' '), 'scripts/story-hello.sh', 'story 10: the used script is still there');
     await open('#/definitions/typo', 'typo');
