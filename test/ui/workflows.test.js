@@ -40,7 +40,7 @@ const keys = async prefix => (await control('keys?prefix=' + encodeURIComponent(
 const file = async key => (await control('file?key=' + encodeURIComponent(key))).text();
 const calls = async () => (await (await control('calls')).json()).filter(c => !c.includes('(dry run)'));
 const launch = async (name, disk2 = false) =>
-  (await (await control(`launch?name=${encodeURIComponent(name)}&group=workflow${disk2 ? '&disk2=1' : ''}`, 'POST')).text());
+  (await (await control(`launch?name=${encodeURIComponent(name)}${disk2 ? '&disk2=1' : ''}`, 'POST')).text());
 
 const diskImages = async id => {
   const st = await file(`instances/${id}/status`);

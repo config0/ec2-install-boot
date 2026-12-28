@@ -38,8 +38,8 @@ const control = async (path, method = 'GET') => {
 const keys = async prefix => (await control('keys?prefix=' + encodeURIComponent(prefix))).json();
 const file = async key => (await control('file?key=' + encodeURIComponent(key))).text();
 const calls = async () => (await (await control('calls')).json()).filter(c => !c.includes('(dry run)'));
-const launch = async (name, group = 'story', disk2 = false) => {
-  let q = `launch?name=${encodeURIComponent(name)}&group=${encodeURIComponent(group)}`;
+const launch = async (name, disk2 = false) => {
+  let q = `launch?name=${encodeURIComponent(name)}`;
   if (disk2) q += '&disk2=1';
   return (await (await control(q, 'POST')).text());
 };
@@ -131,14 +131,14 @@ async function waitForServer() {
     await calls();
 
     // Story 1: a new machine starts in the memory OS.
-    const m1 = await launch('story-01', 'story', true);
+    const m1 = await launch('story-01', true);
     const m3 = await launch('story-03');
     const m4 = await launch('story-04');
     await open('#/machines', 'Machines');
     const row = name => page.locator('#rows tr', { hasText: name });
     await row('story-01').waitFor();
     has(await row('story-01').innerText(), 'Stays in memory OS', 'story 1: the state of the new machine');
-    same(await keys('instances/' + m1 + '/'), [`instances/${m1}/boot/disk0`, `instances/${m1}/status`], 'story 1: the files of the new machine');
+    same(await keys('instances/' + m1 + '/'), [`instances/${m1}/assigned/demo/app/default`, `instances/${m1}/boot/disk0`, `instances/${m1}/status`], 'story 1: the files of the new machine');
     has(await file(`instances/${m1}/status`), 'disk 0 has no stage 1', 'story 1: the status');
     same(await calls(), [], 'story 1: the list changed nothing');
     done('story 1: a new machine is in the list, in the memory OS');
@@ -186,7 +186,7 @@ async function waitForServer() {
     same(await calls(), [], 'story 3: cancel makes no call');
     same(
       await keys('instances/' + m1 + '/'),
-      [`instances/${m1}/boot/disk0`, `instances/${m1}/disk1/definition.env`, `instances/${m1}/status`],
+      [`instances/${m1}/assigned/demo/app/default`, `instances/${m1}/boot/disk0`, `instances/${m1}/disk1/definition.env`, `instances/${m1}/status`],
       'story 3: cancel changes no file',
     );
     await button('Install').click();
@@ -205,7 +205,7 @@ async function waitForServer() {
     await settled('OS 1');
     same(
       await keys('instances/' + m1 + '/'),
-      [`instances/${m1}/boot/disk1`, `instances/${m1}/disk1/definition.env`, `instances/${m1}/status`],
+      [`instances/${m1}/assigned/demo/app/default`, `instances/${m1}/boot/disk1`, `instances/${m1}/disk1/definition.env`, `instances/${m1}/status`],
       'story 3: the memory OS cleared the install markers',
     );
     await statusLog().waitFor();
@@ -398,9 +398,10 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Delete the folder' }).click();
     await row('story-06').waitFor({ state: 'detached' });
     same(await keys('instances/' + m6 + '/'), [], 'story 10: the folder is deleted');
+    same(await keys('used/' + m6), [`used/${m6}`], 'story 10: forget retains the claim');
     same(
       (await calls()).filter(c => c.startsWith('s3:DeleteObject')),
-      [`s3:DeleteObject instances/${m6}/boot/disk0`, `s3:DeleteObject instances/${m6}/status`],
+      [`s3:DeleteObject instances/${m6}/assigned/demo/app/default`, `s3:DeleteObject instances/${m6}/boot/disk0`, `s3:DeleteObject instances/${m6}/status`],
       'story 10: forget deletes from S3',
     );
     // A definition and a script that are in use are refused with the reason. Unused ones go.

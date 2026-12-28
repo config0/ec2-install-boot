@@ -20,6 +20,8 @@ async function waitForServer() {
 
 (async () => {
   await waitForServer();
+  const launch = await fetch('http://127.0.0.1:8486/control/launch?name=clickhouse-01&standby=1', { method: 'POST' });
+  assert.equal(await launch.text(), id);
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   const errors = [];
