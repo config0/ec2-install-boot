@@ -8,32 +8,27 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 )
 
 const envSelfBootInstallComplete = "EIB_SELF_BOOT_INSTALL_COMPLETE"
 
-// installCompleteSelfBootOK is the fresh S3 read before the memory OS points boot/ after an install (section 7).
-func installCompleteSelfBootOK(names []string, target string) error {
-	req := bootRequestFromNames(names)
-	if req.hold {
-		return fmt.Errorf("install-complete self boot: hold is set")
+// The memory OS may select an OS only after all installs have finished.
+// The first boot after assignment always requires the operator.
+func (r guestRequest) selfBootOK() error {
+	switch {
+	case r.hold:
+		return errors.New("hold is set")
+	case r.problem != "":
+		return errors.New(r.problem)
+	case r.preparing:
+		return errors.New("prepare requires the operator to select the first boot")
+	case r.member.Role == "":
+		return errors.New("no assigned role")
+	case r.disk1Install || r.disk2Install:
+		return errors.New("install is still set")
 	}
-	if req.problem != "" {
-		return fmt.Errorf("install-complete self boot: %s", req.problem)
-	}
-	if req.disk1Install || req.disk2Install {
-		return fmt.Errorf("install-complete self boot: install is still set")
-	}
-	switch req.boot {
-	case "disk0", target:
-		return nil
-	case "disk1", "disk2":
-		return fmt.Errorf("install-complete self boot: boot/ already says %s, not %s", req.boot, target)
-	default:
-		return fmt.Errorf("install-complete self boot: boot/ is %q", req.boot)
-	}
+	return nil
 }
 
 // readbackHasCompetingBoot reports another boot selection concurrent with guarded install-complete self boot.
@@ -53,31 +48,6 @@ func readbackHasCompetingBoot(keys []entry, prefix, target string) bool {
 	return false
 }
 
-// guardedInstallCompleteSelfBootCheck lists the request folder, validates the install-complete state,
-// compares the saved REQUEST_AT token, and returns whether the target boot marker is already present
-// plus the boot/disk0 ETag when that object may be deleted conditionally.
-func (t thisInstance) guardedInstallCompleteSelfBootCheck(ctx context.Context, disk, savedAt string) (targetWasPresent bool, disk0DeleteEtag string, err error) {
-	entries, err := t.listRequestEntries(ctx)
-	if err != nil {
-		return false, "", fmt.Errorf("install-complete self boot: %w", err)
-	}
-	names := namesFromListing(t.id, entries)
-	if err := installCompleteSelfBootOK(names, disk); err != nil {
-		return false, "", err
-	}
-	if at := bootDisk0RequestAt(t.id, entries); at != savedAt {
-		return false, "", fmt.Errorf("install-complete self boot: boot/disk0 request identity is %s, not %s", at, savedAt)
-	}
-	targetWasPresent = slices.Contains(names, "boot/"+disk)
-	if e, ok := bootDisk0Entry(t.id, entries); ok {
-		if e.etag == "" {
-			return false, "", fmt.Errorf("install-complete self boot: boot/disk0 has no ETag")
-		}
-		disk0DeleteEtag = e.etag
-	}
-	return targetWasPresent, disk0DeleteEtag, nil
-}
-
 // selfBoot removes every object under boot/ except the target and writes that marker (section 9).
 // It does not change status, hold, install or nextboot.
 func selfBoot(ctx context.Context, disk string) error {
@@ -90,17 +60,37 @@ func selfBoot(ctx context.Context, disk string) error {
 	}
 	prefix := instanceFile(t.id, "boot/")
 	want := prefix + disk
-	guarded := os.Getenv(envSelfBootInstallComplete) != ""
-	var targetWasPresent bool
-	var disk0DeleteEtag string
+	savedAt := os.Getenv(envSelfBootInstallComplete)
+	guarded := savedAt != ""
+	action := "self boot"
 	if guarded {
-		savedAt := os.Getenv(envSelfBootInstallComplete)
-		targetWasPresent, disk0DeleteEtag, err = t.guardedInstallCompleteSelfBootCheck(ctx, disk, savedAt)
-		if err != nil {
-			return err
+		action = "install-complete self boot"
+	}
+	entries, err := t.listRequestEntries(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: %w", action, err)
+	}
+	req, err := t.guestRequest(ctx, entries)
+	if err != nil {
+		return fmt.Errorf("%s: %w", action, err)
+	}
+	if err := req.selfBootOK(); err != nil {
+		return fmt.Errorf("%s: %w", action, err)
+	}
+
+	targetWasPresent := req.boot == disk
+	if guarded {
+		if req.boot != "disk0" && !targetWasPresent {
+			return fmt.Errorf("install-complete self boot: boot/ already says %s, not %s", req.boot, disk)
 		}
-		if disk0DeleteEtag != "" {
-			err := t.bucket.deleteIfMatch(ctx, prefix+"disk0", disk0DeleteEtag)
+		if req.requestAt != savedAt {
+			return fmt.Errorf("install-complete self boot: boot/disk0 request identity is %s, not %s", req.requestAt, savedAt)
+		}
+		if e, ok := bootDisk0Entry(t.id, entries); ok {
+			if e.etag == "" {
+				return errors.New("install-complete self boot: boot/disk0 has no ETag")
+			}
+			err := t.bucket.deleteIfMatch(ctx, prefix+"disk0", e.etag)
 			var changed changedError
 			if errors.As(err, &changed) {
 				return fmt.Errorf("install-complete self boot: boot/disk0 changed during delete: %w", err)
@@ -110,12 +100,8 @@ func selfBoot(ctx context.Context, disk string) error {
 			}
 		}
 	} else {
-		keys, err := t.bucket.list(ctx, prefix)
-		if err != nil {
-			return fmt.Errorf("list boot/: %w", err)
-		}
-		for _, entry := range keys {
-			if entry.key == want {
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.key, prefix) || entry.key == want {
 				continue
 			}
 			if err := t.bucket.delete(ctx, entry.key); err != nil {
