@@ -23,9 +23,9 @@ type answer struct {
 }
 
 // lookupKeysAt is the definition lookup through a reader only. The operator and the memory OS share it.
-func lookupKeysAt(ctx context.Context, s reader, ownKey, group string) (answer, error) {
+func lookupKeysAt(ctx context.Context, s reader, ownKey, role string) (answer, error) {
 	var w answer
-	files, err := filesOf(ctx, s, ownKey, group)
+	files, err := filesOf(ctx, s, ownKey, role)
 	var wrong mistake
 	if errors.As(err, &wrong) {
 		w.broken = string(wrong)
@@ -77,8 +77,8 @@ func lookupKeysAt(ctx context.Context, s reader, ownKey, group string) (answer, 
 }
 
 // lookupKeys is the lookup of the instance, for the operator: a mistake is part of the answer.
-func (a *account) lookupKeys(ctx context.Context, ownKey, group string) (answer, error) {
-	return lookupKeysAt(ctx, a, ownKey, group)
+func (a *account) lookupKeys(ctx context.Context, ownKey, role string) (answer, error) {
+	return lookupKeysAt(ctx, a, ownKey, role)
 }
 
 func (w answer) mistakes() []string {
@@ -94,12 +94,14 @@ func present(all ...string) []string {
 type machine struct {
 	id string
 	instance
-	known       bool                 // EC2 knows the instance
-	files       map[string]time.Time // the files in instances/<id>/, and when each was written
-	hold        bool
-	holdVersion object // from the initial listing for conditional operator writes
+	member         membership
+	prepareProblem string
+	known          bool                 // EC2 knows the instance
+	files          map[string]time.Time // the files in instances/<id>/, and when each was written
+	hold           bool
+	holdVersion    object // from the initial listing for conditional operator writes
 	answer
-	definition string // the definition it uses. Empty: its own file is broken
+	definition string // the shared definition for the selected disk, if known
 	status     status // instances/<id>/status when it is listed
 }
 
@@ -114,11 +116,32 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 		files = map[string]time.Time{} // it has no folder yet
 	}
 	m := machine{id: id, instance: i, known: known, files: files}
+	m.group = ""
 	_, m.hold = files["hold"]
-	own := instanceDiskDefinitionFile(id, disk)
-	ownName := fmt.Sprintf("disk%d/definition.env", disk)
-	if _, ok := files[ownName]; !ok {
-		a.objects[own] = object{} // the listing says so already
+	roles, catalogErr := a.roleCatalog(ctx)
+	if catalogErr != nil && !errors.As(catalogErr, new(mistake)) {
+		return m, catalogErr
+	}
+	var err error
+	m.member, err = a.membership(ctx, id, roles)
+	if err != nil {
+		return m, err
+	}
+	if catalogErr != nil {
+		m.member.Problem = strings.Join(present(catalogErr.Error(), m.member.Problem), "; ")
+	}
+	if m.member.Problem == "" {
+		m.group = m.member.Role
+	}
+	if filePresent(files, "prepare") {
+		key := instanceFile(id, "prepare")
+		o, err := a.read(ctx, key)
+		if err != nil {
+			return m, err
+		}
+		if err := checkEmptyMarker(key, o); err != nil {
+			m.prepareProblem = err.Error()
+		}
 	}
 	if _, ok := files["status"]; ok {
 		data, _, err := a.get(ctx, instanceFile(id, "status"))
@@ -127,11 +150,19 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 		}
 		m.status = parseStatus(data)
 	}
-	var err error
-	if m.answer, err = a.lookupKeys(ctx, own, i.group); err != nil {
+	if m.group == "" {
+		return m, nil
+	}
+	own := instanceDiskDefinitionFile(id, disk)
+	ownName := fmt.Sprintf("disk%d/definition.env", disk)
+	if _, ok := files[ownName]; !ok {
+		a.objects[own] = object{} // the listing says so already
+	}
+	if m.answer, err = a.lookupKeys(ctx, own, m.group); err != nil {
 		return m, err
 	}
-	m.definition, err = a.definitionOf(ctx, own, i.group)
+	d, err := a.definitionOnDisk(ctx, id, m.instance, files, disk)
+	m.definition = d.name
 	return m, err
 }
 
@@ -181,11 +212,17 @@ func (a *account) definitionOnDisk(ctx context.Context, id string, i instance, f
 		d.name = own.d["DEFINITION"]
 		return d, nil
 	}
-	d.name, err = a.definitionInherited(ctx, i.group)
+	d.name, err = roleDefinitionName(ctx, a, i.group)
+	if errors.As(err, new(mistake)) {
+		return diskDefinition{unknown: true}, nil
+	}
 	return d, err
 }
 
 func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, disk2 diskDefinition, err error) {
+	if m.group == "" {
+		return disk1, disk2, nil
+	}
 	disk1, err = a.definitionOnDisk(ctx, m.id, m.instance, m.files, 1)
 	if err != nil {
 		return disk1, disk2, err
@@ -194,8 +231,18 @@ func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, dis
 	return disk1, disk2, err
 }
 
-// usesDefinition says if a live instance names the definition on disk 1 or on disk 2 when disk 2 counts.
+// A disk with its own definition can still inherit settings from the role's template.
 func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
+	if m.group == "" {
+		return false, nil
+	}
+	shared, err := roleDefinitionName(ctx, a, m.group)
+	if err != nil && !errors.As(err, new(mistake)) {
+		return false, err
+	}
+	if shared == name {
+		return true, nil
+	}
 	d1, d2, err := a.definitionsOnDisks(ctx, m)
 	if err != nil {
 		return false, err
@@ -205,6 +252,9 @@ func (a *account) usesDefinition(ctx context.Context, m machine, name string) (b
 
 // machineUsesScript says if the effective script lists on disk 1 or on disk 2 when disk 2 counts name the script.
 func (a *account) machineUsesScript(ctx context.Context, m machine, script string) (bool, error) {
+	if m.group == "" {
+		return false, nil
+	}
 	for disk := 1; disk <= 2; disk++ {
 		if disk == 2 && !disk2Counts(m.instance, m.files) {
 			continue
@@ -229,29 +279,6 @@ func (a *account) machineUsesScript(ctx context.Context, m machine, script strin
 		}
 	}
 	return false, nil
-}
-
-// definitionInherited is the group-id tag definition, or else the default.
-func (a *account) definitionInherited(ctx context.Context, group string) (string, error) {
-	if group != "" {
-		if _, found, err := a.get(ctx, definitionFile(group)); found || err != nil {
-			return group, err
-		}
-	}
-	return "default", nil
-}
-
-// definitionOf names the definition that an instance uses: that of its file ownKey, or else that of
-// its group-id tag if there is one with that name, or else the default.
-func (a *account) definitionOf(ctx context.Context, ownKey, group string) (string, error) {
-	own, _, err := readFile(ctx, a, ownKey)
-	if errors.As(err, new(mistake)) {
-		return "", nil
-	}
-	if err != nil || own.d["DEFINITION"] != "" {
-		return own.d["DEFINITION"], err
-	}
-	return a.definitionInherited(ctx, group)
 }
 
 // look reads the instances named on the command line, in that order.
@@ -380,6 +407,8 @@ const diskImageUnknown = "unknown"
 
 // operatorView is what instance show and instance list print. evaluateOperator runs once per machine.
 type operatorView struct {
+	member            membership
+	preparing         bool
 	state             int
 	errs, warns       []string
 	sync              string
@@ -540,6 +569,8 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	}
 	_, hold := m.files["hold"]
 	v := operatorView{
+		member:        m.member,
+		preparing:     filePresent(m.files, "prepare"),
 		state:         state,
 		errs:          append([]string{}, errs...),
 		warns:         append([]string{}, warns...),
@@ -570,7 +601,7 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	}
 	v.disk1Settings = m.answer
 	v.disk2Attached = disk2Attached(m.instance)
-	v.disk2Active = disk2Counts(m.instance, m.files)
+	v.disk2Active = m.group != "" && disk2Counts(m.instance, m.files)
 	if v.disk2Active {
 		v.disk2Settings, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), m.instance.group)
 		if err != nil {
@@ -607,6 +638,11 @@ func (v operatorView) definitionOutputFields(detail bool) record {
 
 func (v operatorView) operatorFields(detail bool) record {
 	r := record{
+		{"MEMBERSHIP", v.member.Marker},
+		{"ROLE", v.member.Role},
+		{"ROLE_ID", v.member.RoleID},
+		{"USED", v.member.Used},
+		{"PREPARING", v.preparing},
 		{"SYNC", v.sync},
 		{"STATE", v.state},
 		{"STATUS", v.statusWord},
