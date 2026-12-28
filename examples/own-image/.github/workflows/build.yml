@@ -13,7 +13,7 @@ env:
   IMAGE: docker.io/YOUR_NAME/my-boot-image
   DOCKER_USER: YOUR_NAME
   # The commit of the stage 1 recipe in config0/ec2-install-boot.
-  RECIPE_COMMIT: 08059e65082a1d6aea288af96712983f9cd757c9
+  RECIPE_COMMIT: 405ffa691f8242071b614233fd3a65c411a47c5a
   TAG: ${{ github.sha }}
 
 jobs:
