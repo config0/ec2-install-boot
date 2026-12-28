@@ -77,7 +77,7 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 		default:
 			if strings.HasPrefix(name, "boot/") {
 				boot = append(boot, name)
-			} else {
+			} else if !membershipName(name) {
 				warns = append(warns, fmt.Sprintf("%s: nothing reads an object with this name", name))
 			}
 		}
