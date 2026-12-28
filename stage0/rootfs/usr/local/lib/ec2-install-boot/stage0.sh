@@ -224,7 +224,7 @@ memory_publish_runs_flag() {
 
 memory_status() {
   local word=$1 force=${2:-}
-  if [ "$memory_disk0_mounted" = yes ]; then
+  if [ "$memory_disk0_mounted" = yes ] && current_owner >/dev/null; then
     if [ "$word" = runs ] && [ -z "$force" ] && [ -f "$work/runs-published" ]; then
       return 0
     fi
@@ -240,12 +240,9 @@ memory_status() {
     fi
     boot_status "$word" disk0 "$flag"
     unset EIB_RUNS_SINCE
-  elif [ "$(value HOLD)" = yes ] && current_owner >/dev/null; then
-    # Under hold the memory OS keeps the assignment's last reported images without mounting disk 0.
-    ec2-install-boot self status "$word" ||
-      say "cannot write the status to S3, going on"
   else
-    ec2-install-boot self status "$word" disk0 "" "" ||
+    # Without a verified look at disk 0, keep the last images as evidence only.
+    ec2-install-boot self status "$word" ||
       say "cannot write the status to S3, going on"
   fi
 }
@@ -270,15 +267,18 @@ memory_select_grub() {
 memory_action() {
   local boot next note problem
   memory_reboot_target=
+  problem=$(value PROBLEM)
   if [ "$(value HOLD)" = yes ]; then
+    [ -z "$problem" ] || say "$problem"
     say "hold is in S3: staying in the memory OS without touching any disk"
     return 0
   fi
-  problem=$(value PROBLEM)
   if [ "$problem" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ]; then
     say "$problem: stopping without touching disks"
     return 0
   fi
+  # A launch can precede enrollment. Only an assigned guest may report work.
+  current_owner >/dev/null || die "refusing the request: ${problem:-missing membership}"
   memory_mount_disk0
   memory_status runs
 

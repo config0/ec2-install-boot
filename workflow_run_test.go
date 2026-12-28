@@ -121,28 +121,67 @@ func TestStartWorkflowImplicitDeployRefused(t *testing.T) {
 }
 
 func TestWorkflowSetupAfterRepairRequiresConfirmation(t *testing.T) {
+	for _, tc := range []struct{ name, deny string }{
+		{"verified", ""},
+		{"cannot read claim", "used/i-1"},
+		{"cannot read assignment", guestAssignment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+			w.aged("instances/i-1/boot/disk2", "", time.Hour)
+			w.write("instances/i-1/status", statusBody(starts, "disk2", "img1", "img2"))
+			w.ok("workflow repair i-1 --no-wait")
+			// Make the new report strictly newer so timestamp uncertainty
+			// cannot be the reason setup requires confirmation.
+			w.aged("instances/i-1/hold", w.bucket()["instances/i-1/hold"], time.Minute)
+			t.Run("memory OS under hold", func(t *testing.T) {
+				withInstanceRole(t)
+				old := journal
+				journal = func(context.Context) ([]byte, error) { return nil, nil }
+				t.Cleanup(func() { journal = old })
+				if tc.deny == "" {
+					w.ok("self show", "ROLE_ID=role-web\nHOLD=yes\n")
+				} else {
+					w.Fail = func(call string) (int, string) {
+						if call == "s3:GetObject "+tc.deny {
+							return 403, "AccessDenied"
+						}
+						return 0, ""
+					}
+					defer func() { w.Fail = nil }()
+					w.ok("self show", "ROLE_ID=\nHOLD=yes\nBOOT=disk0\n", "AccessDenied", tc.deny, "DISK1_INSTALL=no", "DISK2_INSTALL=no")
+				}
+				w.ok("self status stays")
+			})
+
+			w.Calls()
+			w.fails("workflow setup i-1 --no-wait", "disk 1 has img1", "disk 2 has img2", "--yes")
+			if calls := w.Calls(); len(calls) != 0 {
+				t.Fatalf("unconfirmed setup after repair wrote or rebooted: %v", calls)
+			}
+			w.ok("workflow resume i-1 --no-wait")
+			w.has("instances/i-1/hold", false)
+			w.has("instances/i-1/boot/disk2", true)
+		})
+	}
+}
+
+func TestWorkflowSetupCannotAssumeHeldDisksAreEmpty(t *testing.T) {
 	w := newWorld(t)
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
-	w.write("instances/i-1/boot/disk2", "")
-	w.write("instances/i-1/status", statusBody(starts, "disk2", "img1", "img2"))
-	w.ok("workflow repair i-1 --no-wait")
-	t.Run("memory OS under hold", func(t *testing.T) {
-		withInstanceRole(t)
-		old := journal
-		journal = func(context.Context) ([]byte, error) { return nil, nil }
-		t.Cleanup(func() { journal = old })
-		w.ok("self show", "ROLE_ID=role-web\nHOLD=yes\n")
-		w.ok("self status stays")
-	})
+	w.aged("instances/i-1/hold", "hold token", time.Minute)
+	w.write("instances/i-1/status", statusBody(stays, "disk0", "", ""))
+	w.refused("workflow setup i-1 --no-wait", "disk 1 contents are unknown", "disk 2 contents are unknown", "--yes")
+}
 
-	w.Calls()
-	w.fails("workflow setup i-1 --no-wait", "disk 1 has img1", "disk 2 has img2", "--yes")
-	if calls := w.Calls(); len(calls) != 0 {
-		t.Fatalf("unconfirmed setup after repair wrote or rebooted: %v", calls)
-	}
-	w.ok("workflow resume i-1 --no-wait")
-	w.has("instances/i-1/hold", false)
-	w.has("instances/i-1/boot/disk2", true)
+func TestWorkflowSetupFreshDisksWithoutConfirmation(t *testing.T) {
+	w := newWorld(t)
+	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+	w.workflowNoWait("workflow setup i-1 --no-wait")
+	w.has("instances/i-1/disk1/install", true)
+	w.has("instances/i-1/disk2/install", true)
+	w.has("instances/i-1/disk1/nextboot", true)
 }
 
 func TestStartWorkflowSetupReplacesBrokenDefinition(t *testing.T) {
