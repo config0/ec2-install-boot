@@ -627,11 +627,18 @@ from the request files. Sync is `in sync` when they match and nothing newer is w
 and row labels use only S3 and the status file. They do not use SSM. The page treats an OS as up only when status is
 `starts`, running boot is `disk1` or `disk2`, and sync is `in sync`.
 
-**Roles and standby.** The UI shows the Go utility's membership, readiness and errors.
-Confirm the specific instance for assignment. Follow the [first install](#deploy-and-roll-back)
-before using normal workflows.
+**Roles and standby.** Open **Standby** to create a role with a shared definition or use **Enroll from tags**
+for a new, clean launch. On an **Available** machine, use **Reserve** to change its pool or select an
+**Application role** and press **Assign role**. Check the instance ID before confirming.
 
-**Choose the disk before you wipe.** Install always asks which OS disk to wipe (`1`, `2`, or `1,2`) and whether to boot
+![Assigned machine showing the first install and boot steps](docs/images/standby-preparing.png)
+
+When the card says **Assigned · Preparing**, open the machine and press **Install**. For the
+[first install](#deploy-and-roll-back), choose one OS disk and **Stay in the memory OS after install**.
+Select **Reboot now**. Wait for a new `stays` report showing the expected image on that disk and no pending
+requests. Then use **Boot** to select the verified disk and reboot. Setup and Deploy are unavailable during preparation.
+
+**Choose the disk before you wipe.** After preparation, Install asks which OS disk to wipe (`1`, `2`, or `1,2`) and whether to boot
 afterward. Deploy in Workflows refuses to run until the Disk menu is `1` or `2`. The CLI may pick the inactive disk when
 it is sure which disk runs. The UI never does.
 
