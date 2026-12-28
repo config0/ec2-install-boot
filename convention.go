@@ -1,10 +1,10 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -15,8 +15,8 @@ type reader interface {
 	get(ctx context.Context, key string) (data []byte, found bool, err error)
 }
 
-// keys are the keys of a definition.env file, in the order they are written. DEFINITION is only for
-// the file of an instance. The others are looked up, each on its own and as a whole: lists are not merged.
+// keys are the keys of a definition.env file, in the order they are written. DEFINITION names a shared
+// definition for a disk or role. The others are looked up, each on its own and as a whole: lists are not merged.
 var keys = []string{"DEFINITION", "STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION", "KERNEL_OPTIONS"}
 
 // definition is the content of a definition.env file: the keys that have a value.
@@ -72,8 +72,8 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 			next1 = true
 		case "disk2/nextboot":
 			next2 = true
-		case "status", "disk1/definition.env", "disk2/definition.env":
-			// settings may always be present; not part of the request
+		case "prepare", "status", "disk1/definition.env", "disk2/definition.env":
+			// These files do not select a boot state.
 		default:
 			if strings.HasPrefix(name, "boot/") {
 				boot = append(boot, name)
@@ -206,6 +206,9 @@ func kernelOptionsOK(value string) error {
 	return nil
 }
 
+// The same name syntax as the CLI, also available in the stage 1 build.
+var definitionNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
 // parseDefinition reads KEY=value lines of the file key as text. Blank lines and # comments are
 // skipped. An unknown key is ignored, and warn is told.
 func parseDefinition(key string, data []byte, warn func(string)) (definition, error) {
@@ -235,8 +238,14 @@ func parseDefinition(key string, data []byte, warn func(string)) (definition, er
 	if t := d["TRANSITION"]; t != "" && t != "switchroot" && t != "kexec" {
 		return d, mistakef("%s: TRANSITION is %q, it must be switchroot or kexec", key, t)
 	}
-	if d["DEFINITION"] != "" && strings.HasPrefix(key, "definitions/") {
-		return d, mistakef("%s: DEFINITION is only for instance files", key)
+	name := d["DEFINITION"]
+	switch {
+	case name != "" && strings.HasPrefix(key, "definitions/"):
+		return d, mistakef("%s: DEFINITION is only for disk and role files", key)
+	case name == "" && strings.HasPrefix(key, "teams/"):
+		return d, mistakef("%s: missing DEFINITION", key)
+	case name != "" && !definitionNamePattern.MatchString(name):
+		return d, mistakef("%s: DEFINITION=%q is not a valid shared definition name", key, name)
 	}
 	return d, nil
 }
@@ -252,8 +261,11 @@ func readFile(ctx context.Context, s reader, key string) (f file, found bool, er
 	if err != nil {
 		return f, false, err
 	}
+	if !found {
+		return file{key, definition{}}, false, nil
+	}
 	d, err := parseDefinition(key, data, warnOnce)
-	return file{key, d}, found, err
+	return file{key, d}, true, err
 }
 
 // warned is the set of warnings printed. The UI runs commands at the same time, so the mutex guards it.
@@ -272,36 +284,78 @@ func warnOnce(warning string) {
 	}
 }
 
-// filesOf returns the files that can hold the keys of an instance, in the order of the lookup: its
-// own, the definition its DEFINITION names or else that of its group-id tag, and the default. A
-// mistake in any of them is an error, never a reason to go on to the next.
+func readRoleSettings(ctx context.Context, s reader, role string) (file, error) {
+	if !validRolePath(role) {
+		return file{}, mistakef("invalid role path %q", role)
+	}
+	f, found, err := readFile(ctx, s, roleFile(role))
+	if err == nil && !found {
+		return file{}, mistakef("%s does not exist", f.key)
+	}
+	return f, err
+}
+
+func roleDefinitionName(ctx context.Context, s reader, role string) (string, error) {
+	f, err := readRoleSettings(ctx, s, role)
+	if err != nil {
+		return "", err
+	}
+	return f.d["DEFINITION"], nil
+}
+
+// filesOf resolves each key in order from the disk, its named definition, the
+// assigned role, the role's named definition and finally the shared default.
+// Callers verify membership before passing a role. A standalone definition
+// can also be looked up by name without a role.
 func filesOf(ctx context.Context, s reader, ownKey, group string) ([]file, error) {
 	own, _, err := readFile(ctx, s, ownKey)
 	if err != nil {
 		return nil, err
 	}
 	files := []file{own}
-	named := own.d["DEFINITION"]
-	for _, name := range slices.Compact([]string{cmp.Or(named, group), "default"}) {
-		if name == "" || definitionFile(name) == ownKey {
-			continue
+	// An explicit reference must exist, even when earlier files supply every key.
+	add := func(name, referencedBy string) error {
+		key := definitionFile(name)
+		if name == "" || slices.ContainsFunc(files, func(f file) bool { return f.key == key }) {
+			return nil
 		}
-		f, found, err := readFile(ctx, s, definitionFile(name))
+		f, found, err := readFile(ctx, s, key)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if !found && name == named {
-			return nil, mistakef("%s names DEFINITION=%s, but %s does not exist", ownKey, named, f.key)
+		if !found && referencedBy != "" {
+			return mistakef("%s names DEFINITION=%s, but %s does not exist", referencedBy, name, key)
 		}
 		if found {
 			files = append(files, f)
 		}
+		return nil
+	}
+	named := own.d["DEFINITION"]
+	if err := add(named, ownKey); err != nil {
+		return nil, err
+	}
+	if strings.Contains(group, "/") {
+		role, err := readRoleSettings(ctx, s, group)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, role)
+		if err := add(role.d["DEFINITION"], role.key); err != nil {
+			return nil, err
+		}
+	} else if named == "" && group != "default" {
+		if err := add(group, ""); err != nil {
+			return nil, err
+		}
+	}
+	if err := add("default", ""); err != nil {
+		return nil, err
 	}
 	return files, nil
 }
 
-// diskSettings is the lookup of one disk: instances/<id>/disk<N>/definition.env, then the definition it
-// names or else that of the group-id tag, then default.
+// diskSettings looks up the settings of one OS disk.
 func diskSettings(ctx context.Context, s reader, id, group string, disk int) (map[string]setting, error) {
 	files, err := filesOf(ctx, s, instanceDiskDefinitionFile(id, disk), group)
 	if err != nil {

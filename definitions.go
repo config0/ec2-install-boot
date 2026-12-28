@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -260,6 +261,12 @@ func definitionDeleteRefusal(name string, users, advice []string) string {
 }
 
 func definitionDelete(ctx context.Context, c *call) error {
+	return c.withMembershipLock(ctx, func() error {
+		return definitionDeleteLocked(ctx, c)
+	})
+}
+
+func definitionDeleteLocked(ctx context.Context, c *call) error {
 	name := c.args[0]
 	if _, found, err := c.get(ctx, definitionFile(name)); err != nil {
 		return err
@@ -287,6 +294,21 @@ func definitionDelete(ctx context.Context, c *call) error {
 		users = append(users, user)
 		advice = append(advice, lines...)
 	}
+	// A role can still need the definition before its first assignment.
+	roles, err := c.roleCatalog(ctx)
+	if err != nil {
+		return fmt.Errorf("nothing was deleted: %w", err)
+	}
+	for _, role := range slices.Sorted(maps.Keys(roles)) {
+		shared, err := roleDefinitionName(ctx, c, role)
+		if err != nil {
+			return fmt.Errorf("nothing was deleted: %w", err)
+		}
+		if name == "default" || name == shared {
+			users = append(users, roleFile(role))
+			advice = append(advice, fmt.Sprintf("ec2-install-boot role set %s --definition OTHER", role))
+		}
+	}
 	if users != nil {
 		return refusal{msg: definitionDeleteRefusal(name, users, advice)}
 	}
@@ -303,13 +325,14 @@ func definitionDelete(ctx context.Context, c *call) error {
 	return nil
 }
 
-// recognizedDefinitionKey is true only for definitions/<name>/definition.env and
-// instances/<id>/disk1|disk2/definition.env with a valid instance id.
+// recognizedDefinitionKey identifies shared, role and instance disk settings.
 func recognizedDefinitionKey(key string) bool {
 	parts := strings.Split(key, "/")
 	switch {
 	case len(parts) == 3 && parts[0] == "definitions" && parts[2] == "definition.env":
 		return true
+	case len(parts) == 5 && parts[0] == "teams" && parts[4] == "definition.env":
+		return validRolePath(strings.Join(parts[1:4], "/"))
 	case len(parts) == 4 && parts[0] == "instances" && validID.MatchString(parts[1]) &&
 		(parts[2] == "disk1" || parts[2] == "disk2") && parts[3] == "definition.env":
 		return true
@@ -320,7 +343,7 @@ func recognizedDefinitionKey(key string) bool {
 
 // scriptUsers returns the files that name the script. A broken file could name it too, so it is an error.
 func (a *account) scriptUsers(ctx context.Context, script string) (users []string, broken error, err error) {
-	for _, folder := range []string{"definitions/", "instances/"} {
+	for _, folder := range []string{"definitions/", "teams/", "instances/"} {
 		entries, err := a.list(ctx, folder)
 		if err != nil {
 			return nil, nil, err
