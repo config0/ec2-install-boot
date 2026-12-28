@@ -2,7 +2,16 @@
 
 Install a new OS on the spare disk of an EC2 instance, boot it, and keep the old disk for rollback.
 The Go CLI writes boot requests to S3 and asks EC2 to reboot. Each boot reads the request before starting
-an installed OS. You can also [write the S3 files yourself](#use-your-own-tool).
+an installed OS.
+
+> [!WARNING]
+> The Go utility enforces the S3 convention. Only the documented combinations of markers
+> are valid. The utility flags inconsistent requests and refuses to run them. `--yes`
+> confirms a valid action and never overrides a validation error.
+>
+> [Writing directly to S3](#use-your-own-tool) bypasses the utility's checks at write time.
+> You can leave the bucket in an inconsistent state or trigger an unexpected boot or disk wipe.
+> Run `ec2-install-boot check` before removing `hold` or rebooting.
 
 ## Deploy and roll back
 
