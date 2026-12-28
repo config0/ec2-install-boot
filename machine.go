@@ -95,6 +95,7 @@ type machine struct {
 	id string
 	instance
 	member         membership
+	memberUnread   bool
 	prepareProblem string
 	known          bool                 // EC2 knows the instance
 	files          map[string]time.Time // the files in instances/<id>/, and when each was written
@@ -112,6 +113,12 @@ func (m machine) verifiedRole() string {
 	}
 	return m.member.Role
 }
+
+// Only a failure reading one instance's own files can become a blocked list row.
+// Shared role, definition and script reads must still fail the whole command.
+type instanceReadError struct{ error }
+
+func (e instanceReadError) Unwrap() error { return e.error }
 
 // machineOf reads what the bucket says about one instance. Settings come from disk 1.
 func (a *account) machineOf(ctx context.Context, id string, i instance, known bool, files map[string]time.Time) (machine, error) {
@@ -132,7 +139,8 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	var err error
 	m.member, err = a.membership(ctx, id, roles)
 	if err != nil {
-		return m, err
+		m.memberUnread = true
+		return m, instanceReadError{err}
 	}
 	if catalogErr != nil {
 		m.member.Problem = strings.Join(present(catalogErr.Error(), m.member.Problem), "; ")
@@ -141,7 +149,7 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 		key := instanceFile(id, "prepare")
 		o, err := a.read(ctx, key)
 		if err != nil {
-			return m, err
+			return m, instanceReadError{err}
 		}
 		if err := checkEmptyMarker(key, o); err != nil {
 			m.prepareProblem = err.Error()
@@ -150,7 +158,7 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	if _, ok := files["status"]; ok {
 		data, _, err := a.get(ctx, instanceFile(id, "status"))
 		if err != nil {
-			return m, err
+			return m, instanceReadError{err}
 		}
 		m.status = parseStatus(data)
 	}
@@ -163,11 +171,12 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	if _, ok := files[ownName]; !ok {
 		a.objects[own] = object{} // the listing says so already
 	}
-	if m.answer, err = a.lookupKeys(ctx, own, role); err != nil {
+	d, err := a.definitionOnDisk(ctx, m, disk)
+	if err != nil {
 		return m, err
 	}
-	d, err := a.definitionOnDisk(ctx, m, disk)
 	m.definition = d.name
+	m.answer, err = a.lookupKeys(ctx, own, role)
 	return m, err
 }
 
@@ -212,7 +221,7 @@ func (a *account) definitionOnDisk(ctx context.Context, m machine, disk int) (di
 		return d, nil
 	}
 	if err != nil {
-		return d, err
+		return d, instanceReadError{err}
 	}
 	if own.d["DEFINITION"] != "" {
 		d.name = own.d["DEFINITION"]
@@ -235,23 +244,25 @@ func (a *account) definitionsOnDisks(ctx context.Context, m machine) (disk1, dis
 }
 
 // A disk with its own definition can still inherit settings from the role's template.
-func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
+func (a *account) definitionNames(ctx context.Context, m machine, d1, d2 diskDefinition) ([]string, error) {
 	role := m.verifiedRole()
 	if role == "" {
-		return false, nil
+		return []string{}, nil
 	}
 	shared, err := roleDefinitionName(ctx, a, role)
 	if err != nil && !errors.As(err, new(mistake)) {
-		return false, err
+		return nil, err
 	}
-	if shared == name {
-		return true, nil
-	}
+	return appendUnique([]string{}, d1.name, d2.name, shared), nil
+}
+
+func (a *account) usesDefinition(ctx context.Context, m machine, name string) (bool, error) {
 	d1, d2, err := a.definitionsOnDisks(ctx, m)
 	if err != nil {
 		return false, err
 	}
-	return d1.name == name || d2.name == name, nil
+	names, err := a.definitionNames(ctx, m, d1, d2)
+	return slices.Contains(names, name), err
 }
 
 // machineUsesScript says if the effective script lists on disk 1 or on disk 2 when disk 2 counts name the script.
@@ -413,6 +424,7 @@ const diskImageUnknown = "unknown"
 // operatorView is what instance show and instance list print. evaluateOperator runs once per machine.
 type operatorView struct {
 	member            membership
+	used              any // nil when the Go utility could not verify the claim
 	preparing         bool
 	state             int
 	errs, warns       []string
@@ -433,6 +445,7 @@ type operatorView struct {
 	statusLog         []string
 	disk1Def          diskDefinition
 	disk2Def          diskDefinition
+	definitionNames   []string
 	disk1Settings     answer
 	disk2Settings     answer
 	disk2Active       bool
@@ -590,6 +603,9 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 		statusCommit:  m.status.commit,
 		statusLog:     append([]string{}, m.status.lines...),
 	}
+	if !m.memberUnread {
+		v.used = m.member.Used
+	}
 	if m.status.word != "" {
 		v.currentBoot = m.status.boot
 		v.statusSince = m.files["status"]
@@ -601,6 +617,10 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	_, v.disk2Install = m.files["disk2/install"]
 	v.disk2InstallSince = m.files["disk2/install"]
 	v.disk1Def, v.disk2Def, err = a.definitionsOnDisks(ctx, m)
+	if err != nil {
+		return operatorView{}, err
+	}
+	v.definitionNames, err = a.definitionNames(ctx, m, v.disk1Def, v.disk2Def)
 	if err != nil {
 		return operatorView{}, err
 	}
@@ -634,7 +654,8 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 
 // The list shows definition names. The detailed view also gives the settings and their sources.
 func (v operatorView) definitionOutputFields(detail bool) record {
-	r := record{{"DISK1_DEFINITION", orNil(v.disk1Def.name)}, {"DISK2_DEFINITION", orNil(v.disk2Def.name)}}
+	r := record{{"DISK1_DEFINITION", orNil(v.disk1Def.name)}, {"DISK2_DEFINITION", orNil(v.disk2Def.name)},
+		{"DEFINITION_NAMES", v.definitionNames}}
 	if detail {
 		r = append(r, v.disk1Settings.fields("DISK1_")...)
 		r = append(r, v.disk2Settings.fields("DISK2_")...)
@@ -647,7 +668,7 @@ func (v operatorView) operatorFields(detail bool) record {
 		{"MEMBERSHIP", v.member.Marker},
 		{"ROLE", v.member.Role},
 		{"ROLE_ID", v.member.RoleID},
-		{"USED", v.member.Used},
+		{"USED", v.used},
 		{"PREPARING", v.preparing},
 		{"SYNC", v.sync},
 		{"STATE", v.state},

@@ -866,7 +866,7 @@ func TestInstanceSet(t *testing.T) {
 func instanceShowJSONFieldNames() []string {
 	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "MEMBERSHIP", "ROLE", "ROLE_ID", "USED", "PREPARING", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
 		"REQUESTED_BOOT", "DISK1", "DISK2", "DISK2_ATTACHED", "DISK2_SETTINGS_ACTIVE", "HOLD", "HOLD_SINCE", "DISK1_INSTALL", "DISK2_INSTALL", "DISK1_INSTALL_SINCE", "DISK2_INSTALL_SINCE",
-		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DISK1_DEFINITION", "DISK2_DEFINITION"}
+		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DISK1_DEFINITION", "DISK2_DEFINITION", "DEFINITION_NAMES"}
 	for _, prefix := range []string{"DISK1_", "DISK2_"} {
 		for _, key := range keys[1:] {
 			names = append(names, prefix+key, prefix+key+"_FROM")
@@ -911,7 +911,7 @@ func TestInstanceListAndShow(t *testing.T) {
 		t.Errorf("i-1 list row is %v", rows[0])
 	}
 	w.ok("instance list", "INSTANCE_ID  NAME  EC2_STATE", "DISK1_DEFINITION", "DISK2_DEFINITION", "DISK1_INSTALL")
-	if got := w.ok("instance list --definition web --ids"); got != "i-1\n" { // i-2 uses db, i-4 is stopped
+	if got := w.ok("instance list --definition web --ids"); got != "i-1\ni-2\n" { // i-2 also uses web through its role, i-4 is stopped
 		t.Errorf("--definition web --ids is %q", got)
 	}
 	w.ok("instance list --definition web", "i-4")
@@ -944,6 +944,7 @@ func TestInstanceListAndShow(t *testing.T) {
 	w.refused("instance list", "ec2:DescribeInstances")
 	// 403 is what S3 also says about a missing file. It never reads as "not there".
 	denied = "s3:GetObject definitions/web/definition.env"
+	w.refused("instance list", "AccessDenied", "definitions/web/definition.env")
 	w.refused("instance show i-1", "AccessDenied", "s3:ListBucket")
 	w.refused("instance install i-1 --disk 1 --yes", "nothing was written")
 	w.Fail = nil
@@ -979,6 +980,56 @@ func TestInstanceListAndShow(t *testing.T) {
 	noD2 := w.show("i-1")
 	if noD2["DISK2_DEFINITION"] != nil || noD2["DISK2_KERNEL_OPTIONS"] != nil {
 		t.Errorf("without disk 2, DISK2 fields stay null: DISK2_DEFINITION=%v DISK2_KERNEL_OPTIONS=%v", noD2["DISK2_DEFINITION"], noD2["DISK2_KERNEL_OPTIONS"])
+	}
+}
+
+func TestInstanceListDeniedClaim(t *testing.T) {
+	w := newWorld(t)
+	w.addAssigned("i-2")
+	w.Instances["i-2"].Tags["Name"] = "worker"
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject used/i-2" {
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	var rows []map[string]any
+	w.json("instance list", &rows)
+	if len(rows) != 2 || rows[0]["INSTANCE_ID"] != "i-1" || fmt.Sprint(rows[0]["ERRORS"]) != "[]" {
+		t.Fatalf("expected both machines and a healthy first row: %v", rows)
+	}
+	blocked := rows[1]
+	if blocked["INSTANCE_ID"] != "i-2" || blocked["NAME"] != "worker" || blocked["EC2_STATE"] != "running" ||
+		blocked["STATE"] != 0.0 || blocked["USED"] != nil || blocked["DISK1_DEFINITION"] != nil {
+		t.Errorf("blocked machine: %v", blocked)
+	}
+	for _, want := range []string{"blocked", "used/i-2", "AccessDenied"} {
+		if !strings.Contains(fmt.Sprint(blocked["ERRORS"]), want) {
+			t.Errorf("missing %q in %v", want, blocked["ERRORS"])
+		}
+	}
+	for _, line := range []string{"instance list --ids", "instance list --definition default --ids"} {
+		if out, err := w.run(line, []string{"used/i-2"}); err == nil || out != "" {
+			t.Errorf("%s returned %q, %v", line, out, err)
+		}
+	}
+	w.refused("check", "used/i-2")
+	w.refused("instance boot i-1 i-2 --disk 1 --yes", "used/i-2")
+
+	// A later disk read can fail after the filter has already matched i-1.
+	w.write("instances/i-2/disk2/definition.env", "DEFINITION=default\n")
+	w.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject instances/i-2/disk2/definition.env" {
+			return http.StatusForbidden, "AccessDenied"
+		}
+		return 0, ""
+	}
+	w.json("instance list", &rows)
+	if len(rows) != 2 || rows[1]["USED"] != true || !strings.Contains(fmt.Sprint(rows[1]["ERRORS"]), "disk2/definition.env") {
+		t.Errorf("expected a blocked row with its verified claim: %v", rows)
+	}
+	if out, err := w.run("instance list --definition default --ids", []string{"disk2/definition.env"}); err == nil || out != "" {
+		t.Errorf("partial ID list %q, %v", out, err)
 	}
 }
 
@@ -1653,11 +1704,26 @@ func TestDefinitionUseOnTwoDisks(t *testing.T) {
 	w.write("definitions/extra/definition.env", "TRANSITION=kexec\n")
 	w.refused("definition delete extra", "i-b2 (disk 2 broken)", "instances/i-b2/disk2/definition.env", "Fix")
 
-	// Disk 1 overrides the role; disk 2 inherits role settings only once the volume is attached.
+	// Disk 1 takes the transition from db but still inherits both images from web.
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.addAssigned("i-b3")
 	w.write("instances/i-b3/disk1/definition.env", "DEFINITION=db\n")
-	if got := w.ok("instance list --definition web --ids"); strings.Contains(got, "i-b3") {
-		t.Errorf("disk2 not attached, disk1 db: list --definition web must not have i-b3:\n%s", got)
+	if got := w.ok("instance list --definition web --ids"); strings.Count(got, "i-b3\n") != 1 {
+		t.Errorf("single disk using db and web: %s", got)
+	}
+	show := w.show("i-b3")
+	if show["DISK1_TRANSITION"] != "kexec" || show["DISK1_STAGE1_IMAGE_FROM"] != definitionFile("web") ||
+		show["DISK1_STAGE2_IMAGE_FROM"] != definitionFile("web") {
+		t.Errorf("expected db transition and web images: %v", show)
+	}
+	var rows []map[string]any
+	w.json("instance list --definition web", &rows)
+	for _, row := range []map[string]any{show, uiRow(t, rows, "i-b3")} {
+		names, _ := row["DEFINITION_NAMES"].([]any)
+		if row["DISK1_DEFINITION"] != "db" || row["DISK2_DEFINITION"] != nil ||
+			!slices.Contains(names, any("web")) || !slices.Contains(names, any("db")) {
+			t.Errorf("single disk dependencies: %v", row)
+		}
 	}
 	w.Instances["i-b3"].Volumes = append(w.Instances["i-b3"].Volumes, "/dev/sdc")
 	if got := w.ok("instance list --definition web --ids"); !strings.Contains(got, "i-b3") {

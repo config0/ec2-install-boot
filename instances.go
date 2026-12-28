@@ -16,6 +16,10 @@ import (
 
 // fleet reads all instances of this bucket: those whose tag names it, and those with a folder in it.
 func (a *account) fleet(ctx context.Context) ([]machine, error) {
+	return a.readFleet(ctx, false)
+}
+
+func (a *account) readFleet(ctx context.Context, keepBlocked bool) ([]machine, error) {
 	known, err := a.instances(ctx, "tag-key", bucketTag)
 	if err != nil {
 		return nil, err
@@ -49,8 +53,19 @@ func (a *account) fleet(ctx context.Context) ([]machine, error) {
 		}
 		i, ok := known[id]
 		m, err := a.machineOf(ctx, id, i, ok, byID[id])
+		if err == nil && keepBlocked {
+			// Read the other disk's file before evaluating the request, while we
+			// can still distinguish its read error from a shared definition error.
+			_, err = a.definitionOnDisk(ctx, m, 2)
+		}
 		if err != nil {
-			return nil, err
+			if !keepBlocked || !errors.As(err, new(instanceReadError)) || ctx.Err() != nil {
+				return nil, err
+			}
+			problem := fmt.Sprintf("%s is blocked. Retry the read. %v", id, err)
+			m.member.Problem = strings.Join(present(m.member.Problem, problem), "; ")
+			m.answer = answer{}
+			m.definition = ""
 		}
 		machines = append(machines, m)
 	}
@@ -70,7 +85,8 @@ func instanceList(ctx context.Context, c *call) error {
 			return fmt.Errorf("%s does not exist", definitionFile(c.definition))
 		}
 	}
-	machines, err := c.fleet(ctx)
+	// A filtered list or a stream of IDs cannot represent an unknown match.
+	machines, err := c.readFleet(ctx, !c.ids && c.definition == "")
 	if err != nil {
 		return err
 	}
@@ -81,6 +97,7 @@ func instanceList(ctx context.Context, c *call) error {
 		}
 	}
 	var rows []record
+	var ids []string
 	for _, m := range machines {
 		if (c.definition != "" || c.ids) && !c.uses(m) {
 			continue
@@ -90,8 +107,11 @@ func instanceList(ctx context.Context, c *call) error {
 			if err != nil {
 				return err
 			}
-			uses := d1.name == c.definition || d2.name == c.definition
-			if !uses {
+			names, err := c.definitionNames(ctx, m, d1, d2)
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(names, c.definition) {
 				if d1.unknown || d2.unknown {
 					log.Printf("%s is left out, because its definition is not known: %s", m.id, m.broken)
 				}
@@ -100,7 +120,7 @@ func instanceList(ctx context.Context, c *call) error {
 		}
 		if c.ids {
 			if m.state == "running" {
-				c.say("%s", m.id)
+				ids = append(ids, m.id)
 			}
 			continue
 		}
@@ -120,6 +140,9 @@ func instanceList(ctx context.Context, c *call) error {
 		rows = append(rows, row)
 	}
 	if c.ids {
+		for _, id := range ids {
+			c.say("%s", id)
+		}
 		return nil
 	}
 	return c.printTable(rows)
