@@ -17,6 +17,11 @@ const problems = [];
 const expected = /Failed to load resource: the server responded with a status of (409|412|502)/;
 
 function watch(page, name) {
+  page.on('response', async r => {
+    if (r.status() !== 400) return;
+    const body = await r.text().catch(e => e.message);
+    problems.push(`${name}: ${r.request().method()} ${r.url()} returned 400: ${body}`);
+  });
   page.on('console', m => {
     if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())) problems.push(`${name}: console ${m.type()}: ${m.text()}`);
   });
@@ -494,9 +499,27 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Replace the script' }).click();
     await page.locator('.note.is-ok', { hasText: 'Stage 2 gets it only at the next install' }).waitFor();
     await page.fill('#script-body', '#!/bin/bash\necho again\n');
+    // Pause the second save's read so Delete cannot race it using the first save's success message.
+    const scriptURL = BASE + 'api/scripts/upload.sh';
+    const refreshing = page.waitForRequest(r => r.url() === scriptURL && r.method() === 'GET');
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route(scriptURL, async route => {
+      if (route.request().method() === 'GET') await gate;
+      await route.continue();
+    });
     await page.getByRole('button', { name: 'Save the script' }).click();
     await dialog.getByRole('button', { name: 'Replace the script' }).click();
+    await refreshing;
+    try {
+      same(await page.locator('.note.is-ok').count(), 0, 'the first save message is gone');
+      same(await page.getByRole('button', { name: 'Delete', exact: true }).isDisabled(), true, 'no delete during save');
+      same(await page.getByRole('button', { name: 'Save the script' }).isDisabled(), true, 'no second save during save');
+    } finally {
+      release();
+    }
     await page.locator('.note.is-ok', { hasText: 'written to scripts/upload.sh' }).waitFor();
+    await page.unroute(scriptURL);
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await dialog.getByRole('button', { name: 'Delete upload.sh' }).click();
     await page.locator('main h1', { hasText: 'Scripts' }).waitFor();

@@ -1490,6 +1490,7 @@ async function scriptPage(name) {
   const editor = scriptEditor(s.body);
   const result = h('div');
   const save = async () => {
+    result.replaceChildren();
     try {
       const sent = editor.area.value;
       const r = await putScript(name, sent, s.etag);
@@ -1513,12 +1514,12 @@ async function scriptPage(name) {
   });
   const node = h('div', {}, h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, name),
     h('p', {}, 'It runs as root on the machines. Stage 0 runs a changed script at the next install of each disk that names it. Stage 2 gets it at the next install of a machine.')),
-  h('div', { class: 'btns' }, h('button', { class: 'btn bad', type: 'button', onclick: del }, 'Delete'))),
+  h('div', { class: 'btns' }, actionButton({ class: 'btn bad', onclick: () => exclusive(del) }, 'Delete'))),
   h('section', { class: 'sec' }, h('h2', {}, 'Named by'),
     s.used_by.length ? h('ul', { class: 'soft', style: 'margin-left:20px' }, s.used_by.map(u => h('li', {}, code(u)))) : h('p', {}, 'No file names this script, so it can be deleted.'),
     s.broken ? note('warn', 'warn', h('span', { class: 'lines' }, 'These files cannot be read, and may name it too: ' + s.broken)) : null),
-  h('form', { onsubmit: e => { e.preventDefault(); save(); } }, h('section', { class: 'sec' }, editor.node),
-    h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), h('button', { class: 'btn pri', type: 'submit' }, 'Save the script')), result));
+  h('form', { onsubmit: e => { e.preventDefault(); exclusive(save); } }, h('section', { class: 'sec' }, editor.node),
+    h('div', { class: 'save' }, h('span', { class: 'soft' }, 'The file is written over the version that you read.'), actionButton({ class: 'btn pri', type: 'submit' }, 'Save the script')), result));
   return { title: name, crumbs: [['Scripts', '#/scripts'], [name]], node };
 }
 
