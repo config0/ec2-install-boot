@@ -223,15 +223,14 @@ func (t thisInstance) guestRequest(ctx context.Context, entries []entry) (guestR
 		r.block(m.Problem)
 		return r, nil
 	}
-	if m.Role == "" || r.preparing {
-		names = slices.DeleteFunc(names, func(name string) bool { return name == "hold" })
-		state, _, _ := classifyRequest(names)
-		if m.Role == "" {
-			if !r.hold || state != 2 || r.preparing || slices.Contains(names, "disk1/definition.env") || slices.Contains(names, "disk2/definition.env") {
-				r.block(instanceFile(t.id, m.Marker) + " requires hold with no OS selection, install, prepare or disk settings")
-			}
-			return r, nil
+	if m.Role == "" {
+		state, _, _ := classifyUnderlyingRequest(names)
+		if !r.hold || state != 2 || r.preparing || slices.Contains(names, "disk1/definition.env") || slices.Contains(names, "disk2/definition.env") {
+			r.block(instanceFile(t.id, m.Marker) + " requires hold with no OS selection, install, prepare or disk settings")
 		}
+		return r, nil
+	}
+	if r.preparing {
 		key := instanceFile(t.id, "prepare")
 		o, err := t.bucket.read(ctx, key)
 		if err != nil && !r.hold {
@@ -242,8 +241,8 @@ func (t thisInstance) guestRequest(ctx context.Context, entries []entry) (guestR
 		}
 		if err != nil {
 			r.block(err.Error())
-		} else if state != 2 && state != 5 && state != 8 {
-			r.block(key + " permits only memory or one install without nextboot")
+		} else if why := prepareRequestProblem(key, names); why != "" {
+			r.block(why)
 		}
 	}
 	if installRequestNeedsRecheck(r.bootRequest) && bootDisk0ListedWithoutIdentity(t.id, entries) {

@@ -20,6 +20,7 @@ func TestStage1TwoDiskSelfShowWithoutSettingsReads(t *testing.T) {
 		{"assigned", "", "", "role-web", "disk1"},
 		{"held", "hold", "", "role-web", "disk0"},
 		{"preparing", "prepare", "", "role-web", "disk0"},
+		{"held preparing", "hold prepare", "", "role-web", "disk0"},
 		{"conflict", "unassigned/", "", "", "disk0"},
 		{"denied", "", "used/i-1", "", ""},
 	} {
@@ -35,8 +36,8 @@ func TestStage1TwoDiskSelfShowWithoutSettingsReads(t *testing.T) {
 				switch r.URL.Query().Get("prefix") {
 				case "instances/i-1/":
 					fmt.Fprintf(w, "<ListBucketResult><Contents><Key>instances/i-1/boot/disk1</Key></Contents><Contents><Key>%s</Key></Contents>", assignment)
-					if tc.extra != "" {
-						fmt.Fprintf(w, "<Contents><Key>instances/i-1/%s</Key></Contents>", tc.extra)
+					for _, name := range strings.Fields(tc.extra) {
+						fmt.Fprintf(w, "<Contents><Key>instances/i-1/%s</Key></Contents>", name)
 					}
 					fmt.Fprint(w, "</ListBucketResult>")
 				case "teams/":
@@ -69,6 +70,12 @@ func TestStage1TwoDiskSelfShowWithoutSettingsReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := buf.String()
+			if strings.Contains(tc.extra, "prepare") {
+				hold := yesNo(strings.Contains(tc.extra, "hold"))
+				if !strings.Contains(out, "HOLD="+hold+"\nBOOT=disk0\nPROBLEM=instances/i-1/prepare") {
+					t.Fatalf("expected preparation problem under hold=%s:\n%s", hold, out)
+				}
+			}
 			if !strings.HasPrefix(out, "INSTANCE_ID=i-1\nROLE_ID="+tc.role+"\n") || !strings.Contains(out, "\nBOOT="+tc.boot+"\n") {
 				t.Fatalf("wrong ownership or selection:\n%s", out)
 			}

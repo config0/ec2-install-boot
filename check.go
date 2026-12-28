@@ -36,13 +36,8 @@ func membershipErrors(m machine) []string {
 		return errs
 	}
 	if filePresent(m.files, "prepare") {
-		if pendingNextboot(m) != "" || filePresent(m.files, "disk1/install") && filePresent(m.files, "disk2/install") {
-			errs = append(errs, "prepare allows only one disk install without nextboot")
-		}
-		for disk, key := range []string{bootDisk1, bootDisk2} {
-			if filePresent(m.files, key) && (m.status.word != stays || installedDiskImage(m, disk+1) == "") {
-				errs = append(errs, "prepare requires the memory OS to report an installed image before "+key)
-			}
+		if why := prepareRequestProblem(instanceFile(m.id, "prepare"), slices.Collect(maps.Keys(m.files))); why != "" {
+			errs = append(errs, why)
 		}
 	}
 	return errs

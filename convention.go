@@ -51,7 +51,25 @@ const (
 // section 2, hard errors E1–E3, and warnings E7. hold wins: the state is always 1 when hold is
 // present, but operator mistakes E1–E3 are still reported. E4–E6 need status, definitions, or EC2.
 func classifyRequest(names []string) (state int, errs, warns []string) {
-	var hold, install1, install2, next1, next2 bool
+	state, errs, warns = classifyUnderlyingRequest(names)
+	if slices.Contains(names, "hold") {
+		state = 1
+	}
+	return state, errs, warns
+}
+
+// Hold keeps the memory OS in control even when the files underneath it violate preparation.
+func prepareRequestProblem(key string, names []string) string {
+	state, _, _ := classifyUnderlyingRequest(names)
+	switch state {
+	case 2, 5, 8:
+		return ""
+	}
+	return key + " permits only memory or one install without nextboot"
+}
+
+func classifyUnderlyingRequest(names []string) (state int, errs, warns []string) {
+	var install1, install2, next1, next2 bool
 	var boot []string
 	seen := map[string]bool{}
 	for _, name := range names {
@@ -60,8 +78,6 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 		}
 		seen[name] = true
 		switch name {
-		case "hold":
-			hold = true
 		case bootDisk0, bootDisk1, bootDisk2:
 			boot = append(boot, name)
 		case "disk1/install":
@@ -72,7 +88,7 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 			next1 = true
 		case "disk2/nextboot":
 			next2 = true
-		case "prepare", "status", "disk1/definition.env", "disk2/definition.env":
+		case "hold", "prepare", "status", "disk1/definition.env", "disk2/definition.env":
 			// These files do not select a boot state.
 		default:
 			if strings.HasPrefix(name, "boot/") {
@@ -151,9 +167,6 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 		errs = append(errs, "disk1/nextboot and disk2/nextboot are not allowed together")
 	}
 
-	if hold {
-		return 1, errs, warns
-	}
 	if len(errs) > 0 {
 		return 0, errs, warns
 	}

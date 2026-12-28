@@ -116,11 +116,18 @@ func TestFleetPrepare(t *testing.T) {
 		}
 	}
 	w.write("instances/i-1/boot/disk1", "")
-	w.refused("check", "prepare requires")
+	const problem = "instances/i-1/prepare permits only memory or one install without nextboot"
+	w.refused("check", problem)
 	w.write("instances/i-1/status", statusBody(stays, "disk0", w.two, ""))
-	r := w.show("i-1")
-	if r["PREPARING"] != true || r["STATE"] != 3.0 || fmt.Sprint(r["ERRORS"]) != "[]" || fmt.Sprint(r["WARNINGS"]) != "[]" {
-		t.Fatalf("explicit selection after install: %v", r)
+	for _, state := range []float64{0, 1} {
+		if state == 1 {
+			w.write(holdKey, "hold original")
+		}
+		r := w.show("i-1")
+		if r["PREPARING"] != true || r["STATE"] != state || !strings.Contains(fmt.Sprint(r["ERRORS"]), problem) || fmt.Sprint(r["WARNINGS"]) != "[]" {
+			t.Errorf("boot during preparation: state %v, errors %v, warnings %v", r["STATE"], r["ERRORS"], r["WARNINGS"])
+		}
+		w.refused("check", problem)
 	}
 	w.write("instances/i-1/prepare", "unexpected")
 	w.refused("check", "instances/i-1/prepare must be empty")
