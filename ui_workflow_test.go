@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 func (u ui) workflowPOST(action, body string) string {
@@ -94,6 +96,30 @@ func TestUIWorkflowAdviceReadOnly(t *testing.T) {
 	u.want(u.call("GET", "/api/workflows/x", ""), http.StatusBadRequest, "not a valid instance id")
 }
 
+func TestUIWorkflowAdviceStandby(t *testing.T) {
+	u := newUI(t)
+	u.Instances["i-2"] = fakeaws.New("")
+	u.Instances["i-2"].Tags[poolTag] = "unassigned"
+	u.ok("standby enroll i-2 --yes")
+	u.workflowAdviceReadOnly("i-2", "status is missing", "through EC2", "standby list")
+	report := statusBody(stays, "disk0", "", "")
+	u.aged("instances/i-2/status", report, time.Minute)
+	u.workflowAdviceReadOnly("i-2", "newer than the standby hold", "through EC2", "standby list")
+	u.aged("instances/i-2/status", report, -time.Second)
+	u.workflowAdviceReadOnly("i-2", "standby is ready", "standby list")
+}
+
+func TestUIWorkflowAdviceFirstInstall(t *testing.T) {
+	u := newUI(t)
+	u.write("instances/i-1/prepare", "")
+	u.write(holdKey, "standby original")
+	u.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), time.Minute)
+	u.ok("instance install i-1 --disk 1 --yes")
+	u.workflowAdviceReadOnly("i-1", "instance show i-1", "instance reboot i-1", "only if", "has not rebooted")
+	u.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), -time.Second)
+	u.workflowAdviceReadOnly("i-1", "first install failed", "STATUS_LOG", "instance show i-1", "before retrying")
+}
+
 func TestUIWorkflowWatchCodes(t *testing.T) {
 	reqAgo := 30 * time.Minute
 	u := newUI(t)
@@ -125,7 +151,7 @@ func TestUIWorkflowWatchCodes(t *testing.T) {
 func TestUIWorkflowActionsNoWait(t *testing.T) {
 	t.Run("setup", func(t *testing.T) {
 		u := newUI(t)
-		u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+		u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 		u.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 		u.workflowNoWait("setup", `{"yes":true}`, "disk 2 is not attached")
 		u.has("instances/i-1/disk1/install", true)
@@ -143,7 +169,7 @@ func TestUIWorkflowActionsNoWait(t *testing.T) {
 	t.Run("deploy per disk definition", func(t *testing.T) {
 		u := newUI(t)
 		u.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
-		u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+		u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 		u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
 		u.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
 		u.workflowNoWait("deploy", `{"definition":"web","boot":"1"}`, "disk 2")
@@ -175,7 +201,7 @@ func TestUIWorkflowActionsNoWait(t *testing.T) {
 func TestUIWorkflowDestructiveYesAndRefusals(t *testing.T) {
 	u := newUI(t)
 	u.write("instances/i-1/status", statusBody(starts, "disk1", "img1", ""))
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.write(ownDisk1, "DEFINITION=web\n")
 
 	path := u.workflowPOST("deploy", "")
@@ -193,7 +219,7 @@ func TestUIWorkflowDestructiveYesAndRefusals(t *testing.T) {
 
 	u.Instances["i-1"].Volumes = u.Instances["i-1"].Volumes[:1]
 	u.write("instances/i-1/status", statusBody(runs, "disk0", "a", "b"))
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
 	u.refuses(path, `{"yes":true}`, "pick a disk")
 
@@ -226,7 +252,7 @@ func TestUIWorkflowBadRequests(t *testing.T) {
 
 func TestUIWorkflowDeployRejectsEmptyDiskBeforeWrite(t *testing.T) {
 	u := newUI(t)
-	u.write("definitions/web/definition.env", "STAGE1_IMAGE="+u.one+"\nSTAGE2_IMAGE="+u.two+"\n")
+	u.webTemplate("STAGE1_IMAGE=" + u.one + "\nSTAGE2_IMAGE=" + u.two + "\n")
 	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
 	u.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
 	path := u.workflowPOST("deploy", "")

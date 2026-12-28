@@ -31,6 +31,73 @@ func TestWorkflowAdviceNoWrites(t *testing.T) {
 	}
 }
 
+func TestWorkflowAdviceStandbyEnrollment(t *testing.T) {
+	w := standbyWorld(t)
+	report := statusBody(stays, "disk0", "", "")
+	w.aged("instances/i-1/status", report, time.Minute)
+	w.ok("standby enroll i-1 --yes")
+	check := func(want ...string) string {
+		t.Helper()
+		before := w.bucket()
+		w.Calls()
+		out := w.ok("workflow i-1", want...)
+		if calls := w.Calls(); len(calls) != 0 || !maps.Equal(before, w.bucket()) {
+			t.Fatalf("advice changed the bucket or rebooted: %v", calls)
+		}
+		for _, cmd := range []string{"workflow repair", "workflow resume", "clear-hold", "standby assign"} {
+			if strings.Contains(out, cmd) {
+				t.Errorf("unexpected %s in standby advice: %s", cmd, out)
+			}
+		}
+		return out
+	}
+	check("newer than the standby hold", "through EC2", "standby list", "READY")
+
+	// The memory OS can send the same report again after seeing the hold.
+	w.aged("instances/i-1/status", report, -time.Second)
+	if out := check("standby is ready", "standby list"); strings.Contains(out, "reboot") {
+		t.Fatalf("ready standby needs no reboot: %s", out)
+	}
+
+	w.ok("instance hold i-1")
+	if out := check("emergency hold"); strings.Contains(out, "standby is ready") || strings.Contains(out, "reboot") {
+		t.Fatalf("unsafe emergency hold advice: %s", out)
+	}
+}
+
+func TestWorkflowAdviceFirstInstallPending(t *testing.T) {
+	const prefix = "instances/i-1/"
+	for _, tc := range []struct {
+		name, word                     string
+		bootAge, installAge, reportAge time.Duration
+		want                           string
+	}{
+		{"no report", "", time.Minute, time.Minute, 0, "instance reboot i-1"},
+		{"previous stays", stays, time.Minute, 3 * time.Minute, 2 * time.Minute, "instance reboot i-1"},
+		{"previous runs", runs, 3 * time.Minute, time.Minute, 2 * time.Minute, "instance reboot i-1"},
+		{"installing", runs, 2 * time.Minute, time.Minute, 0, "Wait for the memory OS"},
+		{"failed", stays, 2 * time.Minute, time.Minute, 0, "before retrying"},
+		{"stale runs", runs, 13 * time.Minute, 12 * time.Minute, 11 * time.Minute, "workflow watch i-1 --once"},
+		{"overdue", runs, lateInstall + time.Minute, lateInstall + time.Minute, 0, "15 minutes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.aged(prefix+"prepare", "", time.Hour)
+			w.aged(prefix+bootDisk0, "", tc.bootAge)
+			w.aged(prefix+"disk1/install", "", tc.installAge)
+			if tc.word != "" {
+				w.aged(prefix+"status", statusBody(tc.word, "disk0", "", ""), tc.reportAge)
+			}
+			out := w.ok("workflow i-1", tc.want, "instance show i-1")
+			for _, bad := range []string{"workflow resume", "workflow repair", "--yes", "Wait for the memory OS", "instance reboot i-1"} {
+				if bad != tc.want && strings.Contains(out, bad) {
+					t.Errorf("unexpected %q in first install advice: %s", bad, out)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkflowAdviceStopped(t *testing.T) {
 	w := newWorld(t)
 	w.Instances["i-1"].State = "stopped"

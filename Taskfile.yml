@@ -60,7 +60,7 @@ tasks:
   ui-test:
     desc: Click through the UI in Chromium, in Docker, against the demo. Writes the pictures to out/ui. TESTS picks the files
     vars:
-      TESTS: '{{.TESTS | default "ui.test.js stories.test.js workflows.test.js"}}'
+      TESTS: '{{.TESTS | default "ui.test.js stories.test.js workflows.test.js standby.test.js"}}'
     deps: [ui-bin]
     cmds:
       - docker rm -f ec2-install-boot-demo > /dev/null 2>&1; mkdir -p out/ui

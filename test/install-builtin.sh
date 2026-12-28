@@ -85,7 +85,7 @@ ec2-install-boot() {
 }
 
 base_state() {
-  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
   state+="REQUEST_AT=$request_at"$'\n'
   state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   state+=$'DISK1_STAGE1_IMAGE=\nDISK1_STAGE2_IMAGE=\nDISK1_TRANSITION=\nDISK1_KERNEL_OPTIONS=\n'
@@ -254,6 +254,16 @@ else
   echo "FAIL: cancel before wipe"
   failures=$((failures + 1))
 fi
+
+reset_fixture
+set_install_disk disk1
+write_install_context disk1
+printf disk1 > "$work/active-disk"
+sed -i 's/role-7b382c/role-8f291a/' "$work/show.state"
+run_changed_role() { EIB_DISK=1 run_script_builtin; }
+expect_die builtin_role_changed "stopping the built-in install" run_changed_role
+expect_rc role_change_no_wipe 1 test -e "$work/wipe"
+expect_rc role_change_no_image 1 has_image disk1
 
 # Built-in child reads the saved request snapshot, not a fresh setting change.
 reset_fixture

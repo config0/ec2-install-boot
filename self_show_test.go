@@ -35,7 +35,7 @@ func wantBodyInstallSettingsReadRace(requestAt string) string {
 
 func twoDiskSelfShowBody(t *testing.T, out string) string {
 	t.Helper()
-	const prefix = "INSTANCE_ID=i-1\n"
+	const prefix = "INSTANCE_ID=i-1\nROLE_ID=role-web\n"
 	if !strings.HasPrefix(out, prefix) {
 		t.Fatalf("want INSTANCE_ID=i-1 header, got:\n%s", out)
 	}
@@ -64,13 +64,14 @@ func TestFormatTwoDiskSelfShowInvalidRequest(t *testing.T) {
 func TestTwoDiskSelfShowFullInstallAndNextbootDisk(t *testing.T) {
 	const id = "i-1"
 	store := fakeS3{
+		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=def-1\nSTAGE2_IMAGE=def-2\nKERNEL_OPTIONS=from-def\n",
 		"instances/i-1/disk1/definition.env": "STAGE2_IMAGE=d1-2\nKERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7\n",
 		"instances/i-1/disk2/definition.env": "KERNEL_OPTIONS=on-d2\n",
 		"scripts/10-a.sh":                    "#",
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/nextboot"})
-	set, err := bootSettingsForRequest(t.Context(), store, id, "", req)
+	set, err := bootSettingsForRequest(t.Context(), store, id, webRole, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +104,12 @@ REQUEST_AT=absent
 
 func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
 	store := fakeS3{
+		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two",
 		"instances/i-1/disk1/definition.env": "STAGE0_SCRIPTS=wrong name",
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
-	set, err := bootSettingsForRequest(t.Context(), store, "i-1", "", req)
+	set, err := bootSettingsForRequest(t.Context(), store, "i-1", webRole, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +126,7 @@ func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowRequestAtFromListing(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	self, err := openThisInstance(t.Context())
@@ -147,8 +149,8 @@ func TestTwoDiskSelfShowRequestAtFromListing(t *testing.T) {
 	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
 		t.Fatal(err)
 	}
-	if listed != 1 {
-		t.Fatalf("want one instance list, got %d", listed)
+	if listed != 2 {
+		t.Fatalf("want instance and role lists, got %d", listed)
 	}
 	if !strings.HasSuffix(buf.String(), "REQUEST_AT="+wantAt+"\n") {
 		t.Fatalf("output:\n%s", buf.String())
@@ -156,9 +158,10 @@ func TestTwoDiskSelfShowRequestAtFromListing(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowRequestAtAbsent(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk1", "")
+	w.write(ownDisk1, "DEFINITION=default\n")
 	self, err := openThisInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +176,7 @@ func TestTwoDiskSelfShowRequestAtAbsent(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowViaInstance(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	w.write("instances/i-1/disk1/install", "")
@@ -192,10 +195,11 @@ func TestTwoDiskSelfShowViaInstance(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowSettingsFailureNoPartial(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	w.write("instances/i-1/disk1/install", "")
+	w.write(ownDisk1, "DEFINITION=default\n")
 	self, err := openThisInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -217,7 +221,7 @@ func TestTwoDiskSelfShowSettingsFailureNoPartial(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowInstallRechecksMarkers(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	w.write("instances/i-1/disk1/install", "")
@@ -237,8 +241,8 @@ func TestTwoDiskSelfShowInstallRechecksMarkers(t *testing.T) {
 	if err := self.twoDiskSelfShow(t.Context(), &buf); err != nil {
 		t.Fatal(err)
 	}
-	if listed != 2 {
-		t.Fatalf("want two instance lists for an install request, got %d", listed)
+	if listed != 4 {
+		t.Fatalf("want two instance and role lists for an install request, got %d", listed)
 	}
 	if !strings.Contains(buf.String(), "DISK1_INSTALL=yes\n") {
 		t.Fatalf("unchanged install should stay actionable:\n%s", buf.String())
@@ -246,7 +250,7 @@ func TestTwoDiskSelfShowInstallRechecksMarkers(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowInstallHoldDuringSettingsRead(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	w.write("instances/i-1/disk1/install", "")
@@ -259,7 +263,7 @@ func TestTwoDiskSelfShowInstallHoldDuringSettingsRead(t *testing.T) {
 	w.Fail = func(call string) (int, string) {
 		if call == "s3:ListBucket" {
 			listed++
-			if listed == 2 {
+			if listed == 3 {
 				w.write("instances/i-1/hold", "")
 			}
 		}
@@ -279,7 +283,7 @@ func TestTwoDiskSelfShowInstallHoldDuringSettingsRead(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowInstallRollbackDuringDefinitionRead(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	w.write("instances/i-1/disk1/install", "")
@@ -310,7 +314,7 @@ func TestTwoDiskSelfShowInstallRollbackDuringDefinitionRead(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowInstallRaceBootDisk0BodyDuringDefinitionRead(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	when := time.Date(2026, 6, 15, 10, 30, 0, 0, time.UTC)
 	bootKey := "instances/i-1/boot/disk0"
@@ -358,10 +362,11 @@ func TestTwoDiskSelfShowInstallRaceBootDisk0BodyDuringDefinitionRead(t *testing.
 }
 
 func TestTwoDiskSelfShowInstallRecheckListError(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	w.write("instances/i-1/disk1/install", "")
+	w.write(ownDisk1, "DEFINITION=default\n")
 	self, err := openThisInstance(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -370,7 +375,7 @@ func TestTwoDiskSelfShowInstallRecheckListError(t *testing.T) {
 	w.Fail = func(call string) (int, string) {
 		if call == "s3:ListBucket" {
 			listed++
-			if listed == 2 {
+			if listed == 3 {
 				return 403, "AccessDenied"
 			}
 		}
@@ -379,7 +384,7 @@ func TestTwoDiskSelfShowInstallRecheckListError(t *testing.T) {
 	var buf bytes.Buffer
 	err = self.twoDiskSelfShow(t.Context(), &buf)
 	if err == nil {
-		t.Fatal("want error on the second list")
+		t.Fatal("want error on the second instance list")
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("must not write on recheck list failure: %q", buf.Bytes())
@@ -387,7 +392,7 @@ func TestTwoDiskSelfShowInstallRecheckListError(t *testing.T) {
 }
 
 func TestTwoDiskSelfShowListFailureNoPartial(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	self, err := openThisInstance(t.Context())
 	if err != nil {

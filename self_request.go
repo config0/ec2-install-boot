@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -64,7 +65,11 @@ func namesFromListing(id string, entries []entry) []string {
 
 // listRequestEntries lists instances/<id>/ in S3 with no cache.
 func (t thisInstance) listRequestEntries(ctx context.Context) ([]entry, error) {
-	return t.bucket.list(ctx, instanceFile(t.id, ""))
+	entries, err := t.bucket.listObjects(ctx, instanceFile(t.id, ""), true)
+	// A folder placeholder is harmless except in the reserved membership paths.
+	return slices.DeleteFunc(entries, func(e entry) bool {
+		return strings.HasSuffix(e.key, "/") && !membershipName(strings.TrimPrefix(e.key, instanceFile(t.id, "")))
+	}), err
 }
 
 // bootDisk0Entry is boot/disk0 in a listing, if it is there.
@@ -149,7 +154,7 @@ func diskSelfShowLines(n int, install bool, d diskBootSettings) string {
 	return s
 }
 
-// formatTwoDiskSelfShow is the section 9 self show output, without INSTANCE_ID. Tests and the boot
+// formatTwoDiskSelfShow is the section 9 self show output, without INSTANCE_ID and ROLE_ID. Tests and the boot
 // scripts compare whole lines, so the order and keys stay fixed.
 func formatTwoDiskSelfShow(req bootRequest, set bootSettings, requestAt string) string {
 	return req.twoDiskHeader() +
@@ -158,46 +163,130 @@ func formatTwoDiskSelfShow(req bootRequest, set bootSettings, requestAt string) 
 		"REQUEST_AT=" + requestAt + "\n"
 }
 
-// twoDiskSelfShow collects the whole request before writing any lines to the boot script.
-func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error {
+// Both stages check membership against the same raw instance listing as the request.
+func (t thisInstance) guestMembership(ctx context.Context, names []string) (membership, error) {
+	roles, err := t.bucket.roleCatalog(ctx)
+	if err != nil {
+		return membership{}, err
+	}
+	used, err := t.bucket.read(ctx, "used/"+t.id)
+	if err != nil {
+		return membership{}, err
+	}
+	m := classifyMembership(t.id, names, used, roles)
+	if m.Problem != "" {
+		return membership{Problem: m.Problem}, nil
+	}
+	key := instanceFile(t.id, m.Marker)
+	o, err := t.bucket.read(ctx, key)
+	if err != nil {
+		return membership{}, err
+	}
+	if err := checkEmptyMarker(key, o); err != nil {
+		return membership{}, err
+	}
+	return m, nil
+}
+
+type guestRequest struct {
+	bootRequest
+	member    membership
+	preparing bool
+	requestAt string
+}
+
+func (r *guestRequest) block(problem string) {
+	if r.problem != "" {
+		problem = r.problem + "; " + problem
+	}
+	r.bootRequest = bootRequest{hold: r.hold, boot: "disk0", problem: sanitizeSelfOutput(problem)}
+}
+
+// Hold suppresses all actions but still reports mistakes in the underlying request.
+func (t thisInstance) guestRequest(ctx context.Context, entries []entry) (guestRequest, error) {
+	names := namesFromListing(t.id, entries)
+	r := guestRequest{
+		bootRequest: bootRequestFromNames(names),
+		preparing:   slices.Contains(names, "prepare"),
+		requestAt:   bootDisk0RequestAt(t.id, entries),
+	}
+	m, err := t.guestMembership(ctx, names)
+	if err != nil {
+		if !r.hold && !errors.As(err, new(mistake)) {
+			return guestRequest{}, err
+		}
+		r.block(err.Error())
+		return r, nil
+	}
+	r.member = m
+	if m.Problem != "" {
+		r.block(m.Problem)
+		return r, nil
+	}
+	if m.Role == "" {
+		state, _, _ := classifyUnderlyingRequest(names)
+		if !r.hold || state != 2 || r.preparing || slices.Contains(names, "disk1/definition.env") || slices.Contains(names, "disk2/definition.env") {
+			r.block(instanceFile(t.id, m.Marker) + " requires hold with no OS selection, install, prepare or disk settings")
+		}
+		return r, nil
+	}
+	if r.preparing {
+		key := instanceFile(t.id, "prepare")
+		o, err := t.bucket.read(ctx, key)
+		if err != nil && !r.hold {
+			return guestRequest{}, err
+		}
+		if err == nil {
+			err = checkEmptyMarker(key, o)
+		}
+		if err != nil {
+			r.block(err.Error())
+		} else if why := prepareRequestProblem(key, names); why != "" {
+			r.block(why)
+		}
+	}
+	if installRequestNeedsRecheck(r.bootRequest) && bootDisk0ListedWithoutIdentity(t.id, entries) {
+		r.block("boot/disk0 has no LastModified or ETag")
+	}
+	return r, nil
+}
+
+func (t thisInstance) readGuestRequest(ctx context.Context) (guestRequest, error) {
 	entries, err := t.listRequestEntries(ctx)
 	if err != nil {
-		return err
+		return guestRequest{}, err
 	}
-	names := namesFromListing(t.id, entries)
-	req := bootRequestFromNames(names)
-	requestAt := bootDisk0RequestAt(t.id, entries)
-	if installRequestNeedsRecheck(req) && bootDisk0ListedWithoutIdentity(t.id, entries) {
-		req = bootRequest{
-			boot:    "disk0",
-			problem: sanitizeSelfOutput("boot/disk0 has no LastModified or ETag"),
-		}
-		_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, bootSettings{}, requestAt))
-		return err
-	}
-	set, err := bootSettingsForRequest(ctx, t.bucket, t.id, t.group, req)
+	return t.guestRequest(ctx, entries)
+}
+
+// twoDiskSelfShow collects the whole request before writing any lines to the boot script.
+func (t thisInstance) twoDiskSelfShow(ctx context.Context, out io.Writer) error {
+	r, err := t.readGuestRequest(ctx)
 	if err != nil {
 		return err
 	}
-	if installRequestNeedsRecheck(req) {
-		entries, err = t.listRequestEntries(ctx)
+	set, err := bootSettingsForRequest(ctx, t.bucket, t.id, r.member.Role, r.bootRequest)
+	if err != nil {
+		return err
+	}
+	if installRequestNeedsRecheck(r.bootRequest) || r.boot != "disk0" {
+		after, err := t.readGuestRequest(ctx)
 		if err != nil {
 			return err
 		}
-		names = namesFromListing(t.id, entries)
-		after := bootRequestFromNames(names)
-		afterAt := bootDisk0RequestAt(t.id, entries)
-		if after != req || afterAt != requestAt {
+		if after != r {
 			set = bootSettings{}
-			switch {
-			case after.hold:
-				req = after
-			default:
-				req = failClosedAfterInstallChange()
+			install := installRequestNeedsRecheck(r.bootRequest)
+			r = after
+			if !r.hold && r.problem == "" {
+				if install {
+					r.bootRequest = failClosedAfterInstallChange()
+				} else {
+					r.block("the boot request changed while settings were read")
+				}
 			}
 		}
-		requestAt = afterAt
 	}
-	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\n%s", t.id, formatTwoDiskSelfShow(req, set, requestAt))
+	_, err = fmt.Fprintf(out, "INSTANCE_ID=%s\nROLE_ID=%s\n%s", t.id, r.member.RoleID, formatTwoDiskSelfShow(r.bootRequest, set, r.requestAt))
 	return err
 }

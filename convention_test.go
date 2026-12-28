@@ -53,39 +53,67 @@ func TestParseDefinition(t *testing.T) {
 	}
 }
 
+func TestDiskSettingsRequireRole(t *testing.T) {
+	s := fakeS3{
+		instanceDiskDefinitionFile("i-1", 1): "STAGE1_IMAGE=disk:1",
+		definitionFile("web"):                "STAGE2_IMAGE=web:2",
+		definitionFile("default"):            "KERNEL_OPTIONS=quiet",
+	}
+	for _, role := range []string{"", "web"} {
+		if got, err := diskSettings(t.Context(), s, "i-1", role, 1); !errors.As(err, new(mistake)) || len(got) != 0 {
+			t.Errorf("role %q resolved disk settings %v, error %v", role, got, err)
+		}
+	}
+}
+
+func TestSharedDefinitionWithoutRole(t *testing.T) {
+	web, def := definitionFile("web"), definitionFile("default")
+	s := fakeS3{web: "STAGE2_IMAGE=web:2", def: "STAGE1_IMAGE=base:1"}
+	files, err := filesOf(t.Context(), s, web, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := settings(files)
+	if got["STAGE2_IMAGE"] != (setting{"web:2", web}) || got["STAGE1_IMAGE"] != (setting{"base:1", def}) {
+		t.Fatalf("standalone web definition: %v", got)
+	}
+}
+
 func TestResolve(t *testing.T) {
+	const role = "test/app/web"
 	const own = "instances/i-1/disk1/definition.env"
 	const def, web, db = "definitions/default/definition.env", "definitions/web/definition.env", "definitions/db/definition.env"
 	const none = "(the default)"
 	base := fakeS3{
-		def: "STAGE1_IMAGE=default-1\nSTAGE2_IMAGE=default-2\nSTAGE0_SCRIPTS=d1,d2\nSTAGE2_SCRIPTS=d3",
-		web: "STAGE2_IMAGE=web-2\nTRANSITION=kexec\nSTAGE0_SCRIPTS=w2,w1",
-		db:  "STAGE1_IMAGE=db-1\nSTAGE2_IMAGE=db-2",
+		roleFile(role): "DEFINITION=web",
+		def:            "STAGE1_IMAGE=default-1\nSTAGE2_IMAGE=default-2\nSTAGE0_SCRIPTS=d1,d2\nSTAGE2_SCRIPTS=d3",
+		web:            "STAGE2_IMAGE=web-2\nTRANSITION=kexec\nSTAGE0_SCRIPTS=w2,w1",
+		db:             "STAGE1_IMAGE=db-1\nSTAGE2_IMAGE=db-2",
 	}
 	// Each row has the values of keys[1:], in order. A list
 	// comes from one file as a whole.
 	for _, tt := range []struct {
-		name, group string
-		extra       fakeS3
-		want        [6]setting
+		name  string
+		extra fakeS3
+		want  [6]setting
 	}{
-		{"each key comes from the first file that has it", "web", nil,
+		{"each key comes from the first file that has it", nil,
 			[6]setting{{"w2,w1", web}, {"d3", def}, {"default-1", def}, {"web-2", web}, {"kexec", web}, {}}},
-		{"the file of the instance comes first", "web", fakeS3{own: "STAGE1_IMAGE=own-1\nTRANSITION=switchroot\nSTAGE0_SCRIPTS=o1\nSTAGE2_SCRIPTS=o2"},
+		{"the file of the instance comes first", fakeS3{own: "STAGE1_IMAGE=own-1\nTRANSITION=switchroot\nSTAGE0_SCRIPTS=o1\nSTAGE2_SCRIPTS=o2"},
 			[6]setting{{"o1", own}, {"o2", own}, {"own-1", own}, {"web-2", web}, {"switchroot", own}, {}}},
-		{"DEFINITION takes the place of the group", "web", fakeS3{own: "DEFINITION=db"},
-			[6]setting{{"d1,d2", def}, {"d3", def}, {"db-1", db}, {"db-2", db}, {"switchroot", none}, {}}},
-		{"DEFINITION, then the default", "web", fakeS3{own: "DEFINITION=db", db: "TRANSITION=kexec"},
+		{"the disk template overrides images but keeps the role template scripts and transition", fakeS3{own: "DEFINITION=db"},
+			[6]setting{{"w2,w1", web}, {"d3", def}, {"db-1", db}, {"db-2", db}, {"kexec", web}, {}}},
+		{"disk template, then default through the role", fakeS3{own: "DEFINITION=db", db: "TRANSITION=kexec", roleFile(role): "DEFINITION=default"},
 			[6]setting{{"d1,d2", def}, {"d3", def}, {"default-1", def}, {"default-2", def}, {"kexec", db}, {}}},
-		{"no group", "", nil,
+		{"role selects the default", fakeS3{roleFile(role): "DEFINITION=default"},
 			[6]setting{{"d1,d2", def}, {"d3", def}, {"default-1", def}, {"default-2", def}, {"switchroot", none}, {}}},
-		{"a group without a definition", "nope", nil,
+		{"empty role template inherits the default", fakeS3{web: ""},
 			[6]setting{{"d1,d2", def}, {"d3", def}, {"default-1", def}, {"default-2", def}, {"switchroot", none}, {}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := maps.Clone(base)
 			maps.Copy(s, tt.extra)
-			found, err := diskSettings(t.Context(), s, "i-1", tt.group, 1)
+			found, err := diskSettings(t.Context(), s, "i-1", role, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,13 +126,13 @@ func TestResolve(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		files       fakeS3
-		group, want string
+		files fakeS3
+		want  string
 	}{
-		{fakeS3{web: "STAGE2_IMAGE=web-2"}, "web", "no STAGE1_IMAGE in " + own + ", " + web},
-		{fakeS3{}, "", "no STAGE1_IMAGE and no STAGE2_IMAGE in " + own},
+		{fakeS3{roleFile(role): "DEFINITION=web", web: "STAGE2_IMAGE=web-2"}, "no STAGE1_IMAGE in " + own + ", " + roleFile(role) + ", " + web},
+		{fakeS3{roleFile(role): "DEFINITION=web", web: ""}, "no STAGE1_IMAGE and no STAGE2_IMAGE in " + own + ", " + roleFile(role) + ", " + web},
 	} {
-		files, err := filesOf(t.Context(), tt.files, own, tt.group)
+		files, err := filesOf(t.Context(), tt.files, own, role)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -114,21 +142,26 @@ func TestResolve(t *testing.T) {
 	}
 
 	// A mistake is an error, never a reason to go on to the next file.
-	for name, s := range map[string]fakeS3{
+	for name, bad := range map[string]fakeS3{
+		"role template missing":           {roleFile(role): "DEFINITION=missing"},
 		"DEFINITION without a definition": {own: "DEFINITION=nope"},
 		"a wrong TRANSITION":              {own: "TRANSITION=reboot"},
 		"a line without =":                {web: "STAGE2_IMAGE"},
 		"DEFINITION in a definition":      {def: "DEFINITION=web"},
 		"a wrong TRANSITION, default":     {def: "TRANSITION=halt"},
 	} {
-		if _, err := diskSettings(t.Context(), s, "i-1", "web", 1); !errors.As(err, new(mistake)) {
+		s := maps.Clone(base)
+		maps.Copy(s, bad)
+		if _, err := diskSettings(t.Context(), s, "i-1", role, 1); !errors.As(err, new(mistake)) {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}
 
 	// A failed definition read must never fall back to a default.
-	for _, key := range []string{own, web, def} {
-		if _, err := diskSettings(t.Context(), fakeS3{key: "S3 IS DOWN"}, "i-1", "web", 1); err == nil || errors.As(err, new(mistake)) {
+	for _, key := range []string{own, roleFile(role), web, def} {
+		s := maps.Clone(base)
+		s[key] = "S3 IS DOWN"
+		if _, err := diskSettings(t.Context(), s, "i-1", role, 1); err == nil || errors.As(err, new(mistake)) {
 			t.Errorf("S3 is down for %s: got %v", key, err)
 		}
 	}
@@ -343,6 +376,7 @@ func TestClassifyRequestLegacyDefinitionEnvWarns(t *testing.T) {
 func TestDiskSettings(t *testing.T) {
 	const (
 		id    = "i-1"
+		role  = "test/app/web"
 		disk1 = "instances/i-1/disk1/definition.env"
 		disk2 = "instances/i-1/disk2/definition.env"
 		def   = "definitions/default/definition.env"
@@ -350,13 +384,14 @@ func TestDiskSettings(t *testing.T) {
 		app   = "definitions/app/definition.env"
 	)
 	base := fakeS3{
-		def:   "STAGE1_IMAGE=default-1\nSTAGE2_IMAGE=default-2\nKERNEL_OPTIONS=from-default",
-		web:   "STAGE2_IMAGE=web-2\nKERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7",
-		app:   "STAGE1_IMAGE=app-1\nTRANSITION=kexec",
-		disk1: "DEFINITION=app\nKERNEL_OPTIONS=from-disk1",
-		disk2: "STAGE2_IMAGE=disk2-2",
+		roleFile(role): "DEFINITION=web",
+		def:            "STAGE1_IMAGE=default-1\nSTAGE2_IMAGE=default-2\nKERNEL_OPTIONS=from-default",
+		web:            "STAGE2_IMAGE=web-2\nKERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7",
+		app:            "STAGE1_IMAGE=app-1\nTRANSITION=kexec",
+		disk1:          "DEFINITION=app\nKERNEL_OPTIONS=from-disk1",
+		disk2:          "STAGE2_IMAGE=disk2-2",
 	}
-	got1, err := diskSettings(t.Context(), base, id, "web", 1)
+	got1, err := diskSettings(t.Context(), base, id, role, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,11 +401,11 @@ func TestDiskSettings(t *testing.T) {
 	if got1["KERNEL_OPTIONS"] != (setting{"from-disk1", disk1}) {
 		t.Errorf("disk1 KERNEL_OPTIONS: %+v", got1["KERNEL_OPTIONS"])
 	}
-	if got1["STAGE2_IMAGE"] != (setting{"default-2", def}) {
-		t.Errorf("disk1 STAGE2_IMAGE from default via app: %+v", got1["STAGE2_IMAGE"])
+	if got1["STAGE2_IMAGE"] != (setting{"web-2", web}) {
+		t.Errorf("disk1 STAGE2_IMAGE from the role template after app: %+v", got1["STAGE2_IMAGE"])
 	}
 
-	got2, err := diskSettings(t.Context(), base, id, "web", 2)
+	got2, err := diskSettings(t.Context(), base, id, role, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,9 +413,9 @@ func TestDiskSettings(t *testing.T) {
 		t.Errorf("disk2 own STAGE2_IMAGE: %+v", got2["STAGE2_IMAGE"])
 	}
 	if got2["KERNEL_OPTIONS"] != (setting{"isolcpus=2-7 nohz_full=2-7", web}) {
-		t.Errorf("disk2 KERNEL_OPTIONS from group web: %+v", got2["KERNEL_OPTIONS"])
+		t.Errorf("disk2 KERNEL_OPTIONS from the role template: %+v", got2["KERNEL_OPTIONS"])
 	}
 	if got2["STAGE1_IMAGE"] != (setting{"default-1", def}) {
-		t.Errorf("disk2 STAGE1_IMAGE from default through group web: %+v", got2["STAGE1_IMAGE"])
+		t.Errorf("disk2 STAGE1_IMAGE from default through the role template: %+v", got2["STAGE1_IMAGE"])
 	}
 }

@@ -90,6 +90,7 @@ reset_fixture() {
 }
 
 fill_complete() {
+  printf '%s\n' $'INSTANCE_ID=i-test\nROLE_ID=role-7b382c' > "$disk0/$1/owner"
   local diskN=$1 image=$2
   printf '%s\n' "$image" > "$disk0/$diskN/image"
   printf vmlinuz > "$disk0/$diskN/stage1-vmlinuz"
@@ -97,7 +98,7 @@ fill_complete() {
 }
 
 base_state() {
-  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
   state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   state+=$'DISK1_STAGE1_IMAGE=\nDISK1_STAGE2_IMAGE=\nDISK1_TRANSITION=\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
@@ -121,6 +122,16 @@ set_disk_install() {
   patch_state "DISK${n}_STAGE0_SCRIPTS" fmt.sh
   patch_state "DISK${n}_STAGE2_SCRIPTS" post.sh
 }
+
+reset_fixture
+base_state
+set_disk_install disk1
+fill_complete disk2 db-v1
+patch_state NEXTBOOT disk2
+patch_state ROLE_ID role-8f291a
+expect_die nextboot_previous_role "no complete OS" preflight_installs
+patch_state ROLE_ID ''
+expect_die missing_role "ROLE_ID" preflight_installs
 
 # broken non-install disk must not block
 reset_fixture

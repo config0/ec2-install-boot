@@ -17,6 +17,11 @@ const problems = [];
 const expected = /Failed to load resource: the server responded with a status of (409|412|502)/;
 
 function watch(page, name) {
+  page.on('response', async r => {
+    if (r.status() !== 400) return;
+    const body = await r.text().catch(e => e.message);
+    problems.push(`${name}: ${r.request().method()} ${r.url()} returned 400: ${body}`);
+  });
   page.on('console', m => {
     if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())) problems.push(`${name}: console ${m.type()}: ${m.text()}`);
   });
@@ -494,9 +499,27 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Replace the script' }).click();
     await page.locator('.note.is-ok', { hasText: 'Stage 2 gets it only at the next install' }).waitFor();
     await page.fill('#script-body', '#!/bin/bash\necho again\n');
+    // Pause the second save's read so Delete cannot race it using the first save's success message.
+    const scriptURL = BASE + 'api/scripts/upload.sh';
+    const refreshing = page.waitForRequest(r => r.url() === scriptURL && r.method() === 'GET');
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route(scriptURL, async route => {
+      if (route.request().method() === 'GET') await gate;
+      await route.continue();
+    });
     await page.getByRole('button', { name: 'Save the script' }).click();
     await dialog.getByRole('button', { name: 'Replace the script' }).click();
+    await refreshing;
+    try {
+      same(await page.locator('.note.is-ok').count(), 0, 'the first save message is gone');
+      same(await page.getByRole('button', { name: 'Delete', exact: true }).isDisabled(), true, 'no delete during save');
+      same(await page.getByRole('button', { name: 'Save the script' }).isDisabled(), true, 'no second save during save');
+    } finally {
+      release();
+    }
     await page.locator('.note.is-ok', { hasText: 'written to scripts/upload.sh' }).waitFor();
+    await page.unroute(scriptURL);
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await dialog.getByRole('button', { name: 'Delete upload.sh' }).click();
     await page.locator('main h1', { hasText: 'Scripts' }).waitFor();
@@ -558,6 +581,50 @@ async function waitForServer() {
     same(await disk2Settings(), 1, 'disk 2 detached, definition kept: disk 2 settings');
     await page.unroute(web1Api);
     console.log('ok: disk 2 UI states');
+
+    // The API decides membership permissions even when a role is still visible.
+    const missing = 'instances/' + WEB1 + '/assigned/demo/app/web is missing used/' + WEB1;
+    const restricted = {
+      HOLD: true, USED: false, ALLOWED_ACTIONS: ['hold', 'repair'], BOOT_TARGETS: [],
+      ACTION_LIMIT: missing, ERRORS: [missing], DEFINITION_NAMES: [],
+    };
+    for (const patch of [restricted, {
+      ...restricted, ROLE: '', ROLE_ID: '', MEMBERSHIP: 'unassigned', ERRORS: [],
+      ACTION_LIMIT: 'membership "unassigned" requires a verified role assignment',
+    }]) {
+      await open('#/machines/' + WEB2, 'web-02');
+      await routeWeb1Get(body => Object.assign(body, patch));
+      await open('#/machines/' + WEB1, 'web-01');
+      await page.locator('#machine .note', { hasText: patch.ACTION_LIMIT }).waitFor();
+      same((await page.locator('#machine button[data-act]').allInnerTexts()).join(), 'Hold,Advice,Repair,Watch', 'recovery and inspection only');
+      same(await page.locator('#s-values form, #s-workflows select').count(), 0, 'no settings or workflow choices');
+      await page.getByRole('button', { name: 'Hold', exact: true }).click();
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await page.unroute(web1Api);
+    }
+
+    // web-02 names api on its only disk but still inherits the web template.
+    await page.route('**/api/instances', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      Object.assign(rows.find(m => m.INSTANCE_ID === WEB1), restricted);
+      Object.assign(rows.find(m => m.INSTANCE_ID === WEB2), { DISK1_DEFINITION: 'api', DEFINITION_NAMES: ['api', 'web'] });
+      await route.fulfill({ response, json: rows });
+    });
+    await open('#/machines', 'Machines');
+    await page.getByLabel('Select web-02', { exact: true }).check();
+    await page.getByLabel('Select web-01', { exact: true }).check();
+    same((await page.locator('.tools button[data-act]').allInnerTexts()).join(), 'Hold', 'mixed selection permits only hold');
+    await page.locator('.tools', { hasText: missing }).waitFor();
+    await page.getByRole('button', { name: 'Clear the selection' }).click();
+    await page.selectOption('#def', 'web');
+    const inherited = page.locator('#rows tr', { hasText: 'web-02' });
+    same(await inherited.count(), 1, 'filter includes the inherited template');
+    await inherited.locator('[data-l="Disks"]', { hasText: 'api' }).waitFor();
+    await open('#/definitions/web', 'web');
+    await page.locator('#s-machines tr', { hasText: 'web-02' }).waitFor();
+    await page.unroute('**/api/instances');
+    console.log('ok: membership permissions and inherited definitions');
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
     await page.screenshot({ path: '/shots/failure.png', fullPage: true }).catch(() => {});

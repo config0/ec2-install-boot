@@ -58,7 +58,7 @@ func TestWorkflowCLIDispatchArgs(t *testing.T) {
 func TestWorkflowCLIDispatchImplicitDeployRefused(t *testing.T) {
 	w := newWorld(t)
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "a", "b"))
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 	w.refused("workflow deploy i-1 --yes", "pick a disk")
 }
@@ -66,7 +66,7 @@ func TestWorkflowCLIDispatchImplicitDeployRefused(t *testing.T) {
 func TestWorkflowCLINoWait(t *testing.T) {
 	t.Run("setup", func(t *testing.T) {
 		w := newWorld(t)
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 		w.workflowNoWait("workflow setup i-1 --yes --no-wait", "disk 2 is not attached")
 	})
@@ -81,7 +81,7 @@ func TestWorkflowCLINoWait(t *testing.T) {
 	t.Run("deploy", func(t *testing.T) {
 		w := newWorld(t)
 		w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
-		w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+		w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
 		w.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
 		w.workflowNoWait("workflow deploy i-1 --definition web --boot 1 --no-wait")

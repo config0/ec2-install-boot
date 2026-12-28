@@ -42,7 +42,7 @@ func ec2RebootCalls(calls []string) []string {
 
 func TestExecuteWorkflowDefinitionBeforeBoot(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 	ctx, a, m := operatorMachine(t, w)
 	prep, err := a.prepareWorkflowDefinition(ctx, m, 1, "web")
@@ -175,7 +175,7 @@ func TestExecuteWorkflowDryRunRefused(t *testing.T) {
 
 func TestExecuteWorkflowConflictNoReboot(t *testing.T) {
 	w := newWorld(t)
-	w.write("definitions/web/definition.env", "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
 	w.write(ownDisk1, "STAGE1_IMAGE=x\n")
 	w.write("instances/i-1/status", statusBody(runs, "disk0", "", ""))
 	ctx, a, m := operatorMachine(t, w)

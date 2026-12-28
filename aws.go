@@ -63,6 +63,7 @@ func (b bucket) get(ctx context.Context, key string) (data []byte, found bool, e
 // entry is one object in a listing.
 type entry struct {
 	key      string
+	size     *int64
 	modified time.Time
 	etag     string
 }
@@ -71,7 +72,7 @@ func (b bucket) list(ctx context.Context, prefix string) ([]entry, error) {
 	return b.listObjects(ctx, prefix, false)
 }
 
-// Only forget includes the empty folder markers created by the S3 console.
+// Membership checks and forget include folder markers created by the S3 console.
 func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders bool) ([]entry, error) {
 	var entries []entry
 	pages := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &prefix})
@@ -84,7 +85,7 @@ func (b bucket) listObjects(ctx context.Context, prefix string, includeFolders b
 			// The S3 console makes an object with this name for each folder.
 			if includeFolders || !strings.HasSuffix(*o.Key, "/") {
 				entries = append(entries, entry{
-					key: *o.Key, modified: aws.ToTime(o.LastModified), etag: aws.ToString(o.ETag),
+					key: *o.Key, size: o.Size, modified: aws.ToTime(o.LastModified), etag: aws.ToString(o.ETag),
 				})
 			}
 		}
@@ -146,8 +147,8 @@ func (b bucket) deleteIfMatch(ctx context.Context, key, etag string) error {
 
 // thisInstance is what the metadata service says about the instance this program runs on.
 type thisInstance struct {
-	id, group string
-	bucket    bucket
+	id     string
+	bucket bucket
 }
 
 // openThisInstance takes the credentials from the instance role, and the bucket from the tags.
@@ -162,8 +163,8 @@ func openThisInstance(ctx context.Context) (thisInstance, error) {
 	if t.id, _, err = readMetadata(ctx, metadata, "instance-id"); err != nil {
 		return t, err
 	}
-	if t.group, _, err = readMetadata(ctx, metadata, "tags/instance/ec2-install-boot-group-id"); err != nil {
-		return t, err
+	if !strings.HasPrefix(t.id, "i-") || len(t.id) == 2 || strings.ContainsAny(t.id, "/ \t") || sanitizeSelfOutput(t.id) != t.id {
+		return t, errors.New("the instance metadata has no valid instance-id")
 	}
 	name, found, err := readMetadata(ctx, metadata, "tags/instance/ec2-install-boot-bucket")
 	if err != nil {

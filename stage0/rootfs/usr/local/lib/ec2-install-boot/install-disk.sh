@@ -13,7 +13,7 @@ begin_install() {
   local diskN=$1 dir
   check_install_disk "$diskN"
   dir=$disk0/$diskN
-  rm -f "$dir/image" && sync -f "$disk0" ||
+  rm -f "$dir/image" "$dir/owner" && sync -f "$disk0" ||
     die "cannot clear the completion marker for $diskN"
 }
 
@@ -76,9 +76,16 @@ read_self_show_into() {
   done
 }
 
-# After complete_os: recheck hold, REQUEST_AT, boot/disk0, PROBLEM and NEXTBOOT only.
-assert_completion_request_unchanged() {
+# Completion can remove request markers, but the owner must stay the same.
+refresh_completion_state() {
+  local expected
+  expected=$(current_owner) || die "missing or invalid INSTANCE_ID or ROLE_ID"
   read_self_show_into state || exit $?
+  [ "$(current_owner)" = "$expected" ] || stop_install_on_supersession
+}
+
+assert_completion_request_unchanged() {
+  refresh_completion_state
   [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
   if [ "$(value REQUEST_AT)" != "$install_request_at" ] ||
     [ "$(value HOLD)" != no ] ||
@@ -91,7 +98,7 @@ assert_completion_request_unchanged() {
 # Guarded self boot may clear boot/disk0 then exit 75. A retry sees REQUEST_AT=absent.
 assert_completion_self_boot_unchanged() {
   local target=$1 retry_after_75=${2:-no}
-  read_self_show_into state || exit $?
+  refresh_completion_state
   if [ "$retry_after_75" = yes ] && [ "$(value REQUEST_AT)" = absent ]; then
     if [ "$(value HOLD)" != no ] || [ -n "$(value PROBLEM)" ] ||
       [ "$(value DISK1_INSTALL)" = yes ] || [ "$(value DISK2_INSTALL)" = yes ] ||
@@ -114,7 +121,7 @@ assert_completion_self_boot_unchanged() {
 
 # Run one S3 step of install completion. Retries exit 75 without leaving the install loop.
 completion_s3() {
-  local state rc
+  local state=$state rc
   while :; do
     assert_completion_request_unchanged
     "$@" && return 0
@@ -145,6 +152,8 @@ stop_install_before_wipe() {
 assert_install_request_unchanged() {
   local diskN=$1 before_wipe=${2:-no} expected_at expected_nextboot want1 want2 got1 got2
   check_install_disk "$diskN"
+  local expected_owner
+  expected_owner=$(current_owner) || die "missing or invalid INSTANCE_ID or ROLE_ID"
   expected_at=$(value REQUEST_AT)
   [ -n "$expected_at" ] || die "REQUEST_AT is missing"
   expected_nextboot=$(value NEXTBOOT)
@@ -165,7 +174,8 @@ assert_install_request_unchanged() {
     state=$(ec2-install-boot self show) || exit $?
   fi
   [ -n "$(value REQUEST_AT)" ] || die "REQUEST_AT is empty in a fresh read"
-  if [ "$(value REQUEST_AT)" != "$expected_at" ] ||
+  if [ "$(current_owner)" != "$expected_owner" ] ||
+    [ "$(value REQUEST_AT)" != "$expected_at" ] ||
     [ "$(value HOLD)" != no ] ||
     [ -n "$(value PROBLEM)" ] ||
     [ "$(value BOOT)" != disk0 ] ||
@@ -201,6 +211,7 @@ require_nextboot_os_volume() {
 declare -A install_device=()
 preflight_installs() {
   local target next n broken s1 s2
+  current_owner >/dev/null || die "missing or invalid INSTANCE_ID or ROLE_ID"
   install_device=()
   next=$(value NEXTBOOT)
   if [ -n "$next" ]; then
@@ -253,6 +264,8 @@ finish_install() {
     mv -fT "$dir/transition.new" "$dir/transition" ||
     die "cannot write $dir/transition"
   write_kernel_options "$diskN" "$kernel_options"
+  current_owner > "$dir/owner.new" &&
+    mv -fT "$dir/owner.new" "$dir/owner" || die "cannot write $dir/owner"
   # Persist the boot files and image name before the final rename makes the OS bootable.
   printf '%s\n' "$stage2_image" > "$dir/image.new" &&
     sync -f "$disk0" &&
@@ -286,7 +299,7 @@ complete_install_request() {
 }
 
 completion_self_boot() {
-  local target=$1 state rc retry_after_75=no guard
+  local target=$1 state=$state rc retry_after_75=no guard
   export EIB_HANDOVER_FAILED=yes
   while :; do
     assert_completion_self_boot_unchanged "$target" "$retry_after_75"
@@ -422,5 +435,6 @@ install_builtin() {
   write_disk_stage1 "$target" "$stage1"
   assert_install_request_unchanged "$target"
   install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d"
+  assert_install_request_unchanged "$target"
   finish_install "$target" "$stage2" "$transition" "$kernel_opts"
 }

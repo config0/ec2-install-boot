@@ -14,12 +14,42 @@ import (
 
 const e4NoStatusWarn = "status is missing or not valid, so the utility cannot tell which disks have an OS"
 
+// Hold wins over the request, but a reservation still needs a clean state 2 underneath.
+func membershipErrors(m machine) []string {
+	if m.member.Problem != "" {
+		return []string{m.member.Problem}
+	}
+	errs := present(m.prepareProblem)
+	if validPool(m.member.Marker) {
+		if !filePresent(m.files, "hold") {
+			errs = append(errs, "standby requires hold")
+		}
+		for _, key := range []string{bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot",
+			"disk1/definition.env", "disk2/definition.env", "prepare"} {
+			if filePresent(m.files, key) {
+				errs = append(errs, "standby must not have "+key)
+			}
+		}
+		if m.status.disk1 != "" || m.status.disk2 != "" || m.status.word == starts {
+			errs = append(errs, "standby status reports an installed OS")
+		}
+		return errs
+	}
+	if filePresent(m.files, "prepare") {
+		if why := prepareRequestProblem(instanceFile(m.id, "prepare"), slices.Collect(maps.Keys(m.files))); why != "" {
+			errs = append(errs, why)
+		}
+	}
+	return errs
+}
+
 // evaluateOperator classifies the files of one machine (section 2) and reports E4–E6. It uses
 // machine.files as the only source of request files. hold keeps state 1 even when errors are
 // reported. Invalid unheld requests are never returned as a valid state.
 func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, errs, warns []string, err error) {
 	names := slices.Sorted(maps.Keys(m.files))
 	state, errs, warns = classifyRequest(names)
+	errs = append(errs, membershipErrors(m)...)
 	_, hold := m.files["hold"]
 	statusOK := m.status.word != ""
 
@@ -65,11 +95,12 @@ func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, e
 		}
 	}
 
+	role := m.verifiedRole()
 	for disk := 1; disk <= 2; disk++ {
-		if !install(disk) {
+		if !install(disk) || role == "" {
 			continue
 		}
-		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.instance.group)
+		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), role)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -96,7 +127,7 @@ func (c *call) reportAffectedLiveMachines(ctx context.Context, affected func(*ac
 	}
 	var failed error
 	for _, m := range machines {
-		if !fresh.uses(m) {
+		if !fresh.uses(m) || m.verifiedRole() == "" {
 			continue
 		}
 		ok, err := affected(fresh, m)
@@ -225,17 +256,44 @@ func check(ctx context.Context, c *call) error {
 	for _, e := range entries {
 		parts := strings.Split(e.key, "/")
 		switch {
+		case e.key == "membership.lock":
+			continue
+		case parts[0] == "used":
+			if len(parts) != 2 || !validID.MatchString(parts[1]) {
+				find("ERROR", e.key, "expected used/<instance-id>")
+				continue
+			}
+			o, err := c.read(ctx, e.key)
+			if err != nil {
+				return err
+			}
+			if err := checkEmptyMarker(e.key, o); err != nil {
+				find("ERROR", e.key, err.Error())
+			}
+		case parts[0] == "instances" && len(parts) >= 3 && validID.MatchString(parts[1]):
+			continue // Check disk settings only after verifying the assignment.
 		case recognizedDefinitionKey(e.key):
 			if err := c.checkFile(ctx, e.key, find); err != nil {
 				return err
 			}
+		case parts[0] == "teams": // roleCatalog validates paths, IDs and their uniqueness.
 		case len(parts) == 2 && parts[0] == "scripts":
 		default:
-			if len(parts) >= 3 && parts[0] == "instances" && validID.MatchString(parts[1]) {
-				continue
-			}
 			find("WARNING", e.key, unknownBucketObject)
 		}
+	}
+
+	// Check roles even if no instance uses them yet.
+	roles, err := c.roleCatalog(ctx)
+	if err != nil {
+		find("ERROR", "teams/", err.Error())
+	}
+	for _, role := range slices.Sorted(maps.Keys(roles)) {
+		w, err := c.lookupKeys(ctx, roleFile(role), "")
+		if err != nil {
+			return err
+		}
+		c.checkAnswer(ctx, "role "+role, w, find)
 	}
 
 	// What an instance with only this definition would do.
@@ -260,26 +318,30 @@ func check(ctx context.Context, c *call) error {
 		byID := folders(entries)
 		for _, id := range slices.Sorted(maps.Keys(byID)) {
 			if validID.MatchString(id) {
-				_, opErrs, opWarns := classifyRequest(slices.Sorted(maps.Keys(byID[id])))
-				appendOperatorFindings(find, "instance "+id, opErrs, opWarns)
+				m, err := c.machineOf(ctx, id, instance{}, false, byID[id])
+				if err != nil {
+					return err
+				}
+				machines = append(machines, m)
 			}
 		}
 	}
 	for _, m := range machines {
 		object := "instance " + m.label()
-		if !m.known || !m.live() {
+		if ec2Err == nil && (!m.known || !m.live()) {
 			if m.known && m.state == "shutting-down" {
 				find("WARNING", object, "it is shutting down in EC2. Wait until it is terminated before deleting its folder")
+			} else if !m.known {
+				find("WARNING", object, "EC2 did not return the instance. Verify retirement before removing its folder")
 			} else {
-				find("WARNING", object, "it is gone, and its folder is still there. ec2-install-boot instance forget "+m.id)
+				find("WARNING", object, "it is terminated, and its folder is still there. ec2-install-boot instance forget "+m.id)
 			}
 			_, _, warns := classifyRequest(slices.Sorted(maps.Keys(m.files)))
-			appendOperatorFindings(find, object, nil, warns)
+			appendOperatorFindings(find, object, membershipErrors(m), warns)
 			continue
 		}
-		find("ERROR", object, c.blind(m))
-		if m.definition == "default" && m.group != "default" && m.group != "" && !slices.Contains(names, m.group) {
-			find("WARNING", object, fmt.Sprintf("its tag %s is %s, but there is no definition with that name, so it uses default", groupTag, m.group))
+		if m.known {
+			find("ERROR", object, c.blind(m))
 		}
 		_, opErrs, opWarns, err := c.evaluateOperator(ctx, m)
 		if err != nil {
@@ -299,13 +361,24 @@ func check(ctx context.Context, c *call) error {
 				}
 			}
 		}
+		role := m.verifiedRole()
+		if role == "" {
+			continue
+		}
+		for _, key := range []string{"disk1/definition.env", "disk2/definition.env"} {
+			if filePresent(m.files, key) {
+				if err := c.checkFile(ctx, instanceFile(m.id, key), find); err != nil {
+					return err
+				}
+			}
+		}
 		c.checkAnswer(ctx, object, m.answer, find)
 		if disk2Counts(m.instance, m.files) || disk2Requested(slices.Sorted(maps.Keys(m.files))) {
-			m2, err := c.machineOfDisk(ctx, m.id, m.instance, true, m.files, 2)
+			w, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, 2), role)
 			if err != nil {
 				return err
 			}
-			c.checkAnswer(ctx, object, m2.answer, find)
+			c.checkAnswer(ctx, object, w, find)
 		}
 	}
 

@@ -18,7 +18,7 @@ Stage 1 is built from `base`, not from the finished stage 2 image. The recipe pa
 ## The usual way
 
 1. Copy [examples/own-image](../examples/own-image/) into the root of a new empty repository.
-2. Add the secret `DOCKERHUB_TOKEN` (an access token of your registry) to the repository, and set `IMAGE`, `DOCKER_USER` and `RECIPE_COMMIT` in the `env` block at the top of `.github/workflows/build.yml`. `IMAGE` is a full name, such as `docker.io/YOUR_NAME/my-boot-image`.
+2. Add the secret `DOCKERHUB_TOKEN` (an access token of your registry) to the repository, and set `IMAGE` and `DOCKER_USER` in the `env` block at the top of `.github/workflows/build.yml`. `IMAGE` is a full name, such as `docker.io/YOUR_NAME/my-boot-image`.
 3. Edit the `Dockerfile`: change the `FROM` of `base` to the boot image you want, and put changes of the kernel there. Add your packages, files and units to `stage2`. The sample installs `jq` with `dnf` for Rocky. For Ubuntu, use the `apt-get` line that the sample has as a comment.
 4. Push to `main`.
 
@@ -41,14 +41,30 @@ CI builds `base`, builds stage 1 from it with the recipe of ec2-install-boot, bu
 
 ## Use the pair on a machine
 
+Keep the sample's pinned `RECIPE_COMMIT` so stage 1 checks disk ownership. Replace `YOUR_NAME` and `<commit>` below with your registry user and the commit of your image repository.
+
 ```bash
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web \
-  --stage1-image docker.io/YOUR_NAME/my-boot-image:<commit>-stage1 \
-  --stage2-image docker.io/YOUR_NAME/my-boot-image:<commit>-stage2
-ec2-install-boot instance set i-0abc123 --definition web
+  --stage1-image 'docker.io/YOUR_NAME/my-boot-image:<commit>-stage1' \
+  --stage2-image 'docker.io/YOUR_NAME/my-boot-image:<commit>-stage2'
+ec2-install-boot role create ops/web/server --definition web
+```
+
+Follow the [README launch and enrollment steps](../README.md#deploy-and-roll-back) to assign a ready standby instance to `ops/web/server`. Verify the assignment, image pair and `PREPARING=true` with `instance show`.
+
+The first install wipes disk 1. Omit `--boot` so the memory OS stays in memory for verification.
+
+```bash
 ec2-install-boot check
-ec2-install-boot instance install i-0abc123 --reboot
+ec2-install-boot instance install i-0abc123 --disk 1 --reboot
+ec2-install-boot instance show i-0abc123
+```
+
+Wait for a fresh `stays` report showing your image on disk 1 and no pending requests. Select disk 1 explicitly so the Go utility clears `prepare`.
+
+```bash
+ec2-install-boot instance boot i-0abc123 --disk 1 --reboot
 ```
 
 ## Private images in ECR

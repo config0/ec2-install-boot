@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-func lookupInstallDisk(ctx context.Context, s reader, id, group string, disk int) (diskBootSettings, error) {
-	w, err := lookupKeysAt(ctx, s, instanceDiskDefinitionFile(id, disk), group)
+func lookupInstallDisk(ctx context.Context, s reader, id, role string, disk int) (diskBootSettings, error) {
+	w, err := lookupKeysAt(ctx, s, instanceDiskDefinitionFile(id, disk), role)
 	if err != nil {
 		return diskBootSettings{}, err
 	}
@@ -25,8 +25,8 @@ func lookupInstallDisk(ctx context.Context, s reader, id, group string, disk int
 }
 
 // kernelOptionsDisk reads only KERNEL_OPTIONS for a disk that is not being installed (section 5 and 9).
-func kernelOptionsDisk(ctx context.Context, s reader, id, group string, disk int) (diskBootSettings, error) {
-	found, err := diskSettings(ctx, s, id, group, disk)
+func kernelOptionsDisk(ctx context.Context, s reader, id, role string, disk int) (diskBootSettings, error) {
+	found, err := diskSettings(ctx, s, id, role, disk)
 	var wrong mistake
 	if errors.As(err, &wrong) {
 		return diskBootSettings{broken: sanitizeSelfOutput(string(wrong))}, nil
@@ -40,9 +40,9 @@ func kernelOptionsDisk(ctx context.Context, s reader, id, group string, disk int
 
 // Read install settings or just the kernel options for each requested disk.
 // An invalid definition is reported on its disk. An S3 failure stops the read.
-func bootSettingsForRequest(ctx context.Context, s reader, id, group string, req bootRequest) (bootSettings, error) {
+func bootSettingsForRequest(ctx context.Context, s reader, id, role string, req bootRequest) (bootSettings, error) {
 	var out bootSettings
-	if req.hold || req.problem != "" {
+	if req.hold || req.problem != "" || role == "" {
 		return out, nil
 	}
 	for i, target := range []*diskBootSettings{&out.Disk1, &out.Disk2} {
@@ -51,9 +51,9 @@ func bootSettingsForRequest(ctx context.Context, s reader, id, group string, req
 		var err error
 		switch {
 		case disk == 1 && req.disk1Install || disk == 2 && req.disk2Install:
-			*target, err = lookupInstallDisk(ctx, s, id, group, disk)
+			*target, err = lookupInstallDisk(ctx, s, id, role, disk)
 		case req.boot == name || req.nextboot == name:
-			*target, err = kernelOptionsDisk(ctx, s, id, group, disk)
+			*target, err = kernelOptionsDisk(ctx, s, id, role, disk)
 		}
 		if err != nil {
 			return bootSettings{}, err

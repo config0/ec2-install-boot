@@ -39,10 +39,12 @@ memory_install_request_superseded_at_exit() {
   memory_install_cancel_observed && return 0
   local snap=${memory_install_request_state:-}
   [ -n "$snap" ] || return 1
-  local state original_at
+  local original_at original_owner
   state=$snap
+  original_owner=$(current_owner) || return 0
   original_at=$(value REQUEST_AT)
-  state=$(ec2-install-boot self show) || return 1
+  state=$(ec2-install-boot self show) || { state=; return 1; }
+  [ "$(current_owner)" = "$original_owner" ] || return 0
   if [ "${EIB_HANDOVER_FAILED:-}" = yes ] &&
      [ "$(value REQUEST_AT)" = absent ] &&
      [ "$(value HOLD)" = no ] &&
@@ -63,7 +65,8 @@ memory_install_request_superseded_at_exit() {
 }
 
 on_exit() {
-  local rc=$?
+  # The exit check refreshes the state used for status, or clears it on failure.
+  local rc=$? state=${state:-}
   if [ "$memory_disk0_mounted" = yes ]; then
     umount -q "$root" 2>/dev/null || true
   fi
@@ -221,7 +224,7 @@ memory_publish_runs_flag() {
 
 memory_status() {
   local word=$1 force=${2:-}
-  if [ "$memory_disk0_mounted" = yes ]; then
+  if [ "$memory_disk0_mounted" = yes ] && current_owner >/dev/null; then
     if [ "$word" = runs ] && [ -z "$force" ] && [ -f "$work/runs-published" ]; then
       return 0
     fi
@@ -238,6 +241,7 @@ memory_status() {
     boot_status "$word" disk0 "$flag"
     unset EIB_RUNS_SINCE
   else
+    # Without a verified look at disk 0, keep the last images as evidence only.
     ec2-install-boot self status "$word" ||
       say "cannot write the status to S3, going on"
   fi
@@ -263,15 +267,18 @@ memory_select_grub() {
 memory_action() {
   local boot next note problem
   memory_reboot_target=
+  problem=$(value PROBLEM)
   if [ "$(value HOLD)" = yes ]; then
+    [ -z "$problem" ] || say "$problem"
     say "hold is in S3: staying in the memory OS without touching any disk"
     return 0
   fi
-  problem=$(value PROBLEM)
   if [ "$problem" = "$EIB_INSTALL_REQUEST_CHANGED_PROBLEM" ]; then
     say "$problem: stopping without touching disks"
     return 0
   fi
+  # A launch can precede enrollment. Only an assigned guest may report work.
+  current_owner >/dev/null || die "refusing the request: ${problem:-missing membership}"
   memory_mount_disk0
   memory_status runs
 

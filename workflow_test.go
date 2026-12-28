@@ -14,6 +14,7 @@ func testMachineRunning(t *testing.T) machine {
 	t.Helper()
 	return machine{
 		id:       "i-1",
+		member:   webAssignment(),
 		instance: instance{state: "running", volumes: []string{"/dev/sdb"}},
 		known:    true,
 		files:    map[string]time.Time{},
@@ -31,7 +32,7 @@ func withDisk2(m machine) machine {
 }
 
 func workflowTestAccount() *account {
-	a := accountFromStore(fakeS3{defaultFile: "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two\n"})
+	a := accountFromStore(fakeS3{roleFile(webRole): "DEFINITION=default\n", defaultFile: "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two\n"})
 	a.objects[ownDisk1] = object{}
 	a.objects[ownDisk2] = object{}
 	return a

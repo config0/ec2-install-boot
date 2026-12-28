@@ -40,7 +40,7 @@ const keys = async prefix => (await control('keys?prefix=' + encodeURIComponent(
 const file = async key => (await control('file?key=' + encodeURIComponent(key))).text();
 const calls = async () => (await (await control('calls')).json()).filter(c => !c.includes('(dry run)'));
 const launch = async (name, disk2 = false) =>
-  (await (await control(`launch?name=${encodeURIComponent(name)}&group=workflow${disk2 ? '&disk2=1' : ''}`, 'POST')).text());
+  (await (await control(`launch?name=${encodeURIComponent(name)}${disk2 ? '&disk2=1' : ''}`, 'POST')).text());
 
 const diskImages = async id => {
   const st = await file(`instances/${id}/status`);
@@ -313,10 +313,12 @@ async function waitForServer() {
     await wfBoot().selectOption('1');
     const wantDeploy = { disk: '1', definition: 'web', boot: '1' };
     const deployAPI = '/api/workflows/' + id + '/deploy';
-    const deployResponse = (wantYes, ok) => page.waitForResponse(r => {
+    const deployResponse = (wantYes, ok, confirmation) => page.waitForResponse(r => {
       const req = r.request();
       if (req.method() !== 'POST' || !req.url().includes(deployAPI)) return false;
-      fieldsEq(req.postData(), { ...wantDeploy, yes: wantYes });
+      const expected = { ...wantDeploy, yes: wantYes };
+      if (confirmation) expected.confirmation = confirmation;
+      fieldsEq(req.postData(), expected);
       return ok ? r.ok() : r.status() === 409;
     });
     let deployPosts = 0;
@@ -346,9 +348,10 @@ async function waitForServer() {
     const needYes2 = deployResponse(false, false);
     await dialog.locator('button[value=ok]').click();
     const refused2 = await needYes2;
-    same((await refused2.json()).need_yes, true, 'deploy disk 1 need_yes on retry');
+    const preview = await refused2.json();
+    same(preview.need_yes, true, 'deploy disk 1 need_yes on retry');
     await dialog.locator('button[value=ok]').waitFor();
-    const accepted = deployResponse(true, true);
+    const accepted = deployResponse(true, true, preview.confirmation);
     await dialog.locator('button[value=ok]').click();
     await accepted;
     same(rebootCalls(await calls()), [`ec2:RebootInstances ${id}`], 'deploy disk 1 yes one reboot');

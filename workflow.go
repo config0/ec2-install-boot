@@ -119,11 +119,24 @@ func workflowInterruptInstallReason(m machine, req operatorRequest) string {
 
 func setupWipeConfirmReasons(m machine, mask int) []string {
 	reasons := operatorInstallWipeCautions(m, mask, 1)
+	// The running OS check above already distinguishes a fresh machine
+	// without a report from one with unreadable status or a pending boot.
+	if m.status.word == "" {
+		return reasons
+	}
 	for _, disk := range []int{1, 2} {
-		if mask&(1<<(disk-1)) == 0 || !diskHasInstalledOS(m, disk) {
+		if mask&(1<<(disk-1)) == 0 {
 			continue
 		}
-		reasons = appendUnique(reasons, fmt.Sprintf("disk %d has %s", disk, installedDiskImage(m, disk)))
+		if diskHasInstalledOS(m, disk) {
+			reasons = appendUnique(reasons, fmt.Sprintf("disk %d has %s", disk, installedDiskImage(m, disk)))
+			continue
+		}
+		// The memory OS skips disk 0 under hold. A blank image cannot
+		// establish emptiness there or contradict a selected OS disk.
+		if !diskKnownEmpty(m, disk) || filePresent(m.files, "hold") || filePresent(m.files, bootMark(disk)) {
+			reasons = appendUnique(reasons, fmt.Sprintf("disk %d contents are unknown", disk))
+		}
 	}
 	return reasons
 }

@@ -86,6 +86,7 @@ type uiServer struct {
 }
 
 func (s *uiServer) routes(mux *http.ServeMux) {
+	s.membershipRoutes(mux)
 	mux.HandleFunc("GET /api/bucket", s.handleBucket)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("GET /api/check", s.handleCheck)

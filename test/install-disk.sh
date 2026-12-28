@@ -6,6 +6,8 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 boot_disk_sh=$repo/rootfs/usr/local/lib/ec2-install-boot/boot-disk.sh
 install_disk_sh=$repo/stage0/rootfs/usr/local/lib/ec2-install-boot/install-disk.sh
 disk0=$(mktemp -d)
+value() { sed -n "s/^$1=//p" <<< "$state"; }
+state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c'
 pass=0
 failures=0
 
@@ -56,7 +58,9 @@ fill_stage1() {
 reset_disk0
 mkdir -p "$disk0/disk1"
 printf old > "$disk0/disk1/image"
+printf old > "$disk0/disk1/owner"
 begin_install disk1
+expect_rc begin_removes_owner 1 test -e "$disk0/disk1/owner"
 if has_image disk1; then
   echo "FAIL: begin_install did not drop image"
   failures=$((failures + 1))
@@ -167,6 +171,12 @@ else
   echo "PASS: finish without stage 1 no image"
   pass=$((pass + 1))
 fi
+
+reset_disk0
+fill_stage1 disk1 img-a
+mkdir "$disk0/disk1/owner"
+expect_die owner_write_fails "cannot write" finish_install disk1 web-v1 switchroot ''
+expect_rc no_image_without_owner 1 has_image disk1
 
 # failed options write must not publish image
 reset_disk0

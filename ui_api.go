@@ -21,11 +21,12 @@ type apiWrite struct {
 	Output string `json:"output"`
 }
 
-// apiErr answers a failure. NeedYes says that the request goes through with "yes": true.
+// For a NeedYes response, repeat with yes and echo Confirmation when present.
 type apiErr struct {
-	Error   string `json:"error"`
-	Output  string `json:"output,omitempty"`
-	NeedYes bool   `json:"need_yes,omitempty"`
+	Error        string `json:"error"`
+	Output       string `json:"output,omitempty"`
+	Confirmation string `json:"confirmation,omitempty"`
+	NeedYes      bool   `json:"need_yes,omitempty"`
 }
 
 // fresh is the account for one request. It has its own picture of the bucket: the requests of the UI do
@@ -60,19 +61,19 @@ func runCall(ctx context.Context, a *account, fn func(context.Context, *call) er
 }
 
 // classify says which status an error of a command gets. A change by somebody else is 412, a refusal is
-// 409, an error of AWS is 502, and the rest is a bad request. needYes: "yes": true goes through.
-func classify(err error) (status int, needYes bool) {
+// 409, an error of AWS is 502, and the rest is a bad request. A refusal may carry a preview.
+func classify(err error) (int, refusal) {
 	var changed changedError
 	var refused refusal
 	switch {
 	case errors.As(err, &changed):
-		return http.StatusPreconditionFailed, false
+		return http.StatusPreconditionFailed, refusal{}
 	case errors.As(err, &refused):
-		return http.StatusConflict, refused.yes
+		return http.StatusConflict, refused
 	case errors.As(err, new(*smithy.OperationError)):
-		return http.StatusBadGateway, false
+		return http.StatusBadGateway, refusal{}
 	}
-	return http.StatusBadRequest, false
+	return http.StatusBadRequest, refusal{}
 }
 
 func writeAPIJSON(w http.ResponseWriter, status int, v any) {
@@ -85,12 +86,12 @@ func writeAPIJSON(w http.ResponseWriter, status int, v any) {
 
 // writeAPIFail answers with the error of a command, and with what the command printed before it.
 func writeAPIFail(w http.ResponseWriter, err error, out string) {
-	status, needYes := classify(err)
+	status, refused := classify(err)
 	msg := err.Error()
 	if a := advice(err); a != "" && status == http.StatusBadGateway {
 		msg += "\n" + a
 	}
-	writeAPIJSON(w, status, apiErr{Error: msg, Output: out, NeedYes: needYes})
+	writeAPIJSON(w, status, apiErr{Error: msg, Output: out, NeedYes: refused.yes, Confirmation: refused.confirmation})
 }
 
 func writeAPIStatus(w http.ResponseWriter, status int, err error) {
@@ -193,12 +194,19 @@ func decodeNamedJSONField(data []byte, field string, dst *string) error {
 	return nil
 }
 
+type jsonConfirmation string
+
+func (v *jsonConfirmation) UnmarshalJSON(data []byte) error {
+	return decodeNamedJSONField(data, "confirmation", (*string)(v))
+}
+
 type instanceBody struct {
-	IDs    []string `json:"ids"`
-	Reboot bool     `json:"reboot"`
-	Yes    bool     `json:"yes"`
-	Disk   jsonDisk `json:"disk"`
-	Boot   jsonBoot `json:"boot"`
+	Confirmation jsonConfirmation `json:"confirmation"`
+	IDs          []string         `json:"ids"`
+	Reboot       bool             `json:"reboot"`
+	Yes          bool             `json:"yes"`
+	Disk         jsonDisk         `json:"disk"`
+	Boot         jsonBoot         `json:"boot"`
 }
 
 // instanceVerbs are the actions of an instance, with the command that does each.
@@ -270,6 +278,9 @@ func validateInstanceAction(verb string, body instanceBody) error {
 	if body.Reboot && !takesReboot[verb] && verb != "reboot" {
 		return errors.New("reboot is not allowed for this action")
 	}
+	if body.Confirmation != "" && (!body.Yes || verb == "hold") {
+		return errors.New("confirmation requires yes for an action with a preview")
+	}
 	if body.Yes && !instanceTakesYes[verb] {
 		return errors.New("yes is not allowed for this action")
 	}
@@ -324,6 +335,7 @@ func runInstanceVerb(ctx context.Context, a *account, verb string, body instance
 		c.args = ids
 		c.reboot = body.Reboot
 		c.yes = body.Yes
+		c.confirmation = string(body.Confirmation)
 		c.typed = instanceActionTyped(verb, ids, body)
 	})
 }

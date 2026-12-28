@@ -112,18 +112,22 @@ func (a *account) names(ctx context.Context, folder string) ([]string, error) {
 
 // instance is what EC2 says about an instance.
 type instance struct {
-	name, state   string
-	bucket, group string // its tags
-	tags          bool   // the instance can read its tags: they are allowed in the metadata
-	profile       bool   // it has an instance profile, and so credentials
-	volumes       []string
+	name, state        string
+	bucket             string
+	pool, roleID       string
+	hasPool, hasRoleID bool // an empty placement tag is different from a missing tag
+	tags               bool // the instance can read its tags: they are allowed in the metadata
+	profile            bool // it has an instance profile, and so credentials
+	volumes            []string
 }
 
 // live says if the instance can boot again: a stopped one reads its definition when it starts.
 func (i instance) live() bool { return i.state != "terminated" && i.state != "shutting-down" }
 
-// The tags that tell an instance where to look.
-const bucketTag, groupTag = "ec2-install-boot-bucket", "ec2-install-boot-group-id"
+// The bucket tag tells the guest where to look.
+const bucketTag = "ec2-install-boot-bucket"
+
+const poolTag, roleIDTag = "ec2-install-boot-pool", "ec2-install-boot-role-id"
 
 var errDescribeInstances = errors.New("cannot read the instances from EC2, which needs the right ec2:DescribeInstances")
 
@@ -153,8 +157,10 @@ func (a *account) instances(ctx context.Context, filter string, values ...string
 							n.name = aws.ToString(t.Value)
 						case bucketTag:
 							n.bucket = aws.ToString(t.Value)
-						case groupTag:
-							n.group = aws.ToString(t.Value)
+						case poolTag:
+							n.pool, n.hasPool = aws.ToString(t.Value), true
+						case roleIDTag:
+							n.roleID, n.hasRoleID = aws.ToString(t.Value), true
 						}
 					}
 					for _, v := range i.BlockDeviceMappings {

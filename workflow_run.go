@@ -35,6 +35,11 @@ func (c *call) planWorkflowAction(ctx context.Context, action string, m machine)
 	if why := workflowMustBeRunning(m); why != "" {
 		return workflowPlan{Refusal: why}, prep, preview, nil
 	}
+	if action != "repair" {
+		if why := workflowMembershipProblem(m); why != "" {
+			return workflowPlan{Refusal: why}, prep, preview, nil
+		}
+	}
 	switch action {
 	case "setup", "deploy":
 		mask := attachedOSInstallMask(m.instance)
@@ -88,16 +93,14 @@ func (c *call) sayWorkflowPreview(m machine, plan workflowPlan, prep workflowDef
 	}
 }
 
-func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan workflowPlan, preview *account) error {
+func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan workflowPlan) error {
 	if plan.Repair || plan.Request.install == 0 {
 		return nil
 	}
-	chk := *c
-	chk.account = preview
 	var refused []string
 	refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 	previewM := previewOperatorRequest(m, plan.Request)
-	if err := chk.checkSelectedInstallDisks(ctx, previewM, plan.Request.install, refuse); err != nil {
+	if err := c.checkSelectedInstallDisks(ctx, previewM, plan.Request.install, refuse); err != nil {
 		return fmt.Errorf("nothing was written: %w", err)
 	}
 	if refused != nil {
@@ -106,7 +109,11 @@ func (c *call) checkWorkflowInstallImages(ctx context.Context, m machine, plan w
 	return nil
 }
 
-func workflowConfirmRefusal(c *call, plan workflowPlan) error {
+func workflowConfirmRefusal(ctx context.Context, c *call, action string, m machine, plan workflowPlan) error {
+	confirmation, err := c.actionConfirmation(ctx, "workflow "+action, plan.Request, []machine{m}, plan.ConfirmReasons)
+	if err != nil {
+		return err
+	}
 	if len(plan.ConfirmReasons) == 0 {
 		return nil
 	}
@@ -117,7 +124,7 @@ func workflowConfirmRefusal(c *call, plan workflowPlan) error {
 	if c.typed != "" {
 		msg = fmt.Sprintf("%s\nTo go on: %s --yes", msg, c.typed)
 	}
-	return refusal{yes: true, msg: msg}
+	return refusal{yes: true, confirmation: confirmation, msg: msg}
 }
 
 func workflowHardRefusal(m machine, plan workflowPlan) error {
@@ -130,15 +137,17 @@ func workflowHardRefusal(m machine, plan workflowPlan) error {
 	return refusal{msg: "nothing was written:\n" + m.label() + ": " + plan.Refusal}
 }
 
-func (c *call) previewWorkflowBeforeExecute(ctx context.Context, m machine, plan workflowPlan, prep workflowDefinitionPrep, preview *account) error {
+func (c *call) previewWorkflowBeforeExecute(ctx context.Context, action string, m machine, plan workflowPlan, prep workflowDefinitionPrep, preview *account) error {
 	if err := workflowHardRefusal(m, plan); err != nil {
 		return err
 	}
 	c.sayWorkflowPreview(m, plan, prep)
-	if err := c.checkWorkflowInstallImages(ctx, m, plan, preview); err != nil {
+	chk := *c
+	chk.account = preview
+	if err := chk.checkWorkflowInstallImages(ctx, m, plan); err != nil {
 		return err
 	}
-	return workflowConfirmRefusal(c, plan)
+	return workflowConfirmRefusal(ctx, &chk, action, m, plan)
 }
 
 // startWorkflow plans one workflow for one instance id in c.args, prints the plan, and runs it on the live bucket.
@@ -155,7 +164,7 @@ func (c *call) startWorkflow(ctx context.Context, action string) (workflowPlan, 
 	if err != nil {
 		return plan, zero, err
 	}
-	if err := c.previewWorkflowBeforeExecute(ctx, m, plan, prep, preview); err != nil {
+	if err := c.previewWorkflowBeforeExecute(ctx, action, m, plan, prep, preview); err != nil {
 		return plan, zero, err
 	}
 	when, err := c.executeWorkflowPlan(ctx, m, plan, prep)

@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"regexp"
@@ -45,6 +46,14 @@ func init() {
 		{"definition create", "NAME " + keyArgs, "", "keys", definitionCreate, nil},
 		{"definition set", "NAME " + keyArgs, "Change the keys given and keep the others. An empty value removes a key: --transition=", "keys", definitionSet, nil},
 		{"definition delete", "NAME", "Refused while an instance uses it.", "", definitionDelete, nil},
+		{"role list", "[--json]", "", "json", roleList, nil},
+		{"role create", "ROLE --definition NAME", "ROLE is a lowercase team/application/role path. NAME is a shared definition.", "named-definition", roleCreate, nil},
+		{"role set", "ROLE --definition NAME", "", "named-definition", roleSet, nil},
+		{"role delete", "ROLE [--yes]", "", "yes", roleDelete, nil},
+		{"standby list", "[--json]", "Show membership and readiness for every known instance.", "json", standbyList, nil},
+		{"standby enroll", "ID [--yes]", "Use the EC2 pool or role ID tag. --yes confirms a new, clean, trusted launch.", "yes", standbyEnroll, nil},
+		{"standby reserve", "ID POOL [--yes]", "POOL is unassigned, optionally followed by /team, /team/application or /team/application/role.", "yes", standbyReserve, nil},
+		{"standby assign", "ROLE [--id ID] [--yes]", "Without --id the Go utility selects a matching standby instance.", "id yes", standbyAssign, nil},
 		{"script list", "[--json]", "", "json", scriptList, nil},
 		{"script show", "NAME", "The script itself, on stdout.", "", scriptShow, nil},
 		{"script set", "NAME FILE [--yes]", "Upload FILE as scripts/NAME, for STAGE0_SCRIPTS and STAGE2_SCRIPTS. --yes replaces a script with other content.\nThe memory OS uses the new script at the next install of each disk that names it.", "yes", scriptSet, nil},
@@ -57,12 +66,12 @@ func init() {
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", instanceHold, nil},
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
-		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated, or that EC2 does not know. It does not terminate anything.", "", instanceForgetCLI, nil},
+		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated. It does not terminate anything.", "", instanceForgetCLI, nil},
 		{"workflow", "ID", "What runs now, what is on each disk, and the workflow commands that make sense now.", "", workflowAdviceCLI, nil},
-		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes workflow-definition no-wait", workflowCLI("setup"), nil},
+		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes named-definition no-wait", workflowCLI("setup"), nil},
 		{"workflow boot", "ID --disk 0|1|2 [--yes] [--no-wait]", "Boot the selected disk and cancel any pending install.", "yes disk no-wait", workflowCLI("boot"), nil},
 		{"workflow deploy", "ID [--disk 1|2] [--definition NAME] [--boot 1|2] [--yes] [--no-wait]",
-			"Install on the selected disk. By default use the inactive disk, or disk 1 if it is the only OS disk.\nBoot the newly installed OS unless --boot specifies a different disk.", "yes workflow-definition disk boot no-wait", workflowCLI("deploy"), nil},
+			"Install on the selected disk. By default use the inactive disk, or disk 1 if it is the only OS disk.\nBoot the newly installed OS unless --boot specifies a different disk.", "yes named-definition disk boot no-wait", workflowCLI("deploy"), nil},
 		{"workflow repair", "ID [--no-wait]", "Set hold and reboot into the memory OS without touching either OS disk.", "no-wait", workflowCLI("repair"), nil},
 		{"workflow resume", "ID [--yes] [--no-wait]", "Clear hold and follow the request in S3. Use this to retry a failed install.", "yes no-wait", workflowCLI("resume"), nil},
 		{"workflow watch", "ID [--once]", "Follow a machine that is on its way.\nWith --once, exit 0 done, 1 failed, 2 could not look, 3 not yet.", "once", workflowWatchCLI, nil},
@@ -77,7 +86,7 @@ func init() {
 			func(args []string, out io.Writer) error {
 				return onInstance(func(ctx context.Context) error { return selfGet(ctx, args[0], out) })
 			}},
-		{"self delete", "KEY", "Delete an object of the bucket.", "", nil,
+		{"self delete", "KEY", "Delete a bucket object except protected membership, role, preparation, use and lock keys.", "", nil,
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error { return selfDelete(ctx, args[0]) })
 			}},
@@ -119,6 +128,12 @@ func selfGet(ctx context.Context, key string, out io.Writer) error {
 }
 
 func selfDelete(ctx context.Context, key string) error {
+	root, rest, _ := strings.Cut(key, "/")
+	_, marker, _ := strings.Cut(rest, "/")
+	if !fs.ValidPath(key) || root == "used" || root == "teams" || key == membershipLockKey ||
+		root == "instances" && (membershipName(marker) || marker == "prepare") {
+		return fmt.Errorf("self delete refuses reserved key %q", key)
+	}
 	t, err := openThisInstance(ctx)
 	if err != nil {
 		return err
@@ -170,6 +185,7 @@ On the instance, with the bucket from its tags:
 type call struct {
 	*account
 	out               io.Writer
+	confirmation      string // preview echoed by the HTTP caller
 	typed             string // the command line, to repeat it with --yes
 	args              []string
 	listen            string
@@ -177,7 +193,7 @@ type call struct {
 	workflowOnce      bool
 	workflowNoWait    bool
 	ids               bool
-	definition        string            // only the instances that use it
+	definition        string            // shared definition name or instance list filter
 	given             map[string]string // the keys to set
 	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
 	diskGiven         bool              // instance boot requires --disk; instance set uses disk only when this is set
@@ -247,6 +263,35 @@ func (c *call) setInstallBootTarget(v string) error {
 	return nil
 }
 
+// Check the literal arguments before either interface opens a role or pool path.
+func validateMembershipArgs(name string, args []string, definition string) error {
+	switch name {
+	case "role create", "role set":
+		if definition == "" {
+			return fmt.Errorf("%s needs --definition NAME", name)
+		}
+		if err := validDefinition(definition); err != nil {
+			return err
+		}
+		fallthrough
+	case "role delete", "standby assign":
+		if !validRolePath(args[0]) {
+			return fmt.Errorf("%q is not a valid role path", args[0])
+		}
+		if len(args) > 1 {
+			return validIDs(args[1:])
+		}
+	case "standby reserve":
+		if !validPool(args[1]) {
+			return fmt.Errorf("%q is not a valid pool path", args[1])
+		}
+		fallthrough
+	case "standby enroll":
+		return validIDs(args[:1])
+	}
+	return nil
+}
+
 // dispatch finds the command in the table, reads its flags and runs it.
 func dispatch(args []string, out io.Writer) error {
 	var c command
@@ -281,6 +326,7 @@ func dispatch(args []string, out io.Writer) error {
 		o.listen = "127.0.0.1:8484"
 		flags.StringVar(&o.listen, "listen", o.listen, "")
 	}
+	var assignID string
 	for _, f := range strings.Fields(c.flags) {
 		switch f {
 		case "json":
@@ -293,7 +339,7 @@ func dispatch(args []string, out io.Writer) error {
 			flags.BoolVar(&o.workflowOnce, "once", false, "")
 		case "no-wait":
 			flags.BoolVar(&o.workflowNoWait, "no-wait", false, "")
-		case "workflow-definition":
+		case "named-definition":
 			flags.Func("definition", "", func(v string) error {
 				if o.definition != "" {
 					return errors.New("give --definition only once")
@@ -305,6 +351,17 @@ func dispatch(args []string, out io.Writer) error {
 					return fmt.Errorf("%q is not a valid definition name", v)
 				}
 				o.definition = v
+				return nil
+			})
+		case "id":
+			flags.Func("id", "", func(v string) error {
+				if assignID != "" {
+					return errors.New("give --id only once")
+				}
+				if !validID.MatchString(v) {
+					return fmt.Errorf("%q is not a valid instance ID", v)
+				}
+				assignID = v
 				return nil
 			})
 		case "ids":
@@ -341,7 +398,7 @@ func dispatch(args []string, out io.Writer) error {
 			break
 		}
 		arg := flags.Arg(0)
-		if strings.HasPrefix(c.name, "workflow") || !validID.MatchString(arg) || !slices.Contains(o.args, arg) { // an ID given twice is one instance
+		if !strings.Contains(c.args, "ID...") || !validID.MatchString(arg) || !slices.Contains(o.args, arg) { // an ID given twice is one instance
 			o.args = append(o.args, arg)
 		}
 	}
@@ -365,16 +422,25 @@ func dispatch(args []string, out io.Writer) error {
 		}
 		return err
 	}
-	for i, arg := range o.args {
-		noun, valid := strings.Fields(c.name)[0], validName
-		if noun == "workflow" && !validID.MatchString(arg) {
-			return fmt.Errorf("%q is not a valid instance ID", arg)
+	if assignID != "" {
+		o.args = append(o.args, assignID)
+	}
+	if strings.HasPrefix(c.name, "role ") || strings.HasPrefix(c.name, "standby ") {
+		if err := validateMembershipArgs(c.name, o.args, o.definition); err != nil {
+			return err
 		}
-		if noun == "instance" {
-			valid = validID
-		}
-		if (i == 0 || noun == "instance") && !valid.MatchString(arg) {
-			return fmt.Errorf("%q is not a valid %s name", arg, noun)
+	} else {
+		for i, arg := range o.args {
+			noun, valid := strings.Fields(c.name)[0], validName
+			if noun == "workflow" && !validID.MatchString(arg) {
+				return fmt.Errorf("%q is not a valid instance ID", arg)
+			}
+			if noun == "instance" {
+				valid = validID
+			}
+			if (i == 0 || noun == "instance") && !valid.MatchString(arg) {
+				return fmt.Errorf("%q is not a valid %s name", arg, noun)
+			}
 		}
 	}
 	if strings.Contains(c.flags, "keys") && len(o.given) == 0 {
@@ -406,8 +472,9 @@ func dispatch(args []string, out io.Writer) error {
 // refusal is a command that stopped before it wrote what it was asked to. yes says that --yes goes on
 // in spite of it. A failure of AWS or a bad value is no refusal.
 type refusal struct {
-	msg string
-	yes bool
+	confirmation string
+	msg          string
+	yes          bool
 }
 
 func (r refusal) Error() string { return r.msg }

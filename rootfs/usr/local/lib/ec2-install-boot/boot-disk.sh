@@ -2,13 +2,32 @@
 # and defines die(). Paths are $disk0/disk1/ and $disk0/disk2/ for stage 1 payloads,
 # and $disk0/grub-disk1 and $disk0/grub-disk2 for which stage 1 GRUB starts.
 
-# Image names on disk 0 for status. Empty when the marker file is missing or empty.
+# Both stages use the current self show. Emergency handover may have no state.
+current_owner() {
+  local instance role
+  [ -n "${state:-}" ] || return 1
+  instance=$(value INSTANCE_ID) || return 1
+  role=$(value ROLE_ID) || return 1
+  [[ $instance =~ ^i-[^[:space:]]+$ && $role =~ ^role-[^[:space:]]+$ ]] || return 1
+  printf 'INSTANCE_ID=%s\nROLE_ID=%s\n' "$instance" "$role"
+}
+
+disk_owner_matches() {
+  local file=$disk0/$1/owner expected actual
+  [ -f "$file" ] && [ -r "$file" ] || return 1
+  expected=$(current_owner) || return 1
+  # Read to EOF, preserving the final newline and rejecting embedded NULs.
+  if IFS= read -r -d '' actual < "$file"; then return 1; fi
+  [[ $actual = "$expected"$'\n' ]]
+}
+
+# Only report images installed for the current instance and role.
 boot_disk_status_images() {
   local img1= img2=
-  if [ -s "$disk0/disk1/image" ]; then
+  if [ -s "$disk0/disk1/image" ] && disk_owner_matches disk1; then
     img1=$(< "$disk0/disk1/image") || say "cannot read the image name for disk 1"
   fi
-  if [ -s "$disk0/disk2/image" ]; then
+  if [ -s "$disk0/disk2/image" ] && disk_owner_matches disk2; then
     img2=$(< "$disk0/disk2/image") || say "cannot read the image name for disk 2"
   fi
   printf -v "$1" '%s' "$img1"
@@ -41,6 +60,7 @@ boot_status() {
 complete_os() {
   local file
   [[ $1 = disk1 || $1 = disk2 ]] || return 1
+  disk_owner_matches "$1" || return 1
   for file in "$disk0/$1"/{image,stage1-vmlinuz,stage1-initrd.img}; do
     [ -f "$file" ] && [ -s "$file" ] || return 1
     [ -r "$file" ] || die "cannot read $file"

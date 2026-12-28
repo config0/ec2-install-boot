@@ -67,13 +67,14 @@ ec2-install-boot() {
 fill_complete() {
   local diskN=$1 image=$2
   mkdir -p "$disk0/$diskN"
+  printf '%s\n' $'INSTANCE_ID=i-test\nROLE_ID=role-7b382c' > "$disk0/$diskN/owner"
   printf '%s\n' "$image" > "$disk0/$diskN/image"
   printf v > "$disk0/$diskN/stage1-vmlinuz"
   printf i > "$disk0/$diskN/stage1-initrd.img"
 }
 
 base_state() {
-  state=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+  state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
   state+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
@@ -133,7 +134,7 @@ exit_trap() {
 }
 
 superseded_fresh_show() {
-  fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk1\nPROBLEM=\nNEXTBOOT=\n'
+  fresh_show=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk1\nPROBLEM=\nNEXTBOOT=\n'
   fresh_show+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
   fresh_show+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
   fresh_show+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
@@ -157,7 +158,7 @@ expect_rc failclosed_no_mount 0 test "$mount_calls" = 0
 expect_rc failclosed_no_install 0 test -z "$steps"
 : >"$work/status-calls"
 exit_trap 0
-expect_rc failclosed_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc failclosed_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 expect_rc failclosed_logged 0 grep -Fq 'the install request changed while settings were read' "$work/log"
 
 reset_run
@@ -166,7 +167,7 @@ expect_rc failclosed_invalid 1 memory_action
 memory_mount_disk0
 : >"$work/status-calls"
 exit_trap 1
-expect_rc failclosed_invalid_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc failclosed_invalid_stays 0 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state HOLD yes
@@ -175,8 +176,48 @@ printf pending > "$disk0/note"
 act
 expect_rc hold_no_mount 0 test "$mount_calls" = 0
 expect_rc hold_no_install 0 test -z "$steps"
-expect_rc hold_preserves_images 0 test "${status_calls[*]}" = stays
+expect_rc hold_inherits_images 0 test "${status_calls[*]}" = stays
 expect_out hold_preserves_note pending cat "$disk0/note"
+
+reset_run
+patch_state HOLD yes
+patch_state ROLE_ID ''
+act
+expect_rc standby_preserves_prior_images 0 test "${status_calls[*]}" = stays
+expect_rc standby_no_mount 0 test "$mount_calls" = 0
+
+reset_run
+patch_state HOLD yes
+patch_state ROLE_ID ''
+patch_state PROBLEM 'AccessDenied reading used/i-test'
+act
+expect_rc denied_hold_inherits_images 0 test "${status_calls[*]}" = stays
+expect_rc denied_hold_reports_reason 0 grep -Fq 'AccessDenied reading used/i-test' "$work/log"
+expect_rc denied_hold_no_mount 0 test "$mount_calls" = 0
+expect_rc denied_hold_no_boot 0 test -z "$memory_reboot_target"
+
+# The operator can enroll between status writes. A launch without membership
+# must never publish runs, even briefly.
+reset_run
+patch_state ROLE_ID ''
+patch_state PROBLEM 'missing membership'
+printf pending > "$disk0/note"
+unregistered_launch() {
+  mount() { touch "$work/mounted"; }
+  trap on_exit EXIT
+  memory_action
+}
+expect_rc unregistered_stays 1 unregistered_launch
+expect_rc unregistered_no_mount 1 test -e "$work/mounted"
+expect_out unregistered_preserves_note pending cat "$disk0/note"
+expect_out unregistered_only_stays stays cat "$work/status-calls"
+expect_rc unregistered_reason 0 grep -Fq 'missing membership' "$work/log"
+expect_rc unregistered_failure 0 grep -Fq 'FAILED, staying in the memory OS' "$work/log"
+
+reset_run
+state=
+exit_trap 1
+expect_rc unverified_launch_inherits_images 0 test "$(retry_last_status)" = stays
 
 reset_run
 patch_state BOOT disk1
@@ -220,6 +261,7 @@ reset_run
 patch_state DISK1_INSTALL yes
 act
 expect_rc install_order 0 test "$steps" = checkinstall
+expect_out assigned_status_order $'runs disk0  \nstays disk0  ' cat "$work/status-calls"
 expect_rc install_stay 0 test -z "$memory_reboot_target"
 expect_rc install_reason 0 grep -q 'install is done' "$work/reason"
 
@@ -415,7 +457,7 @@ memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
 expect_rc guard_supersede_exits_clean 0 guard_supersede_exit_trap
-expect_rc guard_disk2_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc guard_disk2_supersede_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -424,7 +466,7 @@ memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
 expect_rc completion_supersede_exits_clean 0 completion_supersede_exit_trap
-expect_rc completion_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc completion_supersede_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -434,7 +476,7 @@ superseded_fresh_show
 memory_mount_disk0
 : >"$work/status-calls"
 exit_trap 0
-expect_rc supersede_exit0_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc supersede_exit0_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -444,7 +486,7 @@ superseded_fresh_show
 memory_mount_disk0
 : >"$work/status-calls"
 exit_trap 1
-expect_rc supersede_exit1_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc supersede_exit1_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -453,7 +495,7 @@ fresh_show=${state//DISK1_INSTALL=yes/DISK1_INSTALL=no}
 memory_mount_disk0
 : >"$work/status-calls"
 exit_trap 0
-expect_rc completed_install_still_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc completed_install_still_stays 0 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -465,7 +507,7 @@ fresh_show=${snapshot_at_bind//REQUEST_AT=snapshot-at-unchanged/REQUEST_AT=2026-
 memory_mount_disk0
 : >"$work/status-calls"
 exit_trap 0
-expect_rc request_at_only_supersede_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc request_at_only_supersede_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 expect_rc request_at_only_supersede_keeps_snapshot 0 test "$memory_install_request_state" = "$snapshot_at_bind"
 
 # Regression: first fresh read sees supersession; on_exit must not read again (exit 75 would wrongly publish stays).
@@ -489,7 +531,7 @@ memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
 expect_rc supersede_exit_read75_clean 0 supersede_exit_read75_trap
-expect_rc supersede_exit_read75_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc supersede_exit_read75_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 expect_rc supersede_exit_read75_marker 0 test -f "$work/install-cancel-observed"
 expect_rc supersede_exit_read75_one_show 0 test "$(<"$work/self-show-calls")" = 1
 
@@ -497,6 +539,7 @@ expect_rc supersede_exit_read75_one_show 0 test "$(<"$work/self-show-calls")" = 
 reset_run
 patch_state DISK1_INSTALL yes
 patch_state REQUEST_AT 'orig-at-wrong-stays'
+fill_complete disk1 old-image
 memory_bind_install_request_state
 memory_mount_disk0
 superseded_fresh_show
@@ -508,7 +551,7 @@ state=$(ec2-install-boot self show)
   trap 'on_exit' EXIT
   exit 0
 ) || true
-expect_rc unmarked_exit_read75_publishes_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc unmarked_exit_read75_inherits_images 0 test "$(retry_last_status)" = stays
 expect_rc unmarked_exit_read75_two_shows 0 test "$(<"$work/self-show-calls")" = 2
 
 reset_run
@@ -526,7 +569,7 @@ memory_mark_install_cancel_observed
   trap 'on_exit' EXIT
   exit 0
 ) || true
-expect_rc marked_exit_read75_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc marked_exit_read75_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 expect_rc marked_exit_read75_one_show 0 test "$(<"$work/self-show-calls")" = 1
 
 # Regression: completion_self_boot clears boot/disk0 then fails; absent REQUEST_AT is not supersession.
@@ -558,7 +601,7 @@ memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
 expect_rc handover_fail_exits_one 1 handover_fail_exit_trap
-expect_rc handover_fail_publishes_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_fail_publishes_stays 0 grep -q '^stays\b' "$work/status-calls"
 expect_rc handover_fail_stays_once 0 test "$(wc -l <"$work/status-calls")" = 1
 expect_rc handover_fail_marker_at_stays 0 test "$(<"$work/handover-at-stays")" = yes
 
@@ -566,7 +609,7 @@ handover_exit_read_absent_trap() {
   local rc=$1
   export EIB_HANDOVER_FAILED=yes
   if [ -z "$fresh_show" ]; then
-    fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+    fresh_show=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
     fresh_show+=$'DISK1_INSTALL=no\nDISK1_BROKEN=\nDISK1_STAGE0_SCRIPTS=\nDISK1_STAGE2_SCRIPTS=\n'
     fresh_show+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
     fresh_show+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
@@ -588,7 +631,7 @@ memory_bind_install_request_state
 memory_mount_disk0
 : >"$work/status-calls"
 handover_exit_read_absent_trap 1
-expect_rc handover_absent_exit_stays 0 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_absent_exit_stays 0 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -597,11 +640,11 @@ memory_bind_install_request_state
 memory_mount_disk0
 memory_mark_install_cancel_observed
 export EIB_HANDOVER_FAILED=yes
-fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
 fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=absent\n'
 : >"$work/status-calls"
 handover_exit_read_absent_trap 0
-expect_rc handover_cancel_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_cancel_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -609,11 +652,11 @@ patch_state REQUEST_AT 'orig-at-handover-hold'
 memory_bind_install_request_state
 memory_mount_disk0
 export EIB_HANDOVER_FAILED=yes
-fresh_show=$'INSTANCE_ID=i-test\nHOLD=yes\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=yes\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
 fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=absent\n'
 : >"$work/status-calls"
 handover_exit_read_absent_trap 0
-expect_rc handover_hold_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_hold_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -621,11 +664,11 @@ patch_state REQUEST_AT 'orig-at-handover-boot'
 memory_bind_install_request_state
 memory_mount_disk0
 export EIB_HANDOVER_FAILED=yes
-fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk2\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk2\nPROBLEM=\nNEXTBOOT=\n'
 fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=absent\n'
 : >"$work/status-calls"
 handover_exit_read_absent_trap 0
-expect_rc handover_other_boot_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_other_boot_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 reset_run
 patch_state DISK1_INSTALL yes
@@ -633,11 +676,11 @@ patch_state REQUEST_AT 'orig-at-handover-newer'
 memory_bind_install_request_state
 memory_mount_disk0
 export EIB_HANDOVER_FAILED=yes
-fresh_show=$'INSTANCE_ID=i-test\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
+fresh_show=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c\nHOLD=no\nBOOT=disk0\nPROBLEM=\nNEXTBOOT=\n'
 fresh_show+=$'DISK1_INSTALL=no\nDISK2_INSTALL=no\nREQUEST_AT=2026-12-27T12:00:00Z "newer-etag"\n'
 : >"$work/status-calls"
 handover_exit_read_absent_trap 0
-expect_rc handover_newer_request_skips_stays 1 grep -q '^stays ' "$work/status-calls"
+expect_rc handover_newer_request_skips_stays 1 grep -q '^stays\b' "$work/status-calls"
 
 echo "memory-action.sh: $pass passed, $failures failed"
 [ "$failures" = 0 ]

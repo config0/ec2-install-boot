@@ -269,7 +269,7 @@ func main() {
 
 	writeStarts(web2, "disk1", "disk1", rocky9s2, "", 26*time.Hour, append(installedLog(1, rocky9s1, rocky9s2), doneIntoStage1)...)
 
-	write("instances/"+web3+"/hold", "", 21*time.Minute)
+	write("instances/"+web3+"/hold", "hold "+rand.Text(), 21*time.Minute)
 	writeBootDisk0(web3, 22*time.Minute)
 	writeStatus(web3, "stays", "disk0", rocky9s2, "", 20*time.Minute, "hold is in S3: staying in the memory OS. No disk is touched, and every other file in S3 is left as it is")
 
@@ -288,8 +288,22 @@ func main() {
 		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
 		"staying in the memory OS. A reboot tries stage 1 again, and disk1/install in S3 installs disk 1 again")
 
-	machine := func(name, group string, ping time.Duration, disk2 bool) *fakeaws.Instance {
-		i := fakeaws.New(group)
+	role := func(path, id, definition string) {
+		write("teams/"+path+"/role-"+id+".id", "", 48*time.Hour)
+		write("teams/"+path+"/definition.env", "DEFINITION="+definition+"\n", 48*time.Hour)
+	}
+	role("demo/app/web", "web", "web")
+	role("demo/app/api", "api", "api")
+	role("demo/app/db", "db", "default")
+	role("demo/app/default", "default", "default")
+	role("data/clickhouse/server", "server", "default")
+
+	assign := func(id, name string) {
+		write("used/"+id, "", 0)
+		write("instances/"+id+"/assigned/demo/app/"+name, "", 0)
+	}
+	machine := func(name string, ping time.Duration, disk2 bool) *fakeaws.Instance {
+		i := fakeaws.New("")
 		i.Tags["Name"] = name
 		i.Ping = time.Now().Add(-ping)
 		if disk2 {
@@ -298,14 +312,20 @@ func main() {
 		return i
 	}
 	instances := map[string]*fakeaws.Instance{
-		web1: machine("web-01", "web", 40*time.Second, true),
-		web2: machine("web-02", "web", 2*time.Minute, false),
-		web3: machine("web-03", "web", 3*time.Minute, false),
-		web4: machine("web-04", "web", 90*time.Second, false),
-		api1: machine("api-01", "api", 4*time.Minute, false),
-		api2: machine("api-02", "api", 0, false),
-		db1:  machine("db-01", "", time.Minute, false),
+		web1: machine("web-01", 40*time.Second, true),
+		web2: machine("web-02", 2*time.Minute, false),
+		web3: machine("web-03", 3*time.Minute, false),
+		web4: machine("web-04", 90*time.Second, false),
+		api1: machine("api-01", 4*time.Minute, false),
+		api2: machine("api-02", 0, false),
+		db1:  machine("db-01", time.Minute, false),
 	}
+	for _, id := range []string{web1, web2, web3, web4} {
+		assign(id, "web")
+	}
+	assign(api1, "api")
+	assign(api2, "api")
+	assign(db1, "db")
 	instances[api2].State = "stopped"
 	instances[api2].Ping = time.Time{}
 
@@ -463,11 +483,18 @@ func main() {
 	mux.HandleFunc("POST /control/launch", func(w http.ResponseWriter, r *http.Request) {
 		id := fmt.Sprintf("i-0%016x", time.Now().UnixNano()&0xfffffffffffffff)
 		disk2 := r.URL.Query().Get("disk2") == "1"
-		m := machine(r.URL.Query().Get("name"), r.URL.Query().Get("group"), 0, disk2)
+		m := machine(r.URL.Query().Get("name"), 0, disk2)
+		msg := "nothing is pending in S3, and disk 0 has no stage 1: staying in the memory OS. Put disk1/install in S3 to install disk 1"
+		if r.URL.Query().Get("standby") == "1" {
+			id = "i-0ab100"
+			m.Tags["ec2-install-boot-pool"] = "unassigned/data/clickhouse"
+			msg = "refusing the request: missing membership under instances/" + id + "/"
+		} else {
+			assign(id, "default")
+		}
 		srv.Edit(func(all map[string]*fakeaws.Instance) { all[id] = m })
 		at := time.Now()
 		writeBootDisk0At(id, at.Add(-time.Second))
-		msg := "nothing is pending in S3, and disk 0 has no stage 1: staying in the memory OS. Put disk1/install in S3 to install disk 1"
 		writeStatusAt(id, "stays", "disk0", "", "", at, msg)
 		fmt.Fprint(w, id)
 	})

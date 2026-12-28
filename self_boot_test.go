@@ -96,7 +96,7 @@ func TestSelfBootGuardsAndPlain(t *testing.T) {
 		},
 		{
 			name:  "plain clears other boot os",
-			setup: []string{"instances/i-1/boot/disk1", "instances/i-1/boot/disk2"},
+			setup: []string{"instances/i-1/boot/disk1"},
 			disk:  "disk2",
 			wantFinal: []finalKey{
 				{"instances/i-1/boot/disk1", false},
@@ -106,7 +106,7 @@ func TestSelfBootGuardsAndPlain(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newWorld(t)
+			w := newGuestWorld(t)
 			withInstanceRole(t)
 			for _, k := range tc.setup {
 				w.write(k, "")
@@ -131,7 +131,7 @@ func TestSelfBootGuardsAndPlain(t *testing.T) {
 }
 
 func TestSelfBootInstallCompleteFreshListSeesNewRollback(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	t.Setenv(envSelfBootInstallComplete, guardedInstallCompleteEnv(t))
@@ -162,7 +162,7 @@ func TestSelfBootInstallCompleteReadbackRace(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newWorld(t)
+			w := newGuestWorld(t)
 			withInstanceRole(t)
 			w.write("instances/i-1/boot/disk0", "")
 			t.Setenv(envSelfBootInstallComplete, guardedInstallCompleteEnv(t))
@@ -170,7 +170,7 @@ func TestSelfBootInstallCompleteReadbackRace(t *testing.T) {
 			w.Fail = func(call string) (int, string) {
 				if call == "s3:ListBucket" {
 					listed++
-					if listed == 2 {
+					if listed == 3 {
 						w.write(tc.inject, "")
 					}
 				}
@@ -181,7 +181,7 @@ func TestSelfBootInstallCompleteReadbackRace(t *testing.T) {
 			if tc.mustDelete != "" && slices.Contains(w.Calls(), "s3:DeleteObject "+tc.mustDelete) {
 				t.Fatalf("must not delete %s", tc.mustDelete)
 			}
-			if listed < 2 {
+			if listed < 3 {
 				t.Fatalf("expected readback list, listed %d", listed)
 			}
 		})
@@ -189,7 +189,7 @@ func TestSelfBootInstallCompleteReadbackRace(t *testing.T) {
 }
 
 func TestSelfBootInstallCompleteRequestAtMismatch(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk0", "")
 	t.Setenv(envSelfBootInstallComplete, "1")
@@ -200,7 +200,7 @@ func TestSelfBootInstallCompleteRequestAtMismatch(t *testing.T) {
 }
 
 func TestSelfBootInstallCompleteStaleRequestAt(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.aged("instances/i-1/boot/disk0", "first-id", time.Hour)
 	saved := guardedInstallCompleteEnv(t)
@@ -214,7 +214,7 @@ func TestSelfBootInstallCompleteStaleRequestAt(t *testing.T) {
 }
 
 func TestSelfBootInstallCompleteStaleRequestAtSameTimestamp(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	const key = "instances/i-1/boot/disk0"
 	w.write(key, "first-id")
@@ -239,7 +239,7 @@ func TestSelfBootInstallCompleteStaleRequestAtSameTimestamp(t *testing.T) {
 }
 
 func TestSelfBootInstallCompleteDisk0DeleteRace(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	const key = "instances/i-1/boot/disk0"
 	w.write(key, "first-id")
@@ -261,7 +261,7 @@ func TestSelfBootInstallCompleteDisk0DeleteRace(t *testing.T) {
 }
 
 func TestSelfBootInstallCompleteIdempotentTarget(t *testing.T) {
-	w := newWorld(t)
+	w := newGuestWorld(t)
 	withInstanceRole(t)
 	w.write("instances/i-1/boot/disk2", "")
 	t.Setenv(envSelfBootInstallComplete, guardedInstallCompleteEnv(t))

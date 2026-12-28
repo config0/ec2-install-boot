@@ -34,6 +34,8 @@ work=$tmp/work
 root=$tmp/root
 os1=$tmp/os1
 os2=$tmp/os2
+value() { sed -n "s/^$1=//p" <<< "$state"; }
+state=$'INSTANCE_ID=i-test\nROLE_ID=role-7b382c'
 pass=0
 failures=0
 steps=()
@@ -156,6 +158,8 @@ reset_run() {
   printf switchroot > "$disk0/disk2/transition"
   printf 'set kernel_options=""\n' > "$disk0/disk1/options.cfg"
   printf 'set kernel_options="isolcpus=2-7 nohz_full=2-7"\n' > "$disk0/disk2/options.cfg"
+  printf '%s\n' "$state" > "$disk0/disk1/owner"
+  printf '%s\n' "$state" > "$disk0/disk2/owner"
   printf web-v1 > "$disk0/disk1/image"
   printf web-v2 > "$disk0/disk2/image"
 }
