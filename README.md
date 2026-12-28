@@ -1078,6 +1078,8 @@ retrying. Avoid overlapping writers.
 
 ## Build and test
 
+Follow the [AWS test plan](docs/aws-test-plan.md) to check a release on a disposable EC2 instance.
+
 The installer and [memory OS](https://github.com/config0/ec2-memory-os) must agree on the GRUB layout.
 Until the matching memory OS is published, run `task local-images` in its two-disk checkout immediately
 before `task build` here. This builds the local `config0/ec2-memory-os:latest` and `:pack` tags used by
