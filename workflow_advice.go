@@ -114,7 +114,7 @@ func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView
 	if op.disk2Install {
 		c.say("%s: disk 2 install is pending", m.label())
 	}
-	if op.state != 0 {
+	if op.state != 0 && assignmentProblem(m) == "" {
 		c.say("%s: next boot from S3: %s", m.label(), operatorCurrentNextSentence(m))
 	}
 	for _, problem := range op.errs {
@@ -129,6 +129,11 @@ func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView
 	}
 
 	id := m.id
+	if why := workflowMembershipProblem(m); why != "" {
+		c.say("%s: %s", m.label(), why)
+		c.say("To reach the memory OS, run ec2-install-boot workflow repair %s", id)
+		return
+	}
 	if op.statusWord == "" {
 		c.say("Check the instance before selecting a disk. Run ec2-install-boot instance show %s", id)
 		c.say("To reach the memory OS, run ec2-install-boot workflow repair %s", id)
@@ -174,7 +179,7 @@ func sayWorkflowRepairFollowUp(c *call, id string) {
 	c.say("  sudo mkdir -p /mnt/inspect")
 	c.say("  sudo mount -t ext4 -o ro,noload -L DISK1 /mnt/inspect")
 	c.say("  sudo umount /mnt/inspect")
-	c.say("Choose one command to clear hold. Use 1 or 2 for N after checking the disk.")
+	c.say("Only for a verified assignment after preparation, choose one command to clear hold. Use 1 or 2 for N after checking the disk.")
 	c.say("  Boot an installed OS with ec2-install-boot workflow boot %s --disk N", id)
 	c.say("  Wipe and reinstall the selected disk with ec2-install-boot workflow deploy %s --disk N", id)
 	c.say("  Follow the existing S3 request with ec2-install-boot workflow resume %s", id)

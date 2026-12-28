@@ -74,6 +74,11 @@ func (c *call) executeWorkflowPlan(ctx context.Context, m machine, plan workflow
 	if why := c.blind(m); why != "" {
 		return zero, errors.New(why)
 	}
+	if !plan.Repair {
+		if why := workflowMembershipProblem(m); why != "" {
+			return zero, fmt.Errorf("%s: %s", m.id, why)
+		}
+	}
 	// Repair skips the settings snapshot. Read only hold before checking reboot permission.
 	if plan.Repair && m.files == nil {
 		old, err := c.readHold(ctx, m.id)
@@ -91,6 +96,9 @@ func (c *call) executeWorkflowPlan(ctx context.Context, m machine, plan workflow
 		when, err = c.writeWorkflowHoldVerify(ctx, m)
 	} else {
 		if len(prep.writes) != 0 {
+			if _, err := c.recheckAssignment(ctx, m); err != nil {
+				return zero, err
+			}
 			if err := c.verifyHold(ctx, m.id, m.holdVersion); err != nil {
 				return zero, err
 			}

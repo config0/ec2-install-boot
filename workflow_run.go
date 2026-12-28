@@ -35,6 +35,11 @@ func (c *call) planWorkflowAction(ctx context.Context, action string, m machine)
 	if why := workflowMustBeRunning(m); why != "" {
 		return workflowPlan{Refusal: why}, prep, preview, nil
 	}
+	if action != "repair" {
+		if why := workflowMembershipProblem(m); why != "" {
+			return workflowPlan{Refusal: why}, prep, preview, nil
+		}
+	}
 	switch action {
 	case "setup", "deploy":
 		mask := attachedOSInstallMask(m.instance)
