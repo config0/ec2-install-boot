@@ -13,6 +13,12 @@ an installed OS.
 > You can leave the bucket in an inconsistent state or trigger an unexpected boot or disk wipe.
 > Run `ec2-install-boot check` before removing `hold` or rebooting.
 
+## Laptop quick start
+
+With Docker running, [install and test the CLI](#install-from-docker-hub) or give your agent
+[the laptop setup prompt](AGENT_PROMPT.md). Both use the published Docker Hub image.
+You need no checkout, build tools or AWS account for the local checks.
+
 ## Deploy and roll back
 
 Before deploying a new OCI image pair across a fleet, use the Go utility to install and boot the pair on a
@@ -916,27 +922,77 @@ A company that wants rules per machine writes its own API on S3, as "Use your ow
 
 ## The CLI
 
-Use the CLI from the same revision as the boot volume. On Linux, with Git, `just`, `task` and
-Docker available, run `just install` from the checkout. It runs `task ui-bin` to build the CLI
-with the UI and installs it as `~/.local/bin/ec2-install-boot`. To choose another directory,
-run `just install /tmp/dir`.
+### Install from Docker Hub
 
+Run the following block in a terminal on Linux or Apple silicon macOS. Docker downloads one
+Linux image containing all three programs. Docker creates a stopped container and copies out
+the program for your laptop. The CLI prints its build commit and help locally before installation.
+The commands leave any existing copy in place.
+
+```sh
+sh <<'INSTALL'
+set -eu
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64)  src=/ec2-install-boot ;;
+  Linux/aarch64) src=/ec2-install-boot-linux-arm64 ;;
+  Darwin/arm64)  src=/ec2-install-boot-darwin-arm64 ;;
+  *) echo "Unsupported OS or CPU" >&2; exit 1 ;;
+esac
+
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+tmp=$(mktemp -d "$bin/.eib.XXXXXXXX")
+cleanup() {
+  rm -rf "$tmp"
+  if [ -n "${id:-}" ]; then docker rm "$id" >/dev/null; fi
+}
+id=
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+docker pull --platform linux/amd64 docker.io/config0/ec2-install-boot:cli
+id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli)
+cli="$tmp/ec2-install-boot"
+docker cp "$id:$src" "$cli"
+chmod 755 "$cli"
+"$cli" version
+"$cli" --help
+ln "$cli" "$bin/"
+INSTALL
+```
+
+After a successful install, run `export PATH="$HOME/.local/bin:$PATH"` in your shell.
+Add the same line to your shell profile for future terminals. Check the selected copy with
+`command -v ec2-install-boot`.
+
+### Use the CLI with AWS
+
+The local checks end above. Before connecting to AWS, match the CLI revision to the boot volume.
+The `cli` tag moves. For a specific AMI, use its `<commit>-cli` tag in both Docker commands.
+
+Substitute your configured AWS profile, region and bucket. The first command after the exports
+lists instances. The second starts [the UI](#the-ui) with the same AWS permissions.
+
+```sh
+export AWS_PROFILE=my-profile AWS_REGION=eu-west-1
+export EC2_INSTALL_BOOT_BUCKET=my-bucket
+ec2-install-boot instance list
+ec2-install-boot ui
+```
+
+Open <http://127.0.0.1:8484/> on the laptop. Press Ctrl+C in the terminal to stop the UI.
+
+### Other ways to run the CLI
+
+On Linux, `just install` **builds from source** in a checkout with Git, `just`, `task` and Docker.
+It runs `task ui-bin` and installs the CLI with the UI as `~/.local/bin/ec2-install-boot`.
+To choose another directory, run `just install /tmp/dir`.
 If you already ran `task build`, you can use `out/ec2-install-boot` directly.
-After release, you can extract the static program from its image.
 
-```
-id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli) && docker cp "$id":/ec2-install-boot . && docker rm "$id"
-```
-
-or, with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane) in place of Docker:
+On Linux x86_64 you can also extract the CLI with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane) in place of Docker:
 
 ```
 crane export docker.io/config0/ec2-install-boot:cli - | tar -xf - ec2-install-boot
 ```
-
-That file is for linux/amd64, the only one that the GitHub Action runs. The image also has
-`/ec2-install-boot-linux-arm64` and `/ec2-install-boot-darwin-arm64`. The tag `cli` moves. Automation uses `<commit>-cli`,
-with the commit of the AMI.
 
 The image also runs by itself. It sees no files of yours, so an AWS profile and `script set` need the program above:
 
