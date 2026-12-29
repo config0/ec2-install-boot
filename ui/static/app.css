@@ -209,8 +209,9 @@ input::file-selector-button { font: 600 13px var(--sans); color: var(--ink); bac
 .image summary:hover { color: var(--ink); }
 .image summary .i { width: 12px; height: 12px; }
 .image[open] .i { transform: rotate(90deg); }
-/* Keep the tag in view when the image name does not fit. */
-.image .mono { direction: rtl; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.image .mono { text-wrap: balance; }
+/* Limit the digest preview. Expanding the image shows the full reference. */
+.image [title*="@"] .mono { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .image[open] .mono { display: none; }
 .image[open] summary::after { content: "Full image"; }
 
