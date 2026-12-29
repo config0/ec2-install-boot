@@ -168,7 +168,7 @@ function diskCell(m) {
     h('span', { class: 'soft' }, `Disk ${n} · `), def ? link('#/definitions/' + def, def) : faint('no def'),
     detached && h('span', { class: 'soft' }, ' · detached'),
     img && img !== 'unknown' ? h('details', { class: 'image' },
-      h('summary', { title: img }, icon('right'), h('span', { class: 'mono' }, h('bdi', { dir: 'ltr' }, img.split('/').at(-1)))),
+      h('summary', { title: img }, icon('right'), h('span', { class: 'mono' }, h('bdi', { dir: 'ltr' }, shortImage(img)))),
       code(img)) : h('span', { class: 'sub' }, installedImageLabel(img)));
   const rows = [line(1, m.DISK1_DEFINITION, m.DISK1, false)];
   if (disk2OnPage(m)) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2, !disk2PhysicallyAttached(m)));

@@ -188,7 +188,7 @@ input::file-selector-button { font: 600 13px var(--sans); color: var(--ink); bac
 /* Keep the error text on the same row as the machine, with room for full paths. */
 #fleet { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: var(--surface); box-shadow: var(--lift); }
 #fleet :is(thead, tbody) { display: block; }
-#fleet tr { display: grid; grid-template-columns: 18px minmax(144px, 1fr) minmax(180px, 1.2fr) minmax(166px, 1.1fr) minmax(120px, .8fr) minmax(0, 2fr) 56px; align-items: center; gap: 8px 16px; padding: 10px 16px; }
+#fleet tr { display: grid; grid-template-columns: 18px minmax(144px, 1fr) minmax(180px, 1.2fr) minmax(166px, 1.1fr) minmax(120px, .8fr) minmax(0, 2.3fr) 56px; align-items: center; gap: 8px 12px; padding: 10px 16px; }
 #fleet tr + tr { border-top: 1px solid var(--line); }
 #fleet th, #fleet td { width: auto; min-width: 0; padding: 0; border: none; }
 #fleet thead tr { background: var(--raise); border-bottom: 1px solid var(--line); border-radius: var(--surface) var(--surface) 0 0; font-size: 12px; }
@@ -219,6 +219,7 @@ input::file-selector-button { font: 600 13px var(--sans); color: var(--ink); bac
 /* S3 map. Solid lines lead to role prefixes. Dashed lines connect memberships. */
 .s3-map {
   --arm: 32px; --bend: 16px; --membership: 2px dashed var(--link);
+  --role-join: 48px; --machine-join: 25px;
   padding: 18px; border: 1px solid var(--line); border-radius: var(--surface);
   background: radial-gradient(color-mix(in srgb, var(--edge) 30%, transparent) .9px, transparent 1px) 0 0 / 20px 20px var(--side);
 }
@@ -231,16 +232,18 @@ input::file-selector-button { font: 600 13px var(--sans); color: var(--ink); bac
 .legend span:nth-child(2)::before { border-top: var(--membership); }
 .branches, .members { list-style: none; }
 .branches { margin-left: 25px; }
-.branch { --join: 50%; display: grid; grid-template-columns: minmax(202px, 24%) minmax(0, 1fr); align-items: center; gap: calc(2 * var(--arm)); position: relative; padding: 10px 0 10px var(--arm); }
+.branch { --join: calc(10px + var(--role-join)); display: grid; grid-template-columns: minmax(202px, 24%) minmax(0, 1fr); align-items: start; gap: calc(2 * var(--arm)); position: relative; padding: 10px 0 10px var(--arm); }
 .branch::before, .branch::after, .group::before, .group::after, .members > li::before, .members > li::after, .map-machine::before { content: ""; position: absolute; pointer-events: none; box-sizing: border-box; }
-/* Bend away from the bucket trunk at the centre of each group. */
+/* The lines include the list item padding. The dots sit on the cards' borders. */
 .branch::before { left: 0; top: 0; bottom: 0; border-left: 2px solid var(--branch); }
 .branch:last-child::before { height: calc(var(--join) - var(--bend) + 2px); }
 .branch::after { left: 0; top: calc(var(--join) - var(--bend) + 1px); width: var(--arm); height: var(--bend); border: solid var(--branch); border-width: 0 0 2px 2px; border-bottom-left-radius: var(--bend); }
 .branch.logical::after { border-style: dashed; border-color: var(--link); }
 .group, .map-machine { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: var(--surface); box-shadow: var(--lift); }
 .group { padding: 14px; text-align: left; cursor: pointer; background: var(--raise); border-color: color-mix(in srgb, var(--link) 65%, var(--line)); }
-.group::before, .map-machine::before { left: -5px; top: calc(50% - 4px); width: 8px; height: 8px; border-radius: 50%; background: var(--link); }
+.group::before, .map-machine::before { left: -5px; width: 8px; height: 8px; border-radius: 50%; background: var(--link); }
+.group::before { top: calc(var(--role-join) - 5px); }
+.map-machine::before { top: calc(var(--machine-join) - 5px); }
 .branch:not(.logical) .group::before { background: var(--branch); }
 .group:hover { background: var(--pick); }
 .group:hover, .map-machine:is(:hover, :focus-within, :has(.paths[open])) { border-color: var(--link); }
@@ -250,10 +253,10 @@ input::file-selector-button { font: 600 13px var(--sans); color: var(--ink); bac
 .group-head .num { color: var(--ink); background: var(--panel); }
 .group code { display: block; margin-block: 9px 12px; font-size: 13px; font-weight: 600; }
 .group .bar { margin: 0; height: 5px; background: transparent; }
-.group[aria-expanded=true]::after { top: calc(50% - 1px); left: 100%; width: calc(var(--arm) + 2px); border-top: var(--membership); }
+.group[aria-expanded=true]::after { top: calc(var(--role-join) - 2px); left: 100%; width: calc(var(--arm) + 2px); border-top: var(--membership); }
 .group[aria-expanded=false] .i:last-child { transform: rotate(-90deg); }
 /* Each member draws its part of the dashed line, even when Paths grows taller. */
-.members > li { --join: 50%; position: relative; padding: 5px 0; }
+.members > li { --join: calc(5px + var(--machine-join)); position: relative; padding: 5px 0; }
 .members > li::before, .members > li::after { left: calc(-1 * var(--arm)); width: var(--arm); }
 .members > li::before { top: 0; bottom: 0; border-left: var(--membership); }
 .members > li::after { top: calc(var(--join) - 1px); border-top: var(--membership); }
@@ -262,6 +265,7 @@ input::file-selector-button { font: 600 13px var(--sans); color: var(--ink); bac
 @media (width > 860px) {
   .members > li:first-child::before { top: calc(var(--join) - 1px); border-top: var(--membership); border-top-left-radius: var(--bend); }
   .members > li:first-child::after { display: none; }
+  .members > li:only-child { margin-top: calc(var(--role-join) - var(--join)); }
   .members > li:only-child::before { border-width: 2px 0 0; border-radius: 0; }
 }
 .map-machine { display: grid; grid-template-columns: minmax(0, 1fr) 242px; align-items: center; gap: 0 16px; padding: 10px 16px; }
@@ -428,19 +432,18 @@ dialog[open] + .toasts { visibility: hidden; }
   #fleet td[data-l="Hold / install"] { align-self: start; }
   #fleet td[data-l="Disks"]::before { display: none; }
   #fleet td[data-l="Disks"] { padding-top: 8px; border-top: 1px solid var(--line); }
-  .s3-map { --arm: 18px; --bend: 11px; padding: 12px; }
+  .s3-map { --arm: 18px; --bend: 11px; --role-join: 28px; --machine-join: 27px; padding: 12px; }
   .legend { gap: 4px 12px; }
   .map-head { flex-direction: column-reverse; align-items: flex-start; gap: 14px; }
   .branches { margin-left: 14px; }
-  .branch { --join: 44px; display: block; padding-block: 16px 0; }
+  .branch { --join: calc(16px + var(--role-join)); display: block; padding-block: 16px 0; }
   .group { width: 100%; padding: 10px 12px; }
-  .group::before { top: 23px; }
   .group code { margin-block: 5px 8px; }
   .group[aria-expanded=true]::after { display: none; }
   .members { margin-left: 30px; }
-  .members > li { --join: calc(50% + 5px); padding-block: 10px 0; }
+  .members > li { --join: calc(10px + var(--machine-join)); padding-block: 10px 0; }
   .map-machine { display: block; padding: 12px; }
-  .map-machine .title { padding-right: 64px; gap: 6px 10px; }
+  .map-machine .title { padding-right: 64px; gap: 6px; }
   .map-machine .prefix { margin: 6px 0; }
   .map-machine .boot { margin: 0; }
   .map-machine .boot .sub { display: inline-block; margin: 0 0 0 8px; }
@@ -479,9 +482,9 @@ dialog[open] + .toasts { visibility: hidden; }
   dialog form { padding: 16px; }
 }
 @media (max-width: 530px) {
-  .tbl .glyph { display: none; }
-  .tbl .pill { padding: 2px 8px; gap: 6px; }
-  .tbl .pill::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: currentColor; }
+  :is(.tbl, .s3-map) .glyph { display: none; }
+  :is(.tbl, .s3-map) .pill { padding: 2px 8px; gap: 6px; }
+  :is(.tbl, .s3-map) .pill::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: currentColor; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 
