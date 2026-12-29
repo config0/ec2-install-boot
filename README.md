@@ -916,8 +916,13 @@ A company that wants rules per machine writes its own API on S3, as "Use your ow
 
 ## The CLI
 
-Use the CLI from the same revision as the boot volume. For an unpublished build, run
-`task build` and use `out/ec2-install-boot`. After release, you can extract the static program from its image.
+Use the CLI from the same revision as the boot volume. On Linux, with Git, `just`, `task` and
+Docker available, run `just install` from the checkout. It runs `task ui-bin` to build the CLI
+with the UI and installs it as `~/.local/bin/ec2-install-boot`. To choose another directory,
+run `just install /tmp/dir`.
+
+If you already ran `task build`, you can use `out/ec2-install-boot` directly.
+After release, you can extract the static program from its image.
 
 ```
 id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli) && docker cp "$id":/ec2-install-boot . && docker rm "$id"
