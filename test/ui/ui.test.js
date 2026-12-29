@@ -99,7 +99,55 @@ async function waitForServer() {
     console.log('ok:', what);
   };
 
+  // A failed save or refresh must never trigger a second write.
+  async function saveOutcomes(path, readPath, field, button) {
+    const save = page.getByRole('button', { name: button });
+    const input = page.locator(field);
+    await input.fill('keep my edit');
+    let writes = 0;
+    const target = BASE + 'api/' + path;
+    const read = BASE + 'api/' + readPath;
+    await page.route(read, route => route.fulfill({ status: 502, json: { error: 'read failed' } }));
+    await page.route(target, route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      writes++;
+      if (writes === 1 && path === 'instances') return route.fulfill({ status: 412, json: { error: 'the change is already written, but disk settings changed' } });
+      if (writes === 1) return route.fulfill({ status: 409, json: { error: 'write refused' } });
+      if (writes === 2) return route.fulfill({ status: 200, body: '{' });
+      if (writes === 3) return route.fulfill({ status: 502, json: { error: 'the change is already written, but the fleet could not be read back', output: 'file saved' } });
+      return route.fulfill({ json: { output: 'Next boot: the memory OS stays' } });
+    });
+    const conflict = path === 'instances' ? 'already written' : 'write refused';
+    for (const message of [conflict, 'Save outcome unknown', 'fleet could not be read back', 'Saved, but']) {
+      await save.click();
+      const notice = page.locator('main .note', { hasText: message });
+      await notice.waitFor({ timeout: 5000 });
+      if (message === 'already written') same(await page.getByText('Nothing was written', { exact: false }).count(), 0, 'no contradictory save message');
+      if (message === 'fleet could not be read back') {
+        same(await notice.getByText('file saved').count(), 1, button + ' keeps the write result');
+        if (!await notice.getByRole('button', { name: 'Load it again' }).isVisible()) problems.push(button + ' offers no reload after a failed fleet check');
+      }
+      if (message === 'Saved, but' && path === 'instances') {
+        if (!(await notice.innerText()).includes('Next boot:')) problems.push('failed refresh hides the next boot');
+        if (!await page.locator('.toast', { hasText: 'Next boot:' }).isVisible()) problems.push('disk save waited for refresh to show the result');
+      }
+      same(await input.inputValue(), 'keep my edit', button + ' keeps edits');
+      same(await save.isEnabled(), true, button + ' unlocks');
+    }
+    same(writes, 4, button + ' never retries');
+    await page.unroute(target);
+    if (read !== target) await page.unroute(read);
+  }
+
   try {
+    await open('#/definitions/web', 'web');
+    await saveOutcomes('definitions/web', 'definitions/web', '#f-KERNEL_OPTIONS', 'Save the definition');
+    await open('#/scripts/10-hostname.sh', '10-hostname.sh');
+    await saveOutcomes('scripts/10-hostname.sh', 'scripts/10-hostname.sh', '#script-body', 'Save the script');
+    await open('#/machines/' + WEB1, 'web-01');
+    await page.locator('#s-own-1 summary').click();
+    await saveOutcomes('instances', 'instances/' + WEB1, '#own-1-KERNEL_OPTIONS', 'Save disk 1 settings');
+
     // Machines
     await open('#/machines', 'Machines');
     await page.locator('#rows tr').nth(6).waitFor();
@@ -186,12 +234,31 @@ async function waitForServer() {
     // A plain reboot asks first, names the machine, and reads again until OS 1 is back
     const showBeforeReboot = await instanceApi(WEB1);
     const sinceBeforeReboot = showBeforeReboot.STATUS_SINCE;
+    // The open tab predates a reboot through the CLI.
+    const rebootPath = '**/api/instances/' + WEB1;
+    await page.route(rebootPath, route => route.fulfill({ json: { ...showBeforeReboot, STATUS_SINCE: '2020-01-01T00:00:00Z' } }), { times: 1 });
+    await page.reload();
+    await statusLog().waitFor();
     const logAtReboot = await statusLog().innerText();
+    // EC2 can accept a reboot well before the next boot report appears.
+    let reads = 0, reading = false, overlap = false;
+    await page.route(rebootPath, async route => {
+      if (reading) overlap = true;
+      reading = true;
+      const n = ++reads;
+      if (n === 2) await new Promise(resolve => setTimeout(resolve, 3500));
+      if (n <= 3) await route.fulfill({ json: showBeforeReboot });
+      else await route.continue();
+      reading = false;
+    });
     await page.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.locator('li', { hasText: 'web-01' }).filter({ hasText: WEB1 }).waitFor();
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
     await page.locator('.note', { hasText: 'Reading again' }).waitFor();
     await settled('OS 1', 'reboot');
+    await page.unroute(rebootPath);
+    same(overlap, false, 'a slow status read never overlaps the next poll');
+    same(reads >= 6, true, 'waits for a new report and two stable reads');
     const showAfterReboot = await instanceApi(WEB1);
     same(await statusLog().innerText(), logAtReboot, 'status log unchanged across reboot');
     same(showAfterReboot.STATUS_SINCE !== sinceBeforeReboot, true, 'STATUS_SINCE changed after reboot');
@@ -386,6 +453,7 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
     await page.locator('#s-request tr', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor();
     same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install is still offered with install pending');
+    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'queued install does not wait for a reboot');
     const sinceBeforeRebootRefusal = (await instanceApi(WEB2)).STATUS_SINCE;
     await page.getByRole('button', { name: 'Reboot', exact: true }).click();
     await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
@@ -443,7 +511,7 @@ async function waitForServer() {
     await second.locator('.note.is-ok').waitFor();
     await page.locator('input[name=TRANSITION][value=switchroot]').check();
     await page.getByRole('button', { name: 'Save the definition' }).click();
-    await page.locator('.note.is-bad', { hasText: 'Somebody changed this definition' }).waitFor();
+    await page.locator('.note.is-bad', { hasText: 'somebody else changed definitions/web/definition.env' }).waitFor();
     await page.getByRole('button', { name: 'Load it again' }).click();
     await page.locator('.note.is-bad').waitFor({ state: 'detached' });
     await page.locator('#f-STAGE1_IMAGE').waitFor();
@@ -471,6 +539,7 @@ async function waitForServer() {
     same(await page.inputValue('#f-KERNEL_OPTIONS'), 'quiet', 'staging kernel options');
     await page.locator('#nav a[data-page=definitions] .num', { hasText: '4' }).waitFor();
     await page.getByRole('button', { name: 'Delete staging' }).click();
+    await dialog.getByText('definitions/staging/definition.env', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: 'Delete staging' }).click();
     await page.locator('main h1', { hasText: 'Definitions' }).waitFor();
     await page.locator('.card').nth(2).waitFor();

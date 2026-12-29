@@ -241,14 +241,25 @@ func TestRolePartialWrite(t *testing.T) {
 				c.yes = true
 				write = roleDelete
 			}
+			var marker string
 			w.Fail = func(call string) (int, string) {
 				if strings.HasPrefix(call, op+" teams/") && strings.HasSuffix(call, ".id") {
+					marker = strings.TrimPrefix(call, op+" ")
 					return http.StatusForbidden, "AccessDenied"
 				}
 				return 0, ""
 			}
-			if err := write(ctx, c); err == nil || !strings.Contains(err.Error(), roleFile(c.args[0])) || !strings.Contains(err.Error(), "AccessDenied") {
-				t.Fatalf("partial write: %v", err)
+			err := write(ctx, c)
+			for _, want := range []string{roleFile(c.args[0]), marker, "AccessDenied"} {
+				if err == nil || want == "" || !strings.Contains(err.Error(), want) {
+					t.Fatalf("partial write: missing %q in %v", want, err)
+				}
+			}
+			if op == "s3:PutObject" {
+				id := strings.TrimSuffix(strings.TrimPrefix(marker, "teams/"+c.args[0]+"/"), ".id")
+				if !strings.Contains(err.Error(), "with ID "+id) {
+					t.Fatalf("missing intended ID: %v", err)
+				}
 			}
 			if _, err := c.roleCatalog(ctx); err == nil {
 				t.Fatal("accepted incomplete role")

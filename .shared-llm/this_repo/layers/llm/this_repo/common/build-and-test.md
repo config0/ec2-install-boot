@@ -6,7 +6,7 @@ Everything runs through `task`, in Docker. No bare `go`, `gofmt` or `docker buil
 task unit                    Go tests, gofmt and vet, for the full build and the stage 1 build
 task fmt                     format the Go files
 task build                   kernel, initramfs, disk.raw and the CLI, into out/
-task qemu CASES="2a 4"       boot out/disk.raw through the stages, against a fake AWS. Needs /dev/kvm and a task build before it
+CASES="2a 4" task qemu       boot out/disk.raw through the stages, against a fake AWS. Needs /dev/kvm and a task build before it
 task test                    unit tests, CLI image, and all QEMU cases
 task ui-test                 click through the UI in a browser, against the demo
 task ui-demo                 the UI on 127.0.0.1:8484 with sample machines

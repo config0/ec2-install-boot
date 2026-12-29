@@ -103,8 +103,7 @@ type machine struct {
 	holdVersion     object   // from the initial listing for conditional operator writes
 	requestVersions []string // marker names, times and ETags from the same listing
 	answer
-	definition string // the shared definition for the selected disk, if known
-	status     status // instances/<id>/status when it is listed
+	status status // instances/<id>/status when it is listed
 }
 
 // A reported role can still have a missing claim or a broken marker.
@@ -172,11 +171,9 @@ func (a *account) machineOfDisk(ctx context.Context, id string, i instance, know
 	if _, ok := files[ownName]; !ok {
 		a.objects[own] = object{} // the listing says so already
 	}
-	d, err := a.definitionOnDisk(ctx, m, disk)
-	if err != nil {
+	if _, err := a.definitionOnDisk(ctx, m, disk); err != nil {
 		return m, err
 	}
-	m.definition = d.name
 	m.answer, err = a.lookupKeys(ctx, own, role)
 	return m, err
 }

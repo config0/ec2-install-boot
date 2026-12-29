@@ -7,7 +7,7 @@ the disks to see what the machine did.
 
 ```
 task build                       after every change to Go, rootfs/, stage0/ or the memory OS
-task qemu CASES="2 4"            2 runs 2a, 2b and 2c. 2a runs only that one
+CASES="2 4" task qemu            2 runs 2a, 2b and 2c. 2a runs only that one
 JOBS=4 task qemu                 all cases, 4 machines at a time. Each takes 2 GB of RAM
 ```
 
@@ -22,7 +22,7 @@ JOBS=4 task qemu                 all cases, 4 machines at a time. Each takes 2 G
 A failed case prints the whole serial log, then the commands of the operator, then `FAIL: <case>: <why>`.
 
 1. Read the `FAIL` line, then the lines that begin with `ec2-install-boot:`. They say what each stage did, in order.
-2. Find which stage ran last: `BOOT_IMAGE=/stage0-vmlinuz` is the memory OS, `BOOT_IMAGE=/stage1-vmlinuz` is stage 1.
+2. Find which stage ran last: `BOOT_IMAGE=/stage0-vmlinuz` is the memory OS, stage 1 uses `BOOT_IMAGE=/disk1/stage1-vmlinuz` or `BOOT_IMAGE=/disk2/stage1-vmlinuz`.
 3. Decide whether the machine is wrong or only the log. Terminal codes and kernel messages can cut into a line of the serial port, and the test then misses a pattern
    although the machine is healthy. The lines after it show whether the OS came up.
 4. Compare `out/disk.raw` with your change. An old build is a common cause.
@@ -30,7 +30,7 @@ A failed case prints the whole serial log, then the commands of the operator, th
 ## Traps
 
 - **`kho=off` must stay on the kernel command line.** Without it the Ubuntu 26.04 AWS kernel reserves more than half of a 2 GB machine, and the memory OS does not boot.
-- **The test edits its copy of `grub.cfg`.** It puts the address of the fake AWS after `kho=off` and counts the `linux` lines that have it. A new `grub.cfg` needs a change there.
+- **The test edits its copy of `grub.cfg`.** It adds the fake AWS endpoints once after `kho=off` in `set common=`. It checks that all three kernel lines use `$common`.
 - **The memory OS comes from the published image.** `Dockerfile` builds from `docker.io/config0/ec2-memory-os`, tags `latest` and `pack`. To test an unpublished one, build it locally
   under these same names, and check that `out/disk.raw` has the new `grub.cfg`. Remove the local tags afterwards.
 - **Local images can disappear** when the computer cleans up unused ones. Build right before use.

@@ -137,7 +137,7 @@ prepare_os_format() {
 }
 
 install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage2_d>
-  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 data
+  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 data fs_type
   say "installing $image on $disk (disk $disk_n)"
   unpack "$image" "disk $disk_n ($disk)" "prepare_os_format $disk_n $disk $label" $root
   check_init "$image"
@@ -148,11 +148,17 @@ install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage
   # What an OCI image lacks. Docker leaves hosts and resolv.conf empty. An empty resolv.conf stops
   # systemd-resolved and NetworkManager from making their own. An empty machine-id is filled at boot.
   mkdir -p $root/{dev,etc,proc,run,sys,tmp}
-  grep -qsE "^[[:blank:]]*LABEL=$label[[:blank:]]+/[[:blank:]]" $root/etc/fstab || echo "LABEL=$label / ext4 defaults 0 1" >> $root/etc/fstab
+  # An image may end fstab with a comment and no newline.
+  grep -qsE "^[[:blank:]]*LABEL=$label[[:blank:]]+/[[:blank:]]" "$root/etc/fstab" ||
+    printf '\nLABEL=%s / ext4 defaults 0 1\n' "$label" >> "$root/etc/fstab"
   # A filesystem labelled PERSISTENT is mounted on /data. It is never formatted or changed here.
   if data=$(blkid -L PERSISTENT); then
-    grep -qs PERSISTENT $root/etc/fstab ||
-      echo "LABEL=PERSISTENT /data $(blkid -o value -s TYPE "$data") defaults,nofail 0 2" >> $root/etc/fstab
+    if ! grep -qE '^[[:blank:]]*LABEL=PERSISTENT[[:blank:]]+/data[[:blank:]]' "$root/etc/fstab"; then
+      if ! fs_type=$(blkid -o value -s TYPE "$data") || [ -z "$fs_type" ]; then
+        die "cannot read the filesystem type of PERSISTENT on $data for /data"
+      fi
+      printf '\nLABEL=PERSISTENT /data %s defaults,nofail 0 2\n' "$fs_type" >> "$root/etc/fstab"
+    fi
     mkdir -p $root/data
     say "the filesystem labelled PERSISTENT on $data will be mounted on /data"
   fi

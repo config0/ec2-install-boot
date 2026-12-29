@@ -40,7 +40,7 @@ In this repository:
 - `test/boot.sh`: the QEMU cases, against the fake AWS in `test/fake`.
 
 ## Rules for whoever builds this
-- Everything runs through `task`, see `task --list`. `task unit` runs the Go tests, `task qemu CASES="1 2a"` boots machines in QEMU against a fake AWS. No bare `go` or `docker build`.
+- Everything runs through `task`, see `task --list`. `task unit` runs the Go tests. `CASES="1 2a" task qemu` runs only cases 1 and 2a against a fake AWS. No bare `go` or `docker build`.
 - No call to a real AWS account, no new AMI, and no real EC2 machine without the owner. No image is pushed from a computer: the GitHub Action publishes them.
 - Build what is written here. When it does not work as written, stop and ask the owner. Do not change the design on the way.
 - GRUB gets no fallback and no counting of failed boots. That was decided.

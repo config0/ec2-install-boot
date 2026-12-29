@@ -29,6 +29,9 @@ Use Bash on Linux amd64 in the repository root with Git, Docker, [Task](https://
 
 Use a fresh [checkout of the installer release](https://github.com/config0/ec2-install-boot/tree/03547f879326a0c3e18daf83e8bf8bff21a1aea8) for the commands. Keep the guide open separately. The examples use the published [Ubuntu](https://github.com/config0/ec2-boot-image-ubuntu/actions/runs/52221351626) and [Rocky](https://github.com/config0/ec2-boot-image-rocky/actions/runs/52221355512) pairs.
 
+For a release check, substitute the exact candidate stage 1 and stage 2 images in the definitions below.
+Record both immutable image references. Test each pair together, including the hold check from its own stage 1.
+
 Export the builder's temporary `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` through your credential manager. Task passes those variables and `AWS_DEFAULT_REGION` into Docker. A profile alone will not reach Packer.
 
 ```bash
@@ -212,7 +215,12 @@ Skip the entire section without a verified blank disk 2. Confirm Ubuntu still ru
 aws ssm start-session --target "$id"
 ```
 
-Require fresh `starts` on disk2, in sync, Rocky 9 and root on DISK2. DISK1 must retain its UUID. The Ubuntu proof must be absent from Rocky's /var/tmp. If using shared data, verify the mount and original value with `cat /data/eib-proof`, then append with `echo rocky | sudo tee -a /data/eib-proof`. Exit and boot the intact Ubuntu disk.
+Require fresh `starts` on disk2, in sync, Rocky 9 and root on DISK2. DISK1 must retain its UUID. The Ubuntu proof must be absent from Rocky's /var/tmp. If using shared data, verify the mount and original value with `cat /data/eib-proof`, then append with `echo rocky | sudo tee -a /data/eib-proof`.
+
+For a release check, create a proof file on Rocky with `date -u | sudo tee /var/tmp/eib-rocky-proof` and record its value.
+Exit the guest session and run the [repair and resume check](#repair-resume-and-inspect-the-ui) from disk 2 before rollback.
+
+Exit any open guest session and boot the intact Ubuntu disk.
 
 ```bash
 "$eib" workflow boot "$id" --disk 1
@@ -224,7 +232,8 @@ Repeat the Ubuntu checks. Require the original UUID and `cat /var/tmp/eib-ubuntu
 
 ## Repair, resume and inspect the UI
 
-Start with disk 1 running and no pending installs.
+Start with disk 1 running and no pending installs. When testing disk 2 before rollback, use disk 2 and Rocky for the same checks through resume.
+Record the EBS IDs, labels and filesystem UUIDs of all attached OS volumes and the proof value on the running OS.
 
 ```bash
 "$eib" workflow repair "$id"
@@ -232,7 +241,10 @@ Start with disk 1 running and no pending installs.
 aws ssm start-session --target "$id"
 ```
 
-Require hold and fresh `stays` on disk0. Verify the memory OS has a RAM root and no mounted OS volumes. Exit. Confirm the underlying request still selects disk 1 with no install or nextboot before clearing hold.
+Require hold and fresh `stays` on disk0. Verify the memory OS has a RAM root and no mounted OS volumes.
+Run `lsblk -o NAME,SERIAL,LABEL,UUID,MOUNTPOINTS` and require unchanged IDs, labels and UUIDs on every OS volume.
+Held status copies earlier image names and cannot prove the volumes are unchanged.
+Exit. Confirm the underlying request still selects the original disk with no install or nextboot before clearing hold.
 
 ```bash
 "$eib" workflow resume "$id"
@@ -240,7 +252,9 @@ Require hold and fresh `stays` on disk0. Verify the memory OS has a RAM root and
 aws ssm start-session --target "$id"
 ```
 
-Require hold gone and repeat the Ubuntu and proof checks. Exit. Run the experimental UI locally with the operator identity. Keep the unauthenticated server on loopback.
+Require hold gone and repeat the OS and proof checks. Exit. For disk 2, return to rollback here.
+
+Run the experimental UI locally with the operator identity. Keep the unauthenticated server on loopback.
 
 ```bash
 "$eib" ui --bucket "$bucket"

@@ -35,6 +35,7 @@ type workflowPlan struct {
 	ConfirmReasons   []string
 	Messages         []string
 	Refusal          string
+	validationErr    error
 }
 
 // workflowRequestValidator runs section 2 checks on the machine after the planned request.
@@ -145,7 +146,7 @@ func setupWipeConfirmReasons(m machine, mask int) []string {
 func planReplacement(ctx context.Context, m machine, req operatorRequest, goal int, validate workflowRequestValidator) workflowPlan {
 	state, errs, warns, err := validate(ctx, previewOperatorRequest(m, req))
 	if err != nil {
-		return workflowPlan{Refusal: err.Error()}
+		return workflowPlan{Refusal: err.Error(), validationErr: err}
 	}
 	plan := workflowPlan{Request: req, ExpectedGoalDisk: goal, Messages: warns}
 	if state == 0 || len(errs) > 0 {
@@ -297,7 +298,7 @@ func planWorkflowResume(ctx context.Context, m machine, yes bool, validate workf
 	preview := afterClearHold(m, true)
 	state, errs, warns, err := validate(ctx, preview)
 	if err != nil {
-		return workflowPlan{Refusal: err.Error()}
+		return workflowPlan{Refusal: err.Error(), validationErr: err}
 	}
 	plan := workflowPlan{Messages: warns}
 	if state == 0 || len(errs) > 0 {
