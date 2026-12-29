@@ -647,6 +647,13 @@ The pictures show made-up machines of `task ui-demo`.
 The list shows every machine with its stage, definitions and images on each OS disk, running boot, requested boot, sync
 and pending request files. Rows that need you come first.
 
+Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
+links to its machines through membership. Each machine's files live under `instances/<instance id>/`.
+Expand **Paths** to see the membership key, pending requests and definition references reported by the Go utility.
+Select a machine name to open it. Switching views keeps your filters and clears any bulk selection.
+
+![S3 map grouping the demo machines by role](docs/images/s3-map.png)
+
 **Status on the list and on one machine.** Running boot comes from `BOOT=` in the newest status. Requested boot comes
 from the request files. Sync is `in sync` when they match and nothing newer is waiting, else `needs a reboot`. The lamp
 and row labels use only S3 and the status file. They do not use SSM. The page treats an OS as up only when status is
