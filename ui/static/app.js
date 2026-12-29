@@ -156,34 +156,46 @@ const osUp = m => m.STATUS === 'starts' && (m.CURRENT_BOOT === 'disk1' || m.CURR
 const pendingRequest = m => !!(m.HOLD || m.DISK1_INSTALL || m.DISK2_INSTALL || m.SYNC === 'needs a reboot');
 
 function bootSummary(m) {
-  const cur = !m.CURRENT_BOOT || m.CURRENT_BOOT === 'unknown' ? faint('unknown') : h('span', { class: 'mono' }, diskBootName(m.CURRENT_BOOT));
-  const req = h('span', { class: 'mono' }, diskBootName(m.REQUESTED_BOOT || 'disk0'));
-  return h('div', {}, cur, ' → ', req, m.SYNC ? h('span', { class: 'sub' }, ' · ', m.SYNC) : null);
+  return h('div', { class: 'boot' },
+    h('span', { class: 'sr' }, 'Running boot '), diskBootName(m.CURRENT_BOOT),
+    h('span', { class: 'faint', 'aria-hidden': 'true' }, ' → '),
+    h('span', { class: 'sr' }, 'Requested boot '), diskBootName(m.REQUESTED_BOOT || 'disk0'),
+    h('span', { class: 'sub' + (m.SYNC === 'needs a reboot' ? ' reboot' : '') }, m.SYNC || 'Sync unknown'));
 }
 
 function diskCell(m) {
-  const line = (n, def, img, detached) => h('div', { class: 'sub' }, `disk ${n}: `,
-    def ? link('#/definitions/' + def, def) : faint('no def'), ' · ',
-    installedImageLabel(img),
-    detached ? h('span', { class: 'soft' }, ' · detached') : null);
+  const line = (n, def, img, detached) => h('div', { class: 'disk' },
+    h('span', { class: 'soft' }, `Disk ${n} · `), def ? link('#/definitions/' + def, def) : faint('no def'),
+    detached && h('span', { class: 'soft' }, ' · detached'),
+    img && img !== 'unknown' ? h('details', { class: 'image' },
+      h('summary', { title: img }, icon('right'), h('span', { class: 'mono' }, h('bdi', { dir: 'ltr' }, img.split('/').at(-1)))),
+      code(img)) : h('span', { class: 'sub' }, installedImageLabel(img)));
   const rows = [line(1, m.DISK1_DEFINITION, m.DISK1, false)];
   if (disk2OnPage(m)) rows.push(line(2, m.DISK2_DEFINITION, m.DISK2, !disk2PhysicallyAttached(m)));
-  return h('div', {}, ...rows);
+  return rows;
+}
+
+// Requested boot is a target. In particular, disk0 does not prove a boot/disk0 key exists.
+function requestFiles(m) {
+  const files = [];
+  if (m.HOLD) files.push('hold');
+  if (m.DISK1_INSTALL) files.push('disk1/install');
+  if (m.DISK2_INSTALL) files.push('disk2/install');
+  if (m.NEXTBOOT) files.push(m.NEXTBOOT + '/nextboot');
+  return files;
 }
 
 function requestPills(m) {
-  const tags = [];
-  if (m.HOLD) tags.push(h('span', { class: 'tag file' }, 'hold'));
-  if (m.DISK1_INSTALL) tags.push(h('span', { class: 'tag file' }, 'disk1 install'));
-  if (m.DISK2_INSTALL) tags.push(h('span', { class: 'tag file' }, 'disk2 install'));
-  if (m.NEXTBOOT) tags.push(h('span', { class: 'tag' }, 'nextboot ' + diskBootName(m.NEXTBOOT)));
-  return tags.length ? tags : faint('none');
+  return requestFiles(m).map(file => h('span', { class: 'tag file' }, file));
 }
 
 function issueLines(m) {
-  const kids = errorsOf(m).map(p => h('span', { class: 'sub lines' }, p));
-  for (const w of warningsOf(m)) kids.push(h('span', { class: 'sub lines soft' }, w));
-  return kids.length ? kids : faint('none');
+  const problems = errorsOf(m).map(p => h('div', { class: 'problem lines error' }, icon('error'), p));
+  for (const w of warningsOf(m)) problems.push(h('div', { class: 'problem lines' }, icon('warn'), w));
+  if (!problems.length && stateOf(m).group === 'needs' && m.STATUS === 'stays' && !m.HOLD) {
+    problems.push(h('div', { class: 'problem' }, icon('info'), 'Hold is not set. Open the machine to read the status log.'));
+  }
+  return problems;
 }
 
 // EC2 shows a terminated instance for about an hour and then forgets it. Only confirmed termination permits Forget.
@@ -232,16 +244,19 @@ function pill(m) {
 }
 
 const claimed = m => m.USED == null ? 'Unknown' : m.USED ? 'Yes' : 'No';
-const membership = m => m.MEMBERSHIP && m.MEMBERSHIP !== 'unregistered'
-  ? m.MEMBERSHIP : m.USED == null ? 'Unknown' : 'Unregistered';
+const marker = m => m.MEMBERSHIP && m.MEMBERSHIP !== 'unregistered' ? m.MEMBERSHIP : '';
+const membership = m => marker(m) || (m.USED == null ? 'Unknown' : 'Unregistered');
 const label = m => m.NAME || m.INSTANCE_ID;
-const filePills = m => requestPills(m);
+function filePills(m) {
+  const tags = requestPills(m);
+  return tags.length ? tags : faint('none');
+}
 
 function bar(rows) {
   const count = {};
   for (const m of rows) count[stateOf(m).group] = (count[stateOf(m).group] || 0) + 1;
   const parts = Object.keys(GROUPS).filter(g => count[g]);
-  return h('div', { class: 'bar', role: 'img', 'aria-label': parts.map(g => count[g] + ' ' + GROUPS[g].toLowerCase()).join(', ') || 'No machines' },
+  return h('span', { class: 'bar', role: 'img', 'aria-label': parts.map(g => count[g] + ' ' + GROUPS[g].toLowerCase()).join(', ') || 'No machines' },
     parts.map(g => h('span', { class: g, style: 'flex:' + count[g], title: count[g] + ' ' + GROUPS[g].toLowerCase() })));
 }
 
@@ -434,6 +449,7 @@ async function confirmThen(title, parts, ok, call) {
 }
 
 /* ---------- the shell ---------- */
+const bucketInfo = api('GET', 'bucket').catch(e => { toast(e.message); return null; });
 const counts = {};
 const countSeq = {};
 let lastRead = '';
@@ -508,6 +524,71 @@ function sectionMenu(items) {
 /* ---------- Machines ---------- */
 const GROUP_ORDER = ['needs', 'moving', 'parked', 'up', 'off'];
 
+// Both roles and instances have prefixes at the root of the bucket. The branch
+// between them shows a membership reported by Go, not a nested S3 path.
+const rolePrefix = m => m.ROLE_ID && m.ROLE ? 'teams/' + m.ROLE + '/' : '';
+const definitionPrefix = name => 'definitions/' + name + '/';
+
+function machinePaths(m) {
+  const prefix = 'instances/' + m.INSTANCE_ID + '/';
+  return {
+    prefix,
+    membership: marker(m) ? prefix + marker(m) : '',
+    claim: m.USED ? 'used/' + m.INSTANCE_ID : '',
+    prepare: m.PREPARING ? prefix + 'prepare' : '',
+    requests: requestFiles(m).map(file => prefix + file),
+  };
+}
+
+function mapMachine(m) {
+  const paths = machinePaths(m);
+  const path = (name, value) => [h('dt', {}, name), h('dd', {}, value)];
+  const defs = definitionsOf(m);
+  return h('li', {}, h('div', { class: 'map-machine' },
+    h('div', {},
+      h('div', { class: 'title' }, link('#/machines/' + m.INSTANCE_ID, [icon('machines'), label(m)], 'name'), pill(m)),
+      h('div', { class: 'prefix' }, code(paths.prefix), requestPills(m), m.PREPARING && h('span', { class: 'tag' }, 'Preparing'))),
+    bootSummary(m),
+    h('details', { class: 'paths' },
+      h('summary', {}, 'Paths', h('span', { class: 'sr' }, ' for ' + label(m)), icon('down')),
+      h('dl', {},
+        path('Membership', paths.membership ? code(paths.membership) : 'No single marker reported'),
+        path('Claim', paths.claim ? code(paths.claim) : claimed(m)),
+        paths.prepare && path('Preparation', code(paths.prepare)),
+        paths.requests.map(file => path('Request', code(file))),
+        defs.length ? path('Definition references', defs.map(d => link('#/definitions/' + d, code(definitionPrefix(d))))) : null)),
+    issueLines(m)));
+}
+
+function s3Map(rows) {
+  const bucket = h('strong', {}, '…');
+  bucketInfo.then(b => { bucket.textContent = b ? 's3://' + b.name : 'Bucket unavailable'; });
+  const branches = new Map();
+  for (const m of rows) {
+    const key = marker(m);
+    if (!branches.has(key)) branches.set(key, []);
+    branches.get(key).push(m);
+  }
+  const branch = members => {
+    const first = members[0];
+    const role = rolePrefix(first);
+    const name = role || marker(first) || 'No single marker reported';
+    const list = h('ul', { class: 'members' }, members.map(mapMachine));
+    const toggle = h('button', { type: 'button', class: 'group', 'aria-expanded': 'true', onclick: () => {
+      list.hidden = !list.hidden;
+      toggle.setAttribute('aria-expanded', String(!list.hidden));
+    } },
+      h('span', { class: 'group-head' }, icon(role ? 'folder' : 'map'), role ? 'Role prefix' : 'Membership',
+        h('span', { class: 'num' }, members.length), icon('down')),
+      code(name), bar(members));
+    return h('li', { class: role ? 'branch' : 'branch logical' }, toggle, list);
+  };
+  return h('section', { class: 's3-map', 'aria-label': 'S3 map' },
+    h('div', { class: 'map-head' }, h('div', { class: 'root' }, icon('bucket'), bucket),
+      h('div', { class: 'legend' }, h('span', {}, 'S3 prefix'), h('span', {}, 'Membership link'), h('span', {}, 'Boot · now → requested'))),
+    h('ul', { class: 'branches' }, [...branches.values()].map(branch)));
+}
+
 async function machinesPage(_, params) {
   const rows = await api('GET', 'instances');
   setCount('machines', rows.length);
@@ -515,19 +596,38 @@ async function machinesPage(_, params) {
     const node = h('div', {}, h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines')), h('p', { class: 'none' }, 'No machines'));
     return { title: 'Machines', crumbs: [['Machines']], node };
   }
-  const view = { state: params.get('state') || '', q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1' };
+  const view = {
+    layout: params.get('view') === 'map' ? 'map' : 'list', state: params.get('state') || '',
+    q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1',
+  };
   const chosen = new Set();
   const defs = [...new Set(rows.flatMap(m => definitionsOf(m)))].sort();
   const sorted = [...rows].sort((a, b) => GROUP_ORDER.indexOf(stateOf(a).group) - GROUP_ORDER.indexOf(stateOf(b).group) || label(a).localeCompare(label(b)));
   const tools = h('div', { class: 'tools' });
+  const count = h('span', { class: 'end', id: 'count', role: 'status' });
   const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show machines by state' });
   const tbody = h('tbody', { id: 'rows' });
   const all = h('input', { type: 'checkbox', id: 'sel-all', 'aria-label': 'Select all machines shown' });
-  const needs = sorted.filter(m => stateOf(m).group === 'needs');
+  const results = h('div');
+  const table = h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines'),
+    h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, h('label', { class: 'box' }, all, h('span', {}, 'Select all'))),
+      ['Machine', 'State', 'Boot · now → requested', 'Hold / install', 'Disks'].map(t => h('th', { scope: 'col' }, t)), h('td'),
+      h('th', { class: 'sr', scope: 'col' }, 'Problems'))), tbody);
+  const layouts = h('div', { class: 'layouts', role: 'group', 'aria-label': 'Machines view' });
+  for (const [value, title] of [['list', 'List'], ['map', 'S3 map']]) {
+    layouts.append(h('button', { type: 'button', value, onclick: () => {
+      if (view.layout === value) return;
+      chosen.clear();
+      view.layout = value;
+      keep();
+      draw();
+    } }, icon(value), title));
+  }
 
   const shown = () => sorted.filter(m => {
     const s = stateOf(m);
-    const text = [label(m), m.INSTANCE_ID, m.MEMBERSHIP, m.ROLE, m.ROLE_ID, ...definitionsOf(m), s.label, m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
+    const text = [label(m), ...Object.values(machinePaths(m)).flat(), rolePrefix(m), m.ROLE_ID,
+      ...definitionsOf(m).map(definitionPrefix), s.label, m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
       m.DISK1, m.DISK2, m.NEXTBOOT, ...errorsOf(m), ...warningsOf(m)].join(' ').toLowerCase();
     return (!view.state || s.group === view.state) && (!view.def || definitionsOf(m).includes(view.def)) &&
       (!view.pending || pendingRequest(m)) && text.includes(view.q.toLowerCase().trim());
@@ -535,6 +635,7 @@ async function machinesPage(_, params) {
 
   const keep = () => {
     const p = new URLSearchParams();
+    if (view.layout === 'map') p.set('view', 'map');
     if (view.state) p.set('state', view.state);
     if (view.q) p.set('q', view.q);
     if (view.def) p.set('def', view.def);
@@ -543,7 +644,7 @@ async function machinesPage(_, params) {
   };
 
   const drawTools = () => {
-    const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find a machine by name, id, disk definition, image or state', placeholder: 'Find by name, id or disk definition', value: view.q,
+    const find = h('input', { id: 'q', type: 'search', 'aria-label': 'Find by name, ID, role, definition, image, state or S3 path', placeholder: 'Find by name, ID, role or S3 path', value: view.q,
       oninput: e => { view.q = e.target.value; keep(); draw(false); } });
     const def = h('select', { id: 'def', 'aria-label': 'Definition', onchange: e => { view.def = e.target.value; keep(); draw(false); } },
       h('option', { value: '' }, 'All definitions'), defs.map(d => h('option', { selected: d === view.def }, d)));
@@ -558,11 +659,11 @@ async function machinesPage(_, params) {
           h('button', { class: 'btn sm bare', type: 'button', onclick: () => { chosen.clear(); draw(); all.focus(); } }, 'Clear the selection')));
     } else {
       tools.replaceChildren(h('div', { class: 'find' }, icon('search'), find), h('label', {}, h('span', { class: 'sr' }, 'Definition'), def),
-        h('label', { class: 'box' }, pending, 'Only with a pending request'), h('span', { class: 'end', id: 'count' }));
+        h('label', { class: 'box' }, pending, 'Pending requests only'), count);
     }
   };
 
-  // draw fills the table. With full it also draws the tools again, which a keystroke in the find box must not do.
+  // draw fills the active view. With full it also draws the tools again, which a keystroke in the find box must not do.
   const draw = (full = true) => {
     const list = shown();
     // A machine that the filter hides is not chosen any more.
@@ -570,21 +671,27 @@ async function machinesPage(_, params) {
     hidden.forEach(id => chosen.delete(id));
     if (full || hidden.length) drawTools();
     for (const chip of chips.children) chip.setAttribute('aria-pressed', String(view.state === chip.value));
-    if ($('#count')) $('#count').textContent = list.length === rows.length ? '' : `${list.length} of ${rows.length} shown`;
+    for (const button of layouts.children) button.setAttribute('aria-pressed', String(view.layout === button.value));
+    count.textContent = list.length === rows.length ? plural(list.length, 'machine') : `${list.length} of ${rows.length} shown`;
+    if (view.layout === 'map') {
+      tbody.replaceChildren();
+      results.replaceChildren(list.length ? s3Map(list) : h('p', { class: 'none' }, 'No machine matches.'));
+      return;
+    }
+    if (!table.isConnected) results.replaceChildren(table);
     tbody.replaceChildren(...list.map(m => h('tr', {},
       h('td', { class: 'c-sel' }, h('input', { type: 'checkbox', 'aria-label': 'Select ' + label(m), checked: chosen.has(m.INSTANCE_ID),
         onchange: e => { e.target.checked ? chosen.add(m.INSTANCE_ID) : chosen.delete(m.INSTANCE_ID); drawTools(); updateSelection(list); } })),
       h('td', { 'data-l': 'Machine' }, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), h('span', { class: 'sub mono' }, m.INSTANCE_ID),
         h('span', { class: 'sub lines' }, m.ROLE || membership(m), m.PREPARING ? ' · Preparing' : '')),
-      h('td', { 'data-l': 'State' }, pill(m)),
+      h('td', { 'data-l': 'State' }, pill(m), h('span', { class: 'sub' }, 'SSM · ', m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : m.SSM || 'not read')),
       h('td', { 'data-l': 'Boot' }, bootSummary(m)),
+      h('td', { 'data-l': 'Hold / install' }, filePills(m)),
       h('td', { 'data-l': 'Disks' }, diskCell(m)),
-      h('td', { 'data-l': 'Request' }, requestPills(m)),
-      h('td', { 'data-l': 'Problems' }, issueLines(m)),
-      h('td', { 'data-l': 'Last seen' }, m.SSM_LAST_PING ? agoText(m.SSM_LAST_PING) : faint(m.SSM || 'not read')),
       h('td', { class: 'c-act' }, m.EC2_STATE === 'terminated' ? actionButton({ class: 'btn sm', onclick: () => actThenRoute('forget', [m]) }, 'Forget')
-        : link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))));
-    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 9, class: 'none' }, 'No machine matches.')));
+        : link('#/machines/' + m.INSTANCE_ID, ['Open', icon('right')], 'open')),
+      h('td', { 'data-l': 'Problems' }, issueLines(m)))));
+    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 8, class: 'none' }, 'No machine matches.')));
     updateSelection(list);
   };
   const updateSelection = list => {
@@ -607,19 +714,9 @@ async function machinesPage(_, params) {
     chips.append(h('button', { class: 'chip', type: 'button', value: g, onclick: () => { view.state = g; keep(); draw(false); } },
       g && h('span', { class: 'dot ' + g }), text + ' ', h('b', {}, counted[g] || 0)));
   }
-  const node = h('div', {},
-    h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Machines'),
-      h('p', {}, `Each of the ${rows.length} machines reads the bucket at every boot. To change one, set a file and reboot it.`))),
-    bar(rows), chips,
-    needs.length ? h('div', { class: 'duo one' }, h('section', { class: 'panel', 'aria-labelledby': 'h-need' },
-      h('h2', { id: 'h-need' }, needs.length === 1 ? '1 machine needs you' : needs.length + ' machines need you'),
-      h('ul', { class: 'need' }, needs.map(m => h('li', {}, h('div', {}, link('#/machines/' + m.INSTANCE_ID, label(m), 'name'), ' ', h('span', { class: 'soft' }, stateOf(m).label),
-        h('p', { class: 'lines' }, [...errorsOf(m), ...warningsOf(m)].join('\n') || (m.STATUS === 'stays' && !m.HOLD ? 'The memory OS stays, and hold is not set. Open the machine to read the status log.'
-          : (m.STATUS || 'Open the machine.')))), link('#/machines/' + m.INSTANCE_ID, 'Open', 'btn sm')))))) : null,
-    tools,
-    h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines of the bucket ' + $('#bucket-name').textContent),
-      h('thead', {}, h('tr', {}, h('td', { class: 'c-sel' }, h('label', { class: 'box' }, all, h('span', {}, 'Select all'))),
-        ['Machine', 'State', 'Boot', 'Disks', 'Request', 'Problems', 'Last seen'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody));
+  const node = h('div', { class: 'machines' },
+    h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines'), layouts),
+    chips, tools, results);
   return { title: 'Machines', crumbs: [['Machines']], node, after: () => draw() };
 }
 
@@ -1711,10 +1808,10 @@ function start() {
   });
   $('#skip').addEventListener('click', () => $('#main').focus());
   window.addEventListener('hashchange', route);
-  api('GET', 'bucket').then(b => {
-    $('#bucket-name').textContent = b.name;
-    $('#bucket-region').textContent = b.region;
-  }, e => toast(e.message));
+  bucketInfo.then(b => {
+    $('#bucket-name').textContent = b ? b.name : 'Bucket unavailable';
+    $('#bucket-region').textContent = b ? b.region : '';
+  });
   drawNav();
   route();
   loadCounts();

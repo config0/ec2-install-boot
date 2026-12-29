@@ -14,6 +14,12 @@
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
   <symbol id="i-machines" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.7 4.75h.01M4.7 11.25h.01"/></symbol>
+  <symbol id="i-list" viewBox="0 0 16 16"><path d="M2 3.5h.3M2 8h.3M2 12.5h.3M5.5 3.5H14M5.5 8H14M5.5 12.5H14"/></symbol>
+  <symbol id="i-map" viewBox="0 0 16 16"><rect x="1" y="6" width="4" height="4" rx="1"/><rect x="11" y="1.5" width="4" height="4" rx="1"/><rect x="11" y="10.5" width="4" height="4" rx="1"/><path d="M5 8h3M11 3.5H8v9h3"/></symbol>
+  <symbol id="i-bucket" viewBox="0 0 16 16"><ellipse cx="8" cy="3.5" rx="6" ry="2"/><path d="M2 3.5 3.5 13c.6 2 8.4 2 9 0L14 3.5M3 9c1 2 9 2 10 0"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.5 4a1 1 0 0 1 1-1H6l2 2h5.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="m3.5 6 4.5 4.5L12.5 6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></symbol>
   <symbol id="i-definitions" viewBox="0 0 16 16"><path d="M3 2.25h10v11.5H3zM5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></symbol>
   <symbol id="i-scripts" viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="1.25"/><path d="M4.5 6.25 6.5 8l-2 1.75M8 10h3"/></symbol>
   <symbol id="i-check" viewBox="0 0 16 16"><path d="m2.75 8.5 3.5 3.5 7-8"/></symbol>
@@ -35,7 +41,7 @@
       <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M3 15h34M9 15l7-10h8l7 10" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="15" r="3.2" fill="currentColor"/><circle cx="20" cy="5" r="3.2" fill="currentColor"/><circle cx="31" cy="15" r="3.2" fill="currentColor"/></svg>
       ec2-install-boot
     </a>
-    <div class="bucket"><span class="sub">Bucket</span><b id="bucket-name">…</b><span class="sub" id="bucket-region"></span></div>
+    <div class="bucket"><svg class="i" aria-hidden="true"><use href="#i-bucket"/></svg><div><span class="sr">Bucket </span><b id="bucket-name">…</b><span class="sub" id="bucket-region"></span></div></div>
     <nav aria-label="Main" id="nav"></nav>
   </aside>
   <div>
