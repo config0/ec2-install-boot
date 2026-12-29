@@ -12,13 +12,15 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aws/smithy-go"
 )
 
 // apiWrite answers a write with the lines that the CLI prints.
 type apiWrite struct {
-	Output string `json:"output"`
+	Output             string    `json:"output"`
+	StatusBeforeReboot time.Time `json:"status_before_reboot,omitzero"`
 }
 
 // For a NeedYes response, repeat with yes and echo Confirmation when present.
@@ -40,24 +42,23 @@ func (a *account) fresh() *account {
 
 // commandRun runs a command of the CLI with its output in a buffer. setup sets the arguments and flags.
 func commandRun(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call)) (string, error) {
-	out, _, err := runCall(ctx, a, fn, setup, false)
-	return out, err
+	return runCall(ctx, a, fn, setup, false)
 }
 
 // jsonCommand is commandRun with --json: the output is the JSON of the command.
 func jsonCommand(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call)) (json.RawMessage, error) {
-	out, _, err := runCall(ctx, a, fn, setup, true)
+	out, err := runCall(ctx, a, fn, setup, true)
 	return json.RawMessage(out), err
 }
 
-func runCall(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call), asJSON bool) (string, bool, error) {
+func runCall(ctx context.Context, a *account, fn func(context.Context, *call) error, setup func(*call), asJSON bool) (string, error) {
 	var buf bytes.Buffer
 	c := &call{account: a, out: &buf, json: asJSON, given: map[string]string{}}
 	if setup != nil {
 		setup(c)
 	}
 	err := fn(ctx, c)
-	return strings.TrimRight(buf.String(), "\n"), buf.Len() > 0, err
+	return strings.TrimRight(buf.String(), "\n"), err
 }
 
 // classify says which status an error of a command gets. A change by somebody else is 412, a refusal is
@@ -66,7 +67,7 @@ func classify(err error) (int, refusal) {
 	var changed changedError
 	var refused refusal
 	switch {
-	case errors.As(err, &changed):
+	case errors.As(err, &changed), errors.As(err, new(replacedSettings)):
 		return http.StatusPreconditionFailed, refusal{}
 	case errors.As(err, &refused):
 		return http.StatusConflict, refused
@@ -98,10 +99,22 @@ func writeAPIStatus(w http.ResponseWriter, status int, err error) {
 	writeAPIJSON(w, status, apiErr{Error: err.Error()})
 }
 
-func decodeBody(r *http.Request, v any) error {
-	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+func readBody(r *http.Request) ([]byte, error) {
+	const limit = 1 << 20
+	data, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, limit))
+	if errors.As(err, new(*http.MaxBytesError)) {
+		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
+	}
 	if err != nil {
-		return fmt.Errorf("read body: %w", err)
+		return nil, fmt.Errorf("read body: %w", err)
+	}
+	return data, nil
+}
+
+func decodeBody(r *http.Request, v any) error {
+	data, err := readBody(r)
+	if err != nil {
+		return err
 	}
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return errors.New("bad JSON: null body")
@@ -314,23 +327,26 @@ func applyInstanceActionSetters(c *call, verb string, body instanceBody) error {
 	return nil
 }
 
-func runInstanceVerb(ctx context.Context, a *account, verb string, body instanceBody) (string, error) {
+func runInstanceVerb(ctx context.Context, a *account, verb string, body instanceBody) (apiWrite, error) {
 	fn, ok := instanceVerbs[verb]
 	if !ok {
-		return "", fmt.Errorf("unknown action %q", verb)
+		return apiWrite{}, fmt.Errorf("unknown action %q", verb)
 	}
 	ids, err := normalizeInstanceIDs(body.IDs)
 	if err != nil {
-		return "", err
+		return apiWrite{}, err
 	}
 	if err := validateInstanceAction(verb, body); err != nil {
-		return "", err
+		return apiWrite{}, err
 	}
-	return commandRun(ctx, a, func(ctx context.Context, c *call) error {
+	var result apiWrite
+	result.Output, err = commandRun(ctx, a, func(ctx context.Context, c *call) error {
 		if err := applyInstanceActionSetters(c, verb, body); err != nil {
 			return err
 		}
-		return fn(ctx, c)
+		err := fn(ctx, c)
+		result.StatusBeforeReboot = c.statusBeforeReboot
+		return err
 	}, func(c *call) {
 		c.args = ids
 		c.reboot = body.Reboot
@@ -338,6 +354,7 @@ func runInstanceVerb(ctx context.Context, a *account, verb string, body instance
 		c.confirmation = string(body.Confirmation)
 		c.typed = instanceActionTyped(verb, ids, body)
 	})
+	return result, err
 }
 
 type instanceSetBody struct {

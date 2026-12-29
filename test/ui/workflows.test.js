@@ -211,10 +211,15 @@ async function waitForServer() {
     await watchAfterCancel;
     same(repairPosts, 1, 'repair cancel sends no second workflow');
     await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    // A completed watch can mean hold won while an install remains pending.
+    const instPath = '**/api/instances/' + id;
+    await page.route(instPath, route => route.fulfill({ json: { ...holdingSnap, DISK2_INSTALL: true } }));
     mockCode3 = false;
     page.off('request', countRepair);
     await page.unroute(watchPath, onWatchCode3);
-    await workflowDone();
+    await wfWatchNote().locator('.note.is-warn', { hasText: 'on hold. An install is still pending' }).waitFor();
+    same((await workflows().innerText()).includes('Workflow done.'), false, 'hold is not deployment success');
+    await page.unroute(instPath);
     await settled('Holding');
 
     // A late instance read from the first workflow must not beat a newer workflow watch.
@@ -222,7 +227,6 @@ async function waitForServer() {
     const staleSnap = await (await fetch(BASE + 'api/instances/' + id)).json();
     same(!!staleSnap.HOLD, false, 'stale snapshot is not holding');
     has(staleSnap.CURRENT_BOOT || '', 'disk1', 'stale snapshot is OS 1');
-    const instPath = '**/api/instances/' + id;
     let holdStaleGet = false;
     let releaseStale;
     const staleGate = new Promise(r => { releaseStale = r; });

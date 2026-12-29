@@ -184,27 +184,25 @@ On the instance, with the bucket from its tags:
 // call is one run of a command of the operator.
 type call struct {
 	*account
-	out               io.Writer
-	confirmation      string // preview echoed by the HTTP caller
-	typed             string // the command line, to repeat it with --yes
-	args              []string
-	listen            string
-	json, yes, reboot bool
-	workflowOnce      bool
-	workflowNoWait    bool
-	ids               bool
-	definition        string            // shared definition name or instance list filter
-	given             map[string]string // the keys to set
-	disk              int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
-	diskGiven         bool              // instance boot requires --disk; instance set uses disk only when this is set
-	installMask       int               // instance install: bitmask 1 disk 1, 2 disk 2
-	installNextboot   int               // instance install: 0 memory OS, 1 or 2 boot that disk after install
+	out                io.Writer
+	confirmation       string // preview echoed by the HTTP caller
+	typed              string // the command line, to repeat it with --yes
+	args               []string
+	listen             string
+	json, yes, reboot  bool
+	statusBeforeReboot time.Time // last S3 report before a single instance reboot
+	workflowOnce       bool
+	workflowNoWait     bool
+	ids                bool
+	definition         string            // shared definition name or instance list filter
+	given              map[string]string // the keys to set
+	disk               int               // instance set: 1 or 2; 0 means not given yet (default 1). instance boot: 0, 1 or 2
+	diskGiven          bool              // instance boot requires --disk; instance set uses disk only when this is set
+	installMask        int               // instance install: bitmask 1 disk 1, 2 disk 2
+	installNextboot    int               // instance install: 0 memory OS, 1 or 2 boot that disk after install
 }
 
-var (
-	validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	validID   = regexp.MustCompile(`^i-[0-9a-f]+$`)
-)
+var validID = regexp.MustCompile(`^i-[0-9a-f]+$`)
 
 func flagOf(key string) string { return strings.ToLower(strings.ReplaceAll(key, "_", "-")) }
 

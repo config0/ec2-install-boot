@@ -13,7 +13,16 @@ an installed OS.
 > You can leave the bucket in an inconsistent state or trigger an unexpected boot or disk wipe.
 > Run `ec2-install-boot check` before removing `hold` or rebooting.
 
+## Laptop quick start
+
+With Docker running, [install and test the CLI](#install-from-docker-hub) or give your agent
+[the laptop setup prompt](AGENT_PROMPT.md). Both use the published Docker Hub image.
+You need no checkout, build tools or AWS account for the local checks.
+
 ## Deploy and roll back
+
+Before deploying a new OCI image pair across a fleet, use the Go utility to install and boot the pair on a
+[disposable test instance](docs/aws-test-plan.md). Verify the application and recovery through the memory OS.
 
 Use a new x86 Nitro instance from this project's AMI with at least 2 GB of RAM and
 [the required permissions](#iam-permissions). The AMI provides disk 0 and disk 1 (`/dev/sdb`).
@@ -95,6 +104,10 @@ Only the memory OS and stage 1 read S3 during boot. The [GRUB layout](docs/two-o
 explains how they change the selection without rewriting `grub.cfg`.
 
 ## The bucket
+
+List the S3 keys or run `find instances -type f` on a synchronized copy to see assignments and pending requests.
+Read each instance's `status` for the latest boot report. The CLI, UI and optional local HTTP API share the Go
+utility's consistency checks. [Other writers](#use-your-own-tool) must follow the same file conventions themselves.
 
 The bucket tag tells both boot stages where to read. Only the operator uses placement tags
 for [enrollment](#standby-and-instance-reuse). Each registered ID has exactly one empty
@@ -262,6 +275,13 @@ with the downloaded scripts, mode 0755. The stage 2 image supplies the service t
 A role is a lowercase `team/application/role` path. `role list` shows the unique, immutable ID
 without the `.id` suffix. `role set` changes the shared definition. Keep referenced roles in place.
 An application role grants no IAM permissions.
+
+If role creation stops after writing the definition, an incomplete role can block other assignments and boots.
+Stop competing writers. Inspect both keys named in the error. Verify the definition, the intended ID across
+all of `teams/`, and any assignments and claims. If the definition is correct and the ID is unclaimed,
+restore only the missing empty marker with the exact ID from the error, using `If-None-Match: *`.
+If both files already match, leave them alone. Stop on any conflict. Never invent an ID or remove a claim.
+Verify the pair with `role list` before restarting writers.
 
 Supply exactly one EC2 placement tag at launch. Use `ec2-install-boot-pool` for a reservation or
 `ec2-install-boot-role-id` with the ID from `role list` for direct assignment under hold.
@@ -692,7 +712,9 @@ The user stories that `task ui-test` runs are in [docs/user-stories.md](docs/use
 ### HTTP API
 
 The API lives under `/api` on the same loopback server. Reads return JSON from the matching `ec2-install-boot ... --json`
-command. Writes return `{"output":"..."}` with the CLI lines. Failures return `{"error":"...","output":"..."}` when the
+command. Writes return `{"output":"..."}` with the CLI lines. For a single instance reboot, Go also returns
+`status_before_reboot` when S3 already had a status report. The UI waits for a newer report before it stops watching.
+Failures return `{"error":"...","output":"..."}` when the
 CLI printed lines. When the command would continue with `--yes`, the status is `409` and `"need_yes": true` is set. A
 definition or script changed since your read is `412`. Bad input is `400`. AWS errors are `502`. Invalid JSON is `400`.
 Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACTION` or
@@ -772,15 +794,17 @@ Omit `confirmation` otherwise. On `412`, read the reason and request a fresh pre
 | `reboot` | `instance reboot`. No S3 write |
 | `forget` | `instance forget` |
 
-After install, boot, hold or clear-hold with `reboot` in the body, the UI polls `GET /api/instances/ID` until the
-status fields settle. That read is not workflow watch and does not check SSM.
+When an instance action requests a reboot, the UI polls `GET /api/instances/ID` for up to five minutes.
+It waits for a newer boot report and two stable reads. The UI skips the SSM check here.
 
 **Definitions and scripts**
 
 `POST /api/definitions/NAME` creates with `{"keys":{"STAGE2_IMAGE":"docker.io/org/app:v1"}}`. `PUT` needs header
 `If-Match` from the last `GET` field `ETAG`.
-`DELETE` removes an unused definition. `PUT /api/scripts/NAME` takes the script as the raw body. `?yes=true` replaces
+`DELETE` removes only `definitions/NAME/definition.env` for an unused definition. `PUT /api/scripts/NAME` takes the script as the raw body. `?yes=true` replaces
 different content. Optional `If-Match` on put. `DELETE` removes an unused script.
+The Go utility rejects script uploads and JSON settings requests over 1 MiB before writing.
+Each setting value must fit on one line.
 
 **Workflows on one machine**
 
@@ -898,22 +922,77 @@ A company that wants rules per machine writes its own API on S3, as "Use your ow
 
 ## The CLI
 
-Use the CLI from the same revision as the boot volume. For an unpublished build, run
-`task build` and use `out/ec2-install-boot`. After release, you can extract the static program from its image.
+### Install from Docker Hub
 
-```
-id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli) && docker cp "$id":/ec2-install-boot . && docker rm "$id"
+Run the following block in a terminal on Linux or Apple silicon macOS. Docker downloads one
+Linux image containing all three programs. Docker creates a stopped container and copies out
+the program for your laptop. The CLI prints its build commit and help locally before installation.
+The commands leave any existing copy in place.
+
+```sh
+sh <<'INSTALL'
+set -eu
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64)  src=/ec2-install-boot ;;
+  Linux/aarch64) src=/ec2-install-boot-linux-arm64 ;;
+  Darwin/arm64)  src=/ec2-install-boot-darwin-arm64 ;;
+  *) echo "Unsupported OS or CPU" >&2; exit 1 ;;
+esac
+
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+tmp=$(mktemp -d "$bin/.eib.XXXXXXXX")
+cleanup() {
+  rm -rf "$tmp"
+  if [ -n "${id:-}" ]; then docker rm "$id" >/dev/null; fi
+}
+id=
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+docker pull --platform linux/amd64 docker.io/config0/ec2-install-boot:cli
+id=$(docker create --platform linux/amd64 docker.io/config0/ec2-install-boot:cli)
+cli="$tmp/ec2-install-boot"
+docker cp "$id:$src" "$cli"
+chmod 755 "$cli"
+"$cli" version
+"$cli" --help
+ln "$cli" "$bin/"
+INSTALL
 ```
 
-or, with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane) in place of Docker:
+After a successful install, run `export PATH="$HOME/.local/bin:$PATH"` in your shell.
+Add the same line to your shell profile for future terminals. Check the selected copy with
+`command -v ec2-install-boot`.
+
+### Use the CLI with AWS
+
+The local checks end above. Before connecting to AWS, match the CLI revision to the boot volume.
+The `cli` tag moves. For a specific AMI, use its `<commit>-cli` tag in both Docker commands.
+
+Substitute your configured AWS profile, region and bucket. The first command after the exports
+lists instances. The second starts [the UI](#the-ui) with the same AWS permissions.
+
+```sh
+export AWS_PROFILE=my-profile AWS_REGION=eu-west-1
+export EC2_INSTALL_BOOT_BUCKET=my-bucket
+ec2-install-boot instance list
+ec2-install-boot ui
+```
+
+Open <http://127.0.0.1:8484/> on the laptop. Press Ctrl+C in the terminal to stop the UI.
+
+### Other ways to run the CLI
+
+On Linux, `just install` **builds from source** in a checkout with Git, `just`, `task` and Docker.
+It runs `task ui-bin` and installs the CLI with the UI as `~/.local/bin/ec2-install-boot`.
+To choose another directory, run `just install /tmp/dir`.
+If you already ran `task build`, you can use `out/ec2-install-boot` directly.
+
+On Linux x86_64 you can also extract the CLI with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane) in place of Docker:
 
 ```
 crane export docker.io/config0/ec2-install-boot:cli - | tar -xf - ec2-install-boot
 ```
-
-That file is for linux/amd64, the only one that the GitHub Action runs. The image also has
-`/ec2-install-boot-linux-arm64` and `/ec2-install-boot-darwin-arm64`. The tag `cli` moves. Automation uses `<commit>-cli`,
-with the commit of the AMI.
 
 The image also runs by itself. It sees no files of yours, so an AWS profile and `script set` need the program above:
 
@@ -1089,13 +1168,13 @@ in the built disk before testing.
 ```sh
 task build
 debugfs -R 'cat /grub/grub.cfg' 'out/disk.raw?offset=1048576'
-task qemu CASES="6 22 23 24 25"
+CASES="6 22 23 24 25" task qemu
 ```
 
 The GRUB file should include both `eib.disk=1` and `eib.disk=2`. QEMU needs KVM.
 Case 6 tests deploy and rollback with shared data. Cases 22 through 25 cover setup and repair,
 partial failure, a missing second image and a missing OS. Cases 2a, 2b and 2c boot each OS pair
-and verify recovery on hold.
+and verify recovery on hold. Before release, repeat the [hold check](docs/aws-test-plan.md#repair-resume-and-inspect-the-ui) with each exact candidate image pair.
 
 ```
 task build   # writes out/vmlinuz, out/initrd.img, out/disk.raw (memory OS, no GRUB selection) and out/ec2-install-boot
@@ -1105,7 +1184,7 @@ task unit    # the unit tests: every command of the CLI against that same fake
 task ui-demo # the UI on 127.0.0.1:8484 with sample machines. The fake AWS and Docker Hub run in the container
 task ui-test # clicks through the UI in Chromium, in Docker, against the demo, and writes pictures to out/ui
 task fmt     # formats the Go files with gofmt
-task qemu CASES="2 11"     # only some of the QEMU cases, by number (see test/boot.sh)
+CASES="2 11" task qemu     # only some of the QEMU cases, by number (see test/boot.sh)
 task stage1 BASE="docker.io/config0/ec2-boot-image-rocky:${COMMIT}-10" TAG=my-stage1   # a stage 1 image
 ```
 

@@ -50,7 +50,15 @@ mount() { echo "$*" > "$work/mounted"; }
 umount() { [ "$1" = "$root" ]; }
 sync() { :; }
 udevadm() { :; }
-blkid() { return 1; }
+blkid() {
+  case "$*" in
+    "-L PERSISTENT") [ "$volume" != absent ] || return 1; echo /dev/fixture ;;
+    "-o value -s TYPE /dev/fixture")
+      [ "$volume" != failed ] || return 1
+      echo "$volume" ;;
+    *) die "unexpected blkid $*" ;;
+  esac
+}
 value() { sed -n "s/^$1=//p" <<< "$state"; }
 
 check_init() { [ -x "$root/sbin/init" ] || die "no init in image"; }
@@ -104,6 +112,7 @@ reset_fixture() {
   mkdir -p "$disk0/disk1" "$disk0/disk2" "$work/disk1/stage2.d" "$work/disk2/stage2.d"
   install_device=()
   failure=
+  volume=absent
   cancel=
   write_show_file
   mkdir -p "$work/payload" "$work/os/etc" "$work/os/sbin"
@@ -144,10 +153,12 @@ expect_die no_device "no device" install_builtin disk1
 
 # disk1 built-in: label, fstab, stage2 scripts, completion on disk 0
 reset_fixture
+printf '# no final newline' > "$work/os/etc/fstab"
 set_install_disk disk1
 begin_install disk1
 install_builtin disk1
 if [ "$(cat "$work/last-mkfs")" = "DISK1 $tmp/device-1" ] &&
+  ! grep -q PERSISTENT "$root/etc/fstab" &&
   grep -qFx 'LABEL=DISK1 / ext4 defaults 0 1' "$root/etc/fstab" &&
   [ -f "$root/etc/ec2-install-boot/stage2.d/10-disk1.sh" ] &&
   complete_os disk1 && [ "$(cat "$disk0/disk1/image")" = s2-disk1 ]; then
@@ -157,6 +168,29 @@ else
   echo "FAIL: install_builtin disk1"
   failures=$((failures + 1))
 fi
+
+# Only an active entry for the data volume at /data counts.
+for volume_type in xfs existing failed ''; do
+  reset_fixture
+  set_install_disk disk1
+  begin_install disk1
+  volume=$volume_type
+  echo '# LABEL=PERSISTENT /data ext4 defaults 0 2' >> "$work/os/etc/fstab"
+  case $volume in
+    xfs)
+      printf 'LABEL=DISK1 / ext4 defaults 0 1\nLABEL=PERSISTENT /other xfs defaults 0 2\n# no final newline' >> "$work/os/etc/fstab"
+      install_builtin disk1
+      grep -Fx 'LABEL=PERSISTENT /data xfs defaults,nofail 0 2' "$root/etc/fstab" ;;
+    existing)
+      volume=failed
+      echo '  LABEL=PERSISTENT  /data ext4 ro,nofail 0 2' >> "$work/os/etc/fstab"
+      install_builtin disk1
+      [ "$(grep -c PERSISTENT "$root/etc/fstab")" = 2 ] ;;
+    *)
+      expect_die "type_${volume:-empty}" "filesystem type" install_builtin disk1
+      if grep -q '^LABEL=PERSISTENT' "$root/etc/fstab"; then die "invalid data entry"; fi ;;
+  esac
+done
 
 # disk2 isolation from disk1 device and scripts
 reset_fixture

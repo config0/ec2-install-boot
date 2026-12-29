@@ -59,7 +59,14 @@ func (c *call) checkKeys(ctx context.Context, given map[string]string) error {
 		if value == "" {
 			continue
 		}
+		if strings.ContainsAny(value, "\r\n") {
+			return fmt.Errorf("%s must not contain a line break", key)
+		}
 		switch key {
+		case "TRANSITION":
+			if err := transitionOK(value); err != nil {
+				return err
+			}
 		case "STAGE1_IMAGE", "STAGE2_IMAGE":
 			if _, err := name.ParseReference(value); err != nil {
 				return fmt.Errorf("--%s: %w", flagOf(key), err)
@@ -268,10 +275,16 @@ func definitionDelete(ctx context.Context, c *call) error {
 
 func definitionDeleteLocked(ctx context.Context, c *call) error {
 	name := c.args[0]
-	if _, found, err := c.get(ctx, definitionFile(name)); err != nil {
+	key := definitionFile(name)
+	old, err := c.read(ctx, key)
+	if err != nil {
 		return err
-	} else if !found {
-		return fmt.Errorf("%s does not exist", definitionFile(name))
+	}
+	if !old.found {
+		return fmt.Errorf("%s does not exist", key)
+	}
+	if old.etag == "" {
+		return fmt.Errorf("cannot verify %s before deletion", key)
 	}
 	machines, err := c.fleet(ctx)
 	if err != nil {
@@ -312,15 +325,10 @@ func definitionDeleteLocked(ctx context.Context, c *call) error {
 	if users != nil {
 		return refusal{msg: definitionDeleteRefusal(name, users, advice)}
 	}
-	entries, err := c.list(ctx, "definitions/"+name+"/")
-	if err != nil {
+	if err := c.deleteIfMatch(ctx, key, old.etag); err != nil {
 		return err
 	}
-	for _, e := range entries {
-		if err := c.delete(ctx, e.key); err != nil {
-			return err
-		}
-	}
+	delete(c.objects, key)
 	c.say("%s: deleted", name)
 	return nil
 }

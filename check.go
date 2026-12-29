@@ -164,6 +164,13 @@ func (c *call) reportWrittenRequest(ctx context.Context, fresh *account, m machi
 	return nil
 }
 
+// Unlike a failed conditional write, the save succeeded before the conflict.
+type replacedSettings string
+
+func (key replacedSettings) Error() string {
+	return "somebody else changed " + string(key) + " after the write"
+}
+
 // Read the selected disk's settings and the actual request from the same fresh account.
 func (c *call) reportInstanceSettingsWrite(ctx context.Context, m machine, disk int, want string) error {
 	fresh := c.fresh()
@@ -184,7 +191,7 @@ func (c *call) reportInstanceSettingsWrite(ctx context.Context, m machine, disk 
 		return failed(err)
 	}
 	if !found || string(data) != want {
-		return failed(changedError(key))
+		return failed(replacedSettings(key))
 	}
 	for _, p := range append(fresh.problems(out), present(mixedPair(out.found))...) {
 		c.say("%s: warning: %s", m.label(), p)

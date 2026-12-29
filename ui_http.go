@@ -7,7 +7,6 @@ import (
 	"embed"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -175,8 +174,12 @@ func (s *uiServer) handleInstanceAction(w http.ResponseWriter, r *http.Request) 
 		writeAPIFail(w, err, "")
 		return
 	}
-	out, err := runInstanceVerb(r.Context(), s.account.fresh(), r.PathValue("action"), body)
-	s.answerWrite(w, out, err)
+	result, err := runInstanceVerb(r.Context(), s.account.fresh(), r.PathValue("action"), body)
+	if err != nil {
+		writeAPIFail(w, err, result.Output)
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, result)
 }
 
 func (s *uiServer) handleInstanceSet(w http.ResponseWriter, r *http.Request) {
@@ -272,9 +275,9 @@ func (s *uiServer) handleScriptShow(w http.ResponseWriter, r *http.Request) {
 // handleScriptPut takes the script as the body. With If-Match it writes only over the version that the
 // caller read. ?yes=true replaces a script that has other content.
 func (s *uiServer) handleScriptPut(w http.ResponseWriter, r *http.Request) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	data, err := readBody(r)
 	if err != nil {
-		writeAPIFail(w, fmt.Errorf("read body: %w", err), "")
+		writeAPIFail(w, err, "")
 		return
 	}
 	a, name := s.account.fresh(), r.PathValue("name")

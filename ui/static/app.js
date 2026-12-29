@@ -46,6 +46,7 @@ function ago(iso) {
 const agoText = iso => (iso ? ago(iso) + ' ago' : 'never');
 
 class ApiError extends Error {}
+class UnreadableResponse extends Error {}
 
 // api asks the API. A body that is a string is sent as it is, anything else as JSON.
 async function api(method, path, body, headers = {}) {
@@ -57,8 +58,14 @@ async function api(method, path, body, headers = {}) {
     init.body = JSON.stringify(body);
     init.headers['Content-Type'] = 'application/json';
   }
-  const r = await fetch('/api/' + path, init);
-  const data = await r.json();
+  let r, data;
+  try {
+    r = await fetch('/api/' + path, init);
+    data = await r.json();
+  } catch (e) {
+    if (!(e instanceof TypeError || e instanceof SyntaxError)) throw e;
+    throw new UnreadableResponse(e.message, { cause: e });
+  }
   if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true, confirmation: data.confirmation });
   if (method !== 'GET') loadCounts();
   return data;
@@ -402,7 +409,7 @@ async function send(verb, ids, opts, yes, who, confirmation) {
   try {
     const r = await api('POST', 'instances/' + verb, body);
     toast(r.output);
-    return { done: true, reboot };
+    return { done: true, reboot, beforeReboot: r.status_before_reboot };
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
     if (e.status === 409 && e.needYes && !yes) {
@@ -728,7 +735,13 @@ function workflowWatchNote(code, output) {
   return ['info', h('span', { class: 'lines' }, 'Not finished yet.\n', output || '')];
 }
 
-function paintWorkflowWatch(data) {
+function paintWorkflowWatch(data, fresh) {
+  if (data.code === 0 && fresh && (fresh.DISK1_INSTALL || fresh.DISK2_INSTALL)) {
+    const message = holdActive(fresh) ? 'The memory OS is on hold. An install is still pending.' : 'An install is still pending.';
+    setWorkflowWatchNote('warn', message);
+    setWorkflowOut(message);
+    return;
+  }
   const [kind, ...kids] = workflowWatchNote(data.code, data.output);
   setWorkflowWatchNote(kind, ...kids);
   setWorkflowOut(data.output || '');
@@ -752,17 +765,19 @@ function startWorkflowWatch(page, id) {
     }
     if (!wfWatchAlive(w)) return;
     if (data.code === 0 || data.code === 1 || data.code === 2) {
+      let fresh;
       try {
-        await refreshMachinePage(page, id, () => wfWatchAlive(w));
+        fresh = await refreshMachinePage(page, id, () => wfWatchAlive(w));
       } catch (e) {
         if (!wfWatchAlive(w)) return;
         stale = true;
         lockActions();
-        page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'The workflow finished, but reading the machine again failed: ' + e.message + '\nThis page is old.\n'),
+        page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'Reading the current machine status failed: ' + e.message + '\nThis page is old.\n'),
           h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Read it again')));
       }
       if (!wfWatchAlive(w)) return;
-      paintWorkflowWatch(data);
+      if (fresh || data.code !== 0) paintWorkflowWatch(data, fresh);
+      else setWorkflowWatchNote('warn', 'Could not verify the current request.');
       stopWorkflowWatch();
       return;
     }
@@ -831,7 +846,8 @@ async function runWorkflowWatchManual(m) {
     try {
       const data = await api('GET', 'workflows/' + m.INSTANCE_ID + '/watch');
       if (mine !== generation) return;
-      paintWorkflowWatch(data);
+      const fresh = data.code === 0 ? await api('GET', 'instances/' + m.INSTANCE_ID) : null;
+      if (mine === generation) paintWorkflowWatch(data, fresh);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       if (mine !== generation) return;
@@ -913,40 +929,45 @@ function actThenRoute(verb, machines, to) {
 }
 
 function stopWatch() {
-  if (watching) clearInterval(watching.timer);
+  if (watching) {
+    clearTimeout(watching.timer);
+    clearTimeout(watching.deadline);
+  }
   watching = null;
 }
 
-// startWatch reads the machine again every 3 seconds, until it has settled or 5 minutes are over. It has
-// settled when it is not moving and the status fields stayed the same for 2 reads.
-function startWatch(page, m) {
+// After a reboot, changes to request markers alone cannot prove a fresh boot.
+function startWatch(page, m, beforeReboot = null) {
   stopWatch();
-  const w = { id: m.INSTANCE_ID, key: statusWatchKey(m), same: 0, until: Date.now() + 5 * 60 * 1000, state: 'reading' };
-  const id = w.id;
-  w.timer = setInterval(async () => {
+  const w = { key: statusWatchKey(m), same: 0, state: 'reading' };
+  watching = w;
+  const tick = async () => {
+    let fresh;
     try {
-      const fresh = await api('GET', 'instances/' + id);
-      if (watching !== w) return;
-      read();
-      let state = 'reading';
-      const key = statusWatchKey(fresh);
-      w.same = key === w.key ? w.same + 1 : 0;
-      w.key = key;
-      if (stateOf(fresh).group !== 'moving' && w.same >= 2) {
-        stopWatch();
-        state = null;
-      } else if (Date.now() > w.until) {
-        stopWatch();
-        state = 'gave up';
-      }
-      paintMachine(page, fresh, state);
+      fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
     } catch (e) {
+      if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
       if (watching !== w) return;
       stopWatch();
       $('#main').prepend(errorNote(e));
+      return;
     }
-  }, 3000);
-  watching = w;
+    if (watching !== w) return;
+    m = fresh;
+    read();
+    const key = statusWatchKey(m);
+    const updated = beforeReboot === null || (m.STATUS && Date.parse(m.STATUS_SINCE) > (Date.parse(beforeReboot) || 0));
+    w.same = updated && key === w.key ? w.same + 1 : 0;
+    w.key = key;
+    if (!moving(m) && w.same >= 2) stopWatch();
+    else w.timer = setTimeout(tick, 3000);
+    paintMachine(page, m, watching ? w.state : null);
+  };
+  w.timer = setTimeout(tick, 3000);
+  w.deadline = setTimeout(() => {
+    stopWatch();
+    paintMachine(page, m, 'gave up');
+  }, 5 * 60 * 1000);
   return w;
 }
 
@@ -974,6 +995,7 @@ async function refreshMachinePage(page, id, still = null) {
   if (mine !== generation || (still && !still())) return;
   read();
   paintMachine(page, fresh, watching ? watching.state : null);
+  return fresh;
 }
 
 // actThenWatch does an action on the machine and reads it again. An answer that comes after the operator has gone to
@@ -999,7 +1021,7 @@ function actThenWatch(page, verb, m) {
     if (mine !== generation) return;
     read();
     const watch = r.done && (r.reboot || moving(fresh));
-    paintMachine(page, fresh, watch ? startWatch(page, fresh).state : null);
+    paintMachine(page, fresh, watch ? startWatch(page, fresh, r.reboot ? r.beforeReboot || '' : null).state : null);
   });
 }
 
@@ -1129,6 +1151,38 @@ function report(m, state) {
     lines.length ? h('pre', { class: 'lines raw', 'aria-label': 'Status log from the machine' }, lines.join('\n')) : h('p', {}, 'The machine has written no status yet.'));
 }
 
+// Only the PUT decides whether Go acknowledged a save. Never repeat it on a failed read.
+async function saveAndRead(result, write, path, onSaved) {
+  const mine = generation;
+  result.replaceChildren();
+  let saved;
+  try {
+    saved = await write();
+  } catch (e) {
+    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+    // Go can report an error checking affected machines after the file changed.
+    if (e instanceof ApiError) {
+      result.replaceChildren(note('bad', 'error', sentences(e),
+        h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Load it again'),
+        faint(' Reloading discards unsaved edits.')));
+    } else result.replaceChildren(note('warn', 'warn', 'Save outcome unknown. Read the page again before retrying. ' + e.message));
+    return;
+  }
+  if (!saved) return;
+  onSaved?.(saved.output);
+  if (mine !== generation) return;
+  let fresh;
+  try {
+    fresh = await api('GET', path);
+  } catch (e) {
+    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+    result.replaceChildren(note('warn', 'warn', 'Saved, but the page could not be refreshed. Refresh the page before editing again. ' + e.message,
+      saved.output && h('pre', { class: 'lines' }, saved.output)));
+    return;
+  }
+  if (mine === generation) return { fresh, output: saved.output };
+}
+
 // valuesForms builds one editable form per OS disk. PUT sends only keys that changed for that disk.
 function valuesForms(m, definitions, page) {
   page.formSync = [];
@@ -1187,19 +1241,18 @@ function valuesForm(m, definitions, disk, page) {
     const defVal = def.value;
     if (defVal) changed.DEFINITION = defVal === '-' ? '' : defVal;
     if (!Object.keys(changed).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
-    const mine = generation;
+    const form = result.closest('form');
+    if (form.inert) return;
+    form.inert = true;
     try {
-      const r = await api('PUT', 'instances', { ids: [m.INSTANCE_ID], disk: String(disk), keys: changed });
-      toast(r.output);
-      if (mine !== generation) return;
-      const fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
-      if (mine !== generation) return;
-      syncFromMachine(fresh, true);
+      const saved = await saveAndRead(result,
+        () => api('PUT', 'instances', { ids: [m.INSTANCE_ID], disk: String(disk), keys: changed }), 'instances/' + m.INSTANCE_ID, toast);
+      if (!saved) return;
+      syncFromMachine(saved.fresh, true);
       read();
-      paintMachine(page, fresh, watching ? watching.state : null);
-    } catch (e) {
-      if (!(e instanceof ApiError)) throw e;
-      result.replaceChildren(errorNote(e));
+      paintMachine(page, saved.fresh, watching ? watching.state : null);
+    } finally {
+      form.inert = false;
     }
   };
   return h('details', { id: 's-own-' + disk }, h('summary', { class: 'btn' }, 'Change disk ' + disk + ' settings'),
@@ -1417,21 +1470,19 @@ async function definitionPage(name) {
   const save = async () => {
     const keys = form.keys();
     if (!Object.keys(keys).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
-    form.node.inert = true;
+    if (formBox.inert) return;
+    formBox.inert = true;
     try {
-      const r = await api('PUT', 'definitions/' + name, { keys }, { 'If-Match': doc.ETAG });
-      draw(await api('GET', 'definitions/' + name));
-      result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, r.output)));
-    } catch (e) {
-      form.node.inert = false;
-      if (!(e instanceof ApiError)) throw e;
-      result.replaceChildren(e.status === 412
-        ? note('bad', 'error', h('span', { class: 'lines' }, 'Somebody changed this definition while you had it open. Nothing was written. ' + e.message + '\n'),
-          h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Load it again'))
-        : errorNote(e));
+      const path = 'definitions/' + name;
+      const saved = await saveAndRead(result, () => api('PUT', path, { keys }, { 'If-Match': doc.ETAG }), path);
+      if (!saved) return;
+      draw(saved.fresh);
+      result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, saved.output)));
+    } finally {
+      formBox.inert = false;
     }
   };
-  const del = () => confirmThen(`Delete ${name}?`, [h('p', {}, 'This deletes ', code(`definitions/${name}/`), '.')], 'Delete ' + name, async () => {
+  const del = () => confirmThen(`Delete ${name}?`, [h('p', {}, 'This deletes ', code(file), '.')], 'Delete ' + name, async () => {
     toast((await api('DELETE', 'definitions/' + name)).output);
     location.hash = '#/definitions';
   });
@@ -1520,23 +1571,13 @@ async function scriptPage(name) {
   const editor = scriptEditor(s.body);
   const result = h('div');
   const save = async () => {
-    result.replaceChildren();
-    try {
-      const sent = editor.area.value;
-      const r = await putScript(name, sent, s.etag);
-      if (!r) return;
-      // The version and the text come together. A text that was edited since the save stays.
-      const fresh = await api('GET', 'scripts/' + name);
-      s.etag = fresh.etag;
-      if (editor.area.value === sent) editor.area.value = fresh.body;
-      result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, r.output)));
-    } catch (e) {
-      if (!(e instanceof ApiError)) throw e;
-      result.replaceChildren(e.status === 412
-        ? note('bad', 'error', h('span', { class: 'lines' }, 'Somebody changed this script while you had it open. Nothing was written. ' + e.message + '\n'),
-          h('button', { class: 'btn sm', type: 'button', onclick: () => route() }, 'Load it again'))
-        : errorNote(e));
-    }
+    const sent = editor.area.value;
+    const saved = await saveAndRead(result, () => putScript(name, sent, s.etag), 'scripts/' + name);
+    if (!saved) return;
+    // Keep edits made while the script was being saved.
+    s.etag = saved.fresh.etag;
+    if (editor.area.value === sent) editor.area.value = saved.fresh.body;
+    result.replaceChildren(note('ok', 'check', h('span', { class: 'lines' }, saved.output)));
   };
   const del = () => confirmThen(`Delete ${name}?`, [h('p', {}, 'This deletes ', code('scripts/' + name), '.')], 'Delete ' + name, async () => {
     toast((await api('DELETE', 'scripts/' + name)).output);

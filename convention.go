@@ -219,8 +219,14 @@ func kernelOptionsOK(value string) error {
 	return nil
 }
 
-// The same name syntax as the CLI, also available in the stage 1 build.
-var definitionNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+func transitionOK(t string) error {
+	if t != "" && t != "switchroot" && t != "kexec" {
+		return mistakef("TRANSITION is %q, it must be switchroot or kexec", t)
+	}
+	return nil
+}
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // parseDefinition reads KEY=value lines of the file key as text. Blank lines and # comments are
 // skipped. An unknown key is ignored, and warn is told.
@@ -248,8 +254,8 @@ func parseDefinition(key string, data []byte, warn func(string)) (definition, er
 			d[name] = value
 		}
 	}
-	if t := d["TRANSITION"]; t != "" && t != "switchroot" && t != "kexec" {
-		return d, mistakef("%s: TRANSITION is %q, it must be switchroot or kexec", key, t)
+	if err := transitionOK(d["TRANSITION"]); err != nil {
+		return d, mistakef("%s: %v", key, err)
 	}
 	name := d["DEFINITION"]
 	switch {
@@ -257,7 +263,7 @@ func parseDefinition(key string, data []byte, warn func(string)) (definition, er
 		return d, mistakef("%s: DEFINITION is only for disk and role files", key)
 	case name == "" && strings.HasPrefix(key, "teams/"):
 		return d, mistakef("%s: missing DEFINITION", key)
-	case name != "" && !definitionNamePattern.MatchString(name):
+	case name != "" && !validName.MatchString(name):
 		return d, mistakef("%s: DEFINITION=%q is not a valid shared definition name", key, name)
 	}
 	return d, nil

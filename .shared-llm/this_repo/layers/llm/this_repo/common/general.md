@@ -31,8 +31,7 @@ All are public, under `github.com/config0`.
 ## Where to look
 
 - `README.md`: what an operator does, and the bucket as it is now. The files in the bucket are the contract, and any tool may write them.
-- `docs/two-os-disks-design.md`: the next layout, two installed OS side by side. `docs/two-os-disks-scenarios.md` has every way from a start to an end.
-  Until its steps are built, the code and the README describe one OS disk, and that is no mistake.
+- `docs/two-os-disks-design.md`: one or two installed OS disks and the rules for switching between them. `docs/two-os-disks-scenarios.md` has every way from a start to an end.
 - `docs/own-images.md`: what an own OS image must have. `docs/user-stories.md`: what the UI test clicks through.
 
 ```

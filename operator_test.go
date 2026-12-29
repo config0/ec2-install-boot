@@ -1049,7 +1049,10 @@ func TestReportAfterInstanceSet(t *testing.T) {
 			}
 			return 0, ""
 		}
-		w.fails("instance set i-1 i-2 --kernel-options=quiet", "the change is already written", "instance show i-1", "Not done: i-2")
+		_, err := w.run("instance set i-1 i-2 --kernel-options=quiet", []string{"the change is already written", "instance show i-1", "Not done: i-2"})
+		if status, _ := classify(err); status != http.StatusPreconditionFailed || strings.Contains(err.Error(), "Nothing was written") {
+			t.Fatalf("misleading write conflict: %d %v", status, err)
+		}
 		w.has("instances/i-2/disk1/definition.env", false)
 	})
 

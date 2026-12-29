@@ -111,6 +111,7 @@ RUN --mount=type=bind,source=stage1/slim.sh,target=/slim.sh sh /slim.sh
 
 # The pack image has cpio and zstd. The initramfs holds the whole root filesystem except /boot.
 FROM docker.io/config0/ec2-memory-os:pack AS stage1-packed
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN --mount=type=bind,from=stage1-os,target=/os mkdir /out \
  && cp /os/boot/vmlinuz-* /out/stage1-vmlinuz \
  && cd /os && find . -path './boot/*' -prune -o -print | cpio -o -H newc --quiet | zstd -19 -T0 > /out/stage1-initrd.img \

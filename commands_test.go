@@ -2095,3 +2095,41 @@ func TestSelfRequestFreshListing(t *testing.T) {
 		t.Fatal("ignored an S3 list error")
 	}
 }
+
+func TestSingleSettingLineBreak(t *testing.T) {
+	w := newWorld(t)
+	before := w.bucket()
+	for _, sep := range []string{"\n", "\r"} {
+		err := run([]string{"definition", "set", "default", "--transition=kexec" + sep + "STAGE0_SCRIPTS=missing.sh"}, &strings.Builder{})
+		if err == nil || !strings.Contains(err.Error(), "line break") || !maps.Equal(before, w.bucket()) {
+			t.Errorf("setting with %q: %v", sep, err)
+		}
+	}
+}
+
+func TestFailedRebootPendingInstall(t *testing.T) {
+	for action, command := range map[string]string{
+		"reboot":     "reboot i-1 --yes",
+		"clear-hold": "clear-hold i-1 --reboot --yes",
+		"install":    "install i-1 --disk 1 --reboot --yes",
+		"hold":       "hold i-1 --reboot",
+	} {
+		t.Run(action, func(t *testing.T) {
+			w := newWorld(t)
+			w.ok("instance install i-1 --disk 1 --yes")
+			if action == "clear-hold" {
+				w.ok("instance hold i-1")
+			}
+			w.Fail = func(call string) (int, string) {
+				if call == "ec2:RebootInstances i-1" {
+					return 403, "UnauthorizedOperation"
+				}
+				return 0, ""
+			}
+			_, err := w.run("instance "+command, []string{"UnauthorizedOperation"})
+			if err == nil || strings.Contains(err.Error(), "starts the install") != (action != "hold") {
+				t.Errorf("wrong warning: %v", err)
+			}
+		})
+	}
+}

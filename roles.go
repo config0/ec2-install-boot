@@ -166,8 +166,9 @@ func (c *call) writeRole(ctx context.Context, create bool) error {
 			return err
 		}
 		if create {
-			if err := c.put(ctx, "teams/"+role+"/"+id+".id", nil, &object{}); err != nil {
-				return fmt.Errorf("wrote %s but could not confirm role ID, inspect teams/%s/: %w", key, role, err)
+			marker := "teams/" + role + "/" + id + ".id"
+			if err := c.put(ctx, marker, nil, &object{}); err != nil {
+				return fmt.Errorf("creating role %s with ID %s: wrote %s but could not confirm %s. Stop other writers and inspect both files: %w", role, id, key, marker, err)
 			}
 		}
 		c.say("%s (%s): DEFINITION=%s", role, id, c.definition)

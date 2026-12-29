@@ -128,6 +128,9 @@ func workflowConfirmRefusal(ctx context.Context, c *call, action string, m machi
 }
 
 func workflowHardRefusal(m machine, plan workflowPlan) error {
+	if plan.validationErr != nil {
+		return fmt.Errorf("nothing was written:\n%s: %w", m.label(), plan.validationErr)
+	}
 	if plan.Refusal == "" {
 		return nil
 	}

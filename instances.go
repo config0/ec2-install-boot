@@ -66,7 +66,6 @@ func (a *account) readFleet(ctx context.Context, keepBlocked bool) ([]machine, e
 			problem := fmt.Sprintf("%s is blocked. Retry the read. %v", id, err)
 			m.member.Problem = strings.Join(present(m.member.Problem, problem), "; ")
 			m.answer = answer{}
-			m.definition = ""
 		}
 		machines = append(machines, m)
 	}
@@ -368,6 +367,7 @@ func instanceHold(ctx context.Context, c *call) error {
 			notRunning = append(notRunning, m.label()+" is "+m.state+", so it cannot be rebooted")
 			continue
 		}
+		m.files, m.hold = files, true
 		toReboot = append(toReboot, m)
 	}
 	if noEffect {
@@ -379,14 +379,14 @@ func instanceHold(ctx context.Context, c *call) error {
 	if notRunning != nil {
 		return refusal{msg: fmt.Sprintf("the files are written, but nothing was rebooted: %s.", strings.Join(notRunning, "; "))}
 	}
-	return c.reboot1by1(ctx, toReboot, func(m machine) error {
-		return c.verifyWrittenHold(ctx, m.id, tokens[m.id])
+	return c.reboot1by1(ctx, toReboot, func(m machine) (machine, error) {
+		return m, c.verifyWrittenHold(ctx, m.id, tokens[m.id])
 	}, done)
 }
 
 // reboot1by1 checks the right to reboot, then writes and reboots one instance after the other, so that
-// a failure in the middle leaves the rest as they were.
-func (c *call) reboot1by1(ctx context.Context, machines []machine, write func(machine) error, done string) error {
+// a failure in the middle leaves the rest as they were. write returns the machine as verified after the write.
+func (c *call) reboot1by1(ctx context.Context, machines []machine, write func(machine) (machine, error), done string) error {
 	var ids []string
 	for _, m := range machines {
 		ids = append(ids, m.id)
@@ -397,9 +397,12 @@ func (c *call) reboot1by1(ctx context.Context, machines []machine, write func(ma
 		}
 	}
 	for i, m := range machines {
-		err := write(m)
+		verified, err := write(m)
 		if err == nil && c.reboot {
-			if err = c.account.reboot(ctx, false, m.id); err != nil && strings.Contains(done, "install is set") {
+			if len(machines) == 1 {
+				c.statusBeforeReboot = verified.files["status"]
+			}
+			if err = c.account.reboot(ctx, false, m.id); err != nil && !verified.hold && operatorInstallPending(verified) {
 				err = fmt.Errorf("%s and %s was NOT rebooted: the next reboot, whoever makes it, starts the install. Run ec2-install-boot instance show %s\n%w",
 					done, m.id, m.id, err)
 			} else if err == nil {
@@ -623,37 +626,37 @@ func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold boo
 	if clearHold {
 		done = "hold is removed"
 	}
-	return c.reboot1by1(ctx, machines, func(m machine) error {
+	return c.reboot1by1(ctx, machines, func(m machine) (machine, error) {
 		if clearHold && filePresent(m.files, "hold") {
 			// Do not release a new install that arrived after the operator's confirmation.
 			current, _, problems, err := c.readbackOperatorMachine(ctx, m)
 			if err != nil {
-				return fmt.Errorf("%s: could not verify S3 before clearing hold: %w", m.id, err)
+				return machine{}, fmt.Errorf("%s: could not verify S3 before clearing hold: %w", m.id, err)
 			}
 			if key := operatorMarkerMismatch(m.files, current.files); key != "" {
-				return fmt.Errorf("%s: %s changed, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
+				return machine{}, fmt.Errorf("%s: %s changed, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
 			}
 			if len(problems) != 0 {
-				return operatorRequestRefused(m.id, problems)
+				return machine{}, operatorRequestRefused(m.id, problems)
 			}
 			if err := c.deleteHold(ctx, m); err != nil {
-				return err
+				return machine{}, err
 			}
 		}
 		out, state, errs, err := c.readbackOperatorMachine(ctx, m)
 		if err != nil {
-			return fmt.Errorf("%s: could not verify S3, so do not reboot: %w", m.id, err)
+			return machine{}, fmt.Errorf("%s: could not verify S3, so do not reboot: %w", m.id, err)
 		}
 		if state == 0 {
-			return fmt.Errorf("%s: invalid S3 request, so do not reboot: %s. Run ec2-install-boot instance show %s",
+			return machine{}, fmt.Errorf("%s: invalid S3 request, so do not reboot: %s. Run ec2-install-boot instance show %s",
 				m.id, strings.Join(errs, "; "), m.id)
 		}
 		want := afterClearHold(m, clearHold)
 		if key := operatorMarkerMismatch(want.files, out.files); key != "" {
-			return fmt.Errorf("%s: %s changed, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
+			return machine{}, fmt.Errorf("%s: %s changed, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
 		}
 		c.say("%s: %s. Next boot: %s", out.label(), done, operatorCurrentNextSentence(out))
-		return c.verifyHold(ctx, m.id, want.holdVersion)
+		return out, c.verifyHold(ctx, m.id, want.holdVersion)
 	}, done)
 }
 
@@ -737,13 +740,13 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 		return refusal{yes: true, confirmation: confirmation, msg: fmt.Sprintf("nothing was written:\n%s\nTo go on: %s --yes", strings.Join(cautions, "\n"), c.typed)}
 	}
 	done := operatorRequestDone(req)
-	return c.reboot1by1(ctx, machines, func(m machine) error {
+	return c.reboot1by1(ctx, machines, func(m machine) (machine, error) {
 		out, err := c.writeOperatorRequest(ctx, m, req)
 		if err != nil {
-			return err
+			return machine{}, err
 		}
 		c.say("%s: %s. Next boot: %s", out.label(), done, operatorCurrentNextSentence(out))
-		return c.verifyHold(ctx, m.id, object{})
+		return out, c.verifyHold(ctx, m.id, object{})
 	}, done)
 }
 

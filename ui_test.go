@@ -518,7 +518,16 @@ func TestUIDefinitions(t *testing.T) {
 		t.Errorf("the 412 wrote: %s", got)
 	}
 	u.want(u.call("PUT", "/api/definitions/db", `{"keys":{"TRANSITION":"switchroot"}}`, "If-Match", `"wrong"`), http.StatusPreconditionFailed)
+	etag = u.want(u.call("GET", "/api/definitions/db", ""), 200).json()["ETAG"].(string)
+	before := u.bucket()
+	u.want(u.call("PUT", "/api/definitions/db", `{"keys":{"TRANSITION":"kexec\nSTAGE0_SCRIPTS=missing.sh"}}`, "If-Match", etag), 400, "line break")
+	if !maps.Equal(before, u.bucket()) {
+		t.Fatal("invalid setting changed the bucket")
+	}
+	u.write("definitions/db/notes.txt", "keep")
 	u.want(u.call("DELETE", "/api/definitions/db", ""), 200, "db: deleted")
+	u.has(definitionFile("db"), false)
+	u.has("definitions/db/notes.txt", true)
 }
 
 func TestUIScripts(t *testing.T) {
@@ -561,4 +570,58 @@ func TestUIStatus(t *testing.T) {
 	if strings.ContainsAny(dirty, "\x00\xff") || !strings.HasPrefix(dirty, "visible") {
 		t.Errorf("STATUS_LOG control characters: %q", dirty)
 	}
+}
+
+func TestUIBodyLimit(t *testing.T) {
+	u := newUI(t)
+	const limit = 1 << 20
+	const path = "/api/scripts/long.sh"
+	body := strings.Repeat("x", limit)
+	u.want(u.call("PUT", path, body), 200)
+	version := func() string {
+		return u.want(u.call("GET", path, ""), 200).json()["etag"].(string)
+	}
+	etag := version()
+	u.want(u.call("PUT", path+"?yes=true", "y"+body, "If-Match", etag), 400, "1048576")
+	if version() != etag || u.bucket()["scripts/long.sh"] != body {
+		t.Error("oversized replacement changed script")
+	}
+	keys := `{"keys":{"TRANSITION":"kexec"}}`
+	keys += strings.Repeat(" ", limit-len(keys))
+	u.want(u.call("POST", "/api/definitions/limit", keys), 200)
+	u.want(u.call("POST", "/api/definitions/over", keys+"!"), 400, "1048576")
+	u.has(definitionFile("over"), false)
+}
+
+func TestUIWorkflowDeniedSettings(t *testing.T) {
+	u := newUI(t)
+	u.Instances["i-1"].Volumes = append(u.Instances["i-1"].Volumes, "/dev/sdc")
+	u.write("instances/i-1/status", statusBody(starts, "disk1", "running", ""))
+	u.write(ownDisk2, "TRANSITION=kexec\n")
+	u.Fail = func(call string) (int, string) {
+		if call == "s3:GetObject "+ownDisk2 {
+			return 403, "AccessDenied"
+		}
+		return 0, ""
+	}
+	u.want(u.call("POST", "/api/instances/install", `{"ids":["i-1"],"disk":"2"}`), 502, "AccessDenied")
+	u.want(u.call("POST", "/api/workflows/i-1/deploy", `{"disk":"2"}`), 502, "AccessDenied")
+	u.has("instances/i-1/disk2/install", false)
+	u.write("instances/i-1/disk2/install", "")
+	u.want(u.call("POST", "/api/workflows/i-1/resume", `{}`), 502, "AccessDenied")
+	u.has("instances/i-1/disk2/install", true)
+}
+
+func TestUIDeleteChangedDefinition(t *testing.T) {
+	u := newUI(t)
+	key := definitionFile("unused")
+	u.write(key, "TRANSITION=kexec\n")
+	u.Fail = func(call string) (int, string) {
+		if call == "s3:DeleteObject "+key {
+			u.write(key, "TRANSITION=switchroot\n")
+		}
+		return 0, ""
+	}
+	u.want(u.call("DELETE", "/api/definitions/unused", ""), 412)
+	u.has(key, true)
 }
