@@ -10,9 +10,7 @@ const WEB4 = 'i-0e52f1a6b9c3d7480';
 const DB1 = 'i-0c18e5f3d7a9b4262';
 const API1 = 'i-09d3a7c5e1f8b2640';
 const API2 = 'i-03f6b8d2a4e917c5d';
-const SLOW = 60000;
 
-let page0;
 const problems = [];
 // The refusals of the API are answers with status 409 and 412, and the test makes one 502. The browser logs them as errors, and the test asks for them.
 const expected = /Failed to load resource: the server responded with a status of (409|412|502)/;
@@ -27,11 +25,9 @@ function watch(page, name) {
     if ((m.type() === 'error' || m.type() === 'warning') && !expected.test(m.text())) problems.push(`${name}: console ${m.type()}: ${m.text()}`);
   });
   page.on('pageerror', e => problems.push(`${name}: page error: ${e.message}`));
-  page.on('requestfailed', r => problems.push(`${name}: request failed: ${r.url()} ${r.failure()?.errorText}`));
+  // A reload aborts the check of the installation that still runs.
+  page.on('requestfailed', r => (r.failure()?.errorText === 'net::ERR_ABORTED' && r.url().endsWith('/verify')) || problems.push(`${name}: request failed: ${r.url()} ${r.failure()?.errorText}`));
 }
-
-// onlyOff says whether there is a button for the selector and every one of them is off.
-const onlyOff = sel => page0.evaluate(s => { const l = [...document.querySelectorAll(s)]; return l.length > 0 && l.every(b => b.disabled); }, sel);
 
 function same(got, want, what) {
   if (got !== want) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -41,19 +37,6 @@ async function instanceApi(id) {
   const r = await fetch(BASE + 'api/instances/' + encodeURIComponent(id));
   if (!r.ok) throw new Error(`instance ${id}: ${r.status}`);
   return r.json();
-}
-
-function samePostBodies(got, want, what) {
-  same(got.length, want.length, what + ' length');
-  for (let i = 0; i < want.length; i++) {
-    const g = got[i];
-    const w = want[i];
-    same(JSON.stringify(g.ids), JSON.stringify(w.ids), what);
-    for (const k of Object.keys(w)) {
-      if (k === 'ids') continue;
-      same(g[k], w[k], `${what}[${i}].${k}`);
-    }
-  }
 }
 
 async function waitForServer() {
@@ -71,7 +54,6 @@ async function waitForServer() {
   const browser = await chromium.launch();
   const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   const page = await context.newPage();
-  page0 = page;
   watch(page, 'page');
   // The pictures have no toast of an earlier step, and the bar of the form is in the page, not over it.
   const shot = async (name, fullPage = true) => {
@@ -86,13 +68,7 @@ async function waitForServer() {
     await page.locator('main h1', { hasText: heading }).first().waitFor();
   };
   const dialog = page.locator('#dlg');
-  const machinePill = text => page.locator('#machine .title .pill').filter({ hasText: text });
   const statusLog = () => page.locator('#machine pre.lines.raw');
-  const settled = async (state, what) => {
-    await machinePill(state).waitFor({ timeout: SLOW });
-    await page.locator('.note', { hasText: 'Reading again' }).waitFor({ state: 'detached', timeout: SLOW });
-    console.log('ok:', what);
-  };
 
   // A failed save or refresh must never trigger a second write.
   async function saveOutcomes(path, readPath, field, button) {
@@ -106,26 +82,19 @@ async function waitForServer() {
     await page.route(target, route => {
       if (route.request().method() !== 'PUT') return route.fallback();
       writes++;
-      if (writes === 1 && path === 'instances') return route.fulfill({ status: 412, json: { error: 'the change is already written, but disk settings changed' } });
       if (writes === 1) return route.fulfill({ status: 409, json: { error: 'write refused' } });
       if (writes === 2) return route.fulfill({ status: 200, body: '{' });
       if (writes === 3) return route.fulfill({ status: 502, json: { error: 'the change is already written, but the fleet could not be read back', output: 'file saved' } });
-      return route.fulfill({ json: { output: 'Next boot: the memory OS stays' } });
+      return route.fulfill({ json: { output: 'file saved' } });
     });
-    const conflict = path === 'instances' ? 'already written' : 'write refused';
-    for (const message of [conflict, 'Save outcome unknown', 'fleet could not be read back', 'Saved, but']) {
+    for (const message of ['write refused','Save outcome unknown', 'fleet could not be read back', 'Saved, but']) {
       await save.click();
       if (path === 'definitions/web') await dialog.getByText('Confirm shared change').click();
       const notice = page.locator('main .note', { hasText: message });
       await notice.waitFor({ timeout: 5000 });
-      if (message === 'already written') same(await page.getByText('Nothing was written', { exact: false }).count(), 0, 'no contradictory save message');
       if (message === 'fleet could not be read back') {
         same(await notice.getByText('file saved').count(), 1, button + ' keeps the write result');
         if (!await notice.getByRole('button', { name: 'Load it again' }).isVisible()) problems.push(button + ' offers no reload after a failed fleet check');
-      }
-      if (message === 'Saved, but' && path === 'instances') {
-        if (!(await notice.innerText()).includes('Next boot:')) problems.push('failed refresh hides the next boot');
-        if (!await page.locator('.toast', { hasText: 'Next boot:' }).isVisible()) problems.push('disk save waited for refresh to show the result');
       }
       same(await input.inputValue(), 'keep my edit', button + ' keeps edits');
       same(await save.isEnabled(), true, button + ' unlocks');
@@ -158,20 +127,11 @@ async function waitForServer() {
     const list = '**/api/instances';
     const detail = list + '/' + WEB1;
     let reads = 0;
-    const changes = [];
     await page.route(list, route => {
-      if (route.request().method() === 'PUT') {
-        changes.push(route.request().postDataJSON());
-        rows[0].DISK2_DEFINITION = changes.at(-1).keys.DEFINITION;
-        return route.fulfill({ json: { output: 'Saved' } });
-      }
       reads++;
       return route.fulfill({ json: rows });
     });
-    const ownImage = 'docker.io/config0/ec2-boot-image-rocky:8-stage2';
-    await page.route(detail, route => route.fulfill({ json: {
-      ...rows[0], DISK2_STAGE2_IMAGE: ownImage, DISK2_STAGE2_IMAGE_FROM: `instances/${WEB1}/disk2/definition.env`,
-    } }));
+    await page.route(detail, route => route.fulfill({ json: rows[0] }));
     const nav = page.locator('#nav');
     const item = name => nav.getByRole('link', { name, exact: true });
     const machines = nav.locator('[data-page="machines"]');
@@ -205,49 +165,12 @@ async function waitForServer() {
       same(await page.locator('.dot.up').getAttribute('title'), '1 tried OS 1, 1 tried OS 2', 'both attempted disks');
       await page.mouse.move(0, 0);
       await shot('teams');
-      const slots = page.locator('#rows tr', { hasText: 'keeper-01' }).locator('.rail button');
-      await slots.first().press('Enter');
-      await dialog.getByText('Memory OS', { exact: true }).waitFor();
-      same(await dialog.locator('select').count(), 0, 'disk 0 has no definition');
-      await dialog.getByText('Close').click();
-      await slots.nth(1).click();
-      await dialog.locator('select').selectOption('default');
-      await dialog.getByText('Cancel').click();
-      same(changes.length, 0, 'inspection and cancel do not write');
-      await slots.nth(2).click();
-      const saveDef = dialog.getByRole('button', { name: 'Review change' });
-      await saveDef.waitFor();
-      same(await saveDef.isDisabled(), true, 'opening a disk does not enable a write');
-      await dialog.locator('select').selectOption('default');
-      await shot('disk-dialog', false);
-      await saveDef.click();
-      await dialog.getByText('Change disk 2 on keeper-01?').waitFor();
-      await dialog.getByText(WEB1).waitFor();
-      await dialog.locator('.image-ref', { hasText: 'stage2' }).waitFor();
-      await dialog.locator('.note').getByText(ownImage, { exact: true }).waitFor();
-      same(changes.length, 0, 'review does not write');
-      await dialog.getByText('Cancel').click();
-      same(changes.length, 0, 'cancel at confirmation does not write');
-      await slots.nth(2).click();
-      await dialog.locator('select').selectOption('default');
-      await saveDef.click();
-      await dialog.getByText('Confirm disk change').click();
-      await slots.nth(2).getByText('default').waitFor();
-      same(JSON.stringify(changes), JSON.stringify([{ ids: [WEB1], disk: '2', keys: { DEFINITION: 'default' } }]), 'one disk changes');
-      await check('keeper', pair);
-      same(await slots.nth(2).evaluate(el => el === document.activeElement), true, 'save returns focus to disk 2');
+      same(await page.locator('#rows button').count(), 0, 'the disks in the list can only be read');
       await page.locator('#theme').click();
       await shot('teams-light');
       await page.locator('#theme').click();
-
-      await slots.nth(1).click();
-      await dialog.locator('select').selectOption('-');
-      await saveDef.click();
-      await dialog.getByText('Use the role default').waitFor();
       await page.goBack();
       await check('clickhouse', 'extra,' + pair + ',server');
-      same(await dialog.isVisible(), false, 'Back cancels the confirmation for the old scope');
-      same(changes.length, 1, 'Back does not write again');
       await page.check('#pending');
       same(await page.locator('#rows .name').innerText(), 'server', 'pending filter within the application');
       await item('keeper').click();
@@ -262,23 +185,8 @@ async function waitForServer() {
       await page.locator('#rows [data-l="State"]').click();
       await page.locator('#machine h1', { hasText: 'keeper-01' }).waitFor();
       same(await item('keeper').getAttribute('aria-current'), 'page', 'detail keeps the selected role');
-      // Open the role while the machine settings write is still in flight.
-      await page.locator('#machine .rail button').nth(2).click();
-      await page.selectOption('#own-2-DEFINITION', 'api');
-      await page.fill('#own-2-STAGE2_IMAGE', '');
-      await page.getByRole('button', { name: 'Save disk 2 settings' }).click();
-      await dialog.getByText('Remove override').waitFor();
-      same((await dialog.innerText()).includes(ownImage), false, 'a removed override will not stay in effect');
-      let sendDisk;
-      const saving = new Promise(resolve => { sendDisk = resolve; });
-      await page.route(list, sendDisk, { times: 1 });
-      await dialog.getByText('Confirm disk change').click();
-      const write = await saving;
       await page.locator('#crumbs').getByRole('link', { name: 'keeper' }).click();
       await check('keeper', 'keeper-01');
-      await slots.nth(2).getByText('default').waitFor();
-      await write.fallback();
-      await slots.nth(2).getByText('api').waitFor();
       await page.fill('#q', '');
       await page.getByRole('button', { name: 'S3 map' }).click();
       same((await page.locator('.map-machine .name').allInnerTexts()).join(), pair, 'map keeps the selected role');
@@ -345,7 +253,7 @@ async function waitForServer() {
       await check('keeper', pair);
       same(await machines.locator('.num').innerText(), '9', 'late read cannot overwrite the menu');
 
-      // A script preview from a previous page must never share a disk confirmation.
+      // A script preview from a previous page must never open on a machine. Its actions wait until the upload has its answer.
       await open('#/new-script', 'Upload a script');
       await page.fill('#sn', '10-hostname.sh');
       let preview;
@@ -354,30 +262,11 @@ async function waitForServer() {
       await page.getByRole('button', { name: 'Upload the script' }).click();
       const upload = await uploading;
       await machines.click();
-      await slots.nth(1).click();
       await page.locator('#rows .name', { hasText: 'keeper-01' }).click();
-      await page.locator('#s-own-1 button:disabled').waitFor({ state: 'attached' });
+      await page.locator('#machine-install:disabled').waitFor();
       await upload.fulfill({ status: 409, json: { error: 'different script', need_yes: true } });
-      await page.locator('#s-own-1 button:enabled').waitFor({ state: 'attached' });
+      await page.locator('#machine-install:enabled').waitFor();
       same(await dialog.isVisible(), false, 'late script preview discarded');
-      same(changes.length, 2, 'upload cannot submit a disk change');
-
-      // Open the same machine before the list's confirmed disk change reaches S3.
-      await machines.click();
-      await slots.nth(2).click();
-      await dialog.locator('select').selectOption('web');
-      await saveDef.click();
-      let sendQuick;
-      const quickSave = new Promise(resolve => { sendQuick = resolve; });
-      await page.route(list, sendQuick, { times: 1 });
-      await dialog.getByText('Confirm disk change').click();
-      const quickWrite = await quickSave;
-      await page.locator('#rows tr', { hasText: 'keeper-01' }).locator('[data-l="State"]').click();
-      await page.locator('#rows').waitFor({ state: 'detached' });
-      await quickWrite.fallback();
-      await page.locator('#machine .head button:enabled', { hasText: 'Install' }).waitFor();
-      same(await page.locator('#machine .head .meta a').nth(1).innerText(), 'web', 'Install sees the confirmed disk 2 definition');
-      same(await page.locator('#own-2-DEFINITION option').first().textContent(), 'no change (now web)', 'disk settings use the saved definition');
       await open('#/check', 'Bucket check');
     } finally {
       await page.unroute(list);
@@ -465,14 +354,11 @@ async function waitForServer() {
       await page.locator('#theme').click();
       await page.setViewportSize(desktop);
       await page.getByRole('button', { name: 'List', exact: true }).click();
-      await boot('web-04').locator('button').nth(1).click();
-      await dialog.getByText('Disk 1 already has an install request.', { exact: false }).waitFor();
-      await dialog.getByText('Cancel').click();
       await shot('phases-list');
       await page.locator('#theme').click();
       await checkBoot();
-      same(await row('db-01').locator('.rail button').count(), 2, 'memory and one OS disk');
-      same(await row('web-02').locator('.rail button').count(), 3, 'memory and two OS disks');
+      same(await row('db-01').locator('.rail > span').count(), 2, 'memory and one OS disk');
+      same(await row('web-02').locator('.rail > span').count(), 3, 'memory and two OS disks');
       await shot('phases-list-light');
       await page.setViewportSize({ width: 360, height: 800 });
       same(await page.evaluate(() => document.documentElement.scrollWidth), 360, 'phase list fits the phone');
@@ -497,11 +383,10 @@ async function waitForServer() {
     const base = await instanceApi(API1);
     const failure = 'stage 1 could not start its OS: missing init. Staying in the memory OS once';
     const snapshot = patch => page.route(path, route => route.fulfill({ json: { ...base, ...patch } }), { times: 1 });
-    const refresh = async patch => {
+    const reopen = async patch => {
+      await open('#/check', 'Bucket check');
       await snapshot(patch);
-      const old = await page.locator('#read-age time').getAttribute('datetime');
-      await page.getByRole('button', { name: 'Refresh' }).click();
-      await page.locator('#read-age time[datetime="' + old + '"]').waitFor({ state: 'detached' });
+      await open('#/machines/' + API1, 'api-01');
     };
     const stage = n => page.locator('#s-stage' + n);
     const openStages = () => page.locator('.stage[open]').evaluateAll(nodes => nodes.map(n => n.id).join());
@@ -520,29 +405,23 @@ async function waitForServer() {
     await shot('machine-failure');
     await stage(0).locator('#s-install-scripts > summary').click();
     await stage(0).getByText('10-prepare.sh → 50-install.sh').waitFor();
-    await stage(0).locator('#s-install-scripts > summary').click();
-    await refresh({ STATUS_LOG: [], SSM: 'Unknown', SSM_LAST_PING: null,
+    await reopen({ STATUS_LOG: [],SSM: 'Unknown', SSM_LAST_PING: null,
       ERRORS: ['Missing image pair'], WARNINGS: ['Check kernel options'] });
     await page.locator('#machine .note', { hasText: 'Missing image pair' }).waitFor();
     await page.locator('#machine .note', { hasText: 'Check kernel options' }).waitFor();
     await stage(0).getByText('No log lines in the report.').waitFor();
     same(await page.locator('.ssm').innerText(), 'SSM Unknown', 'missing ping time');
-    await refresh({ STATUS: '', STATUS_SINCE: '', CURRENT_BOOT: 'unknown', SYNC: '', SSM: null, SSM_LAST_PING: null });
+    await reopen({ STATUS: '',STATUS_SINCE: '', CURRENT_BOOT: 'unknown', SYNC: '', SSM: null, SSM_LAST_PING: null });
     same(await openStages(), '', 'no stage assumed without a report');
     same(await page.locator('.ssm').innerText(), 'SSM not read', 'SSM read unavailable');
     const attempt = { STATUS: 'starts', CURRENT_BOOT: 'disk1', SYNC: 'in sync', STATUS_SINCE: '2020-01-01T00:00:00Z',
       SSM: 'Online', SSM_LAST_PING: new Date().toISOString(), STATUS_LOG: [] };
-    await refresh(attempt);
-    same(await openStages(), 's-stage1', 'refresh follows the latest report');
+    await reopen(attempt);
+    same(await openStages(), 's-stage1', 'the page follows the latest report');
     await stage(1).getByText('Tried to start OS 1').waitFor();
     same(await stage(1).locator('time').getAttribute('title'), attempt.STATUS_SINCE, 'report age uses the upload');
     await stage(2).getByText(/Boot unverified/).waitFor();
     same(await stage(2).locator('.kv').first().isVisible(), false, 'a recent ping cannot select stage 2');
-    await page.route('**/api/workflows/' + API1 + '/watch', route =>
-      route.fulfill({ json: { code: 0, output: 'disk1 done' } }), { times: 1 });
-    await snapshot(attempt);
-    await page.locator('#wf-watch').click();
-    await page.locator('#workflow-watch-note .note', { hasText: 'disk1 done' }).waitFor();
     await page.setViewportSize({ width: 360, height: 800 });
     await stage(1).locator('summary').first().click();
     await stage(2).locator('summary').press('Enter');
@@ -550,65 +429,18 @@ async function waitForServer() {
     same(await openStages(), 's-stage2', 'keyboard selects the installed image details');
     same(await page.evaluate(() => document.documentElement.scrollWidth), 360, 'stages fit the phone');
     await shot('machine-stage2-phone', false);
-    await refresh({ ...attempt, EC2_STATE: 'stopped', SSM: 'Stale' });
-    same(await page.locator('#workflow-watch-note').innerText(), '', 'a changed SSM result retires the old watch verdict');
-    same(await openStages(), 's-stage2', 'refresh retains explicit stage selection');
+    await reopen({ ...attempt, EC2_STATE: 'stopped', SSM: 'Stale' });
     same(await page.locator('.ssm').innerText().then(s => s.includes('Stale')), true, 'SSM state comes from Go');
-    same(await page.locator('.rail .now').count(), 0, 'stopped machine has only history');
     await page.setViewportSize({ width: 1400, height: 900 });
-    await open('#/machines', 'Machines');
-    await snapshot({ STATUS: 'runs', SYNC: 'in sync', REQUESTED_BOOT: 'disk0', DISK1_INSTALL: true, NEXTBOOT: 'disk1',
+    await reopen({ STATUS: 'runs', SYNC: 'in sync', REQUESTED_BOOT: 'disk0', DISK1_INSTALL: true, NEXTBOOT: 'disk1',
       DISK1_INSTALL_SINCE: base.STATUS_SINCE, STATUS_LOG: ['pulling the image', 'registry connection refused'] });
-    await open('#/machines/' + API1, 'api-01');
-    let holdPoll;
-    const poll = new Promise(resolve => { holdPoll = resolve; });
-    await page.route(path, holdPoll, { times: 1 });
     await stage(0).locator('.tail', { hasText: 'registry connection refused' }).waitFor();
     await page.locator('#s-request > summary').click();
     const next = page.locator('#s-request tr', { hasText: 'nextboot' });
     same((await next.innerText()).includes('never'), false, 'nextboot has no reported time');
-    await page.locator('#machine .rail button').nth(1).click();
-    await page.fill('#own-1-STAGE2_IMAGE', 'rocky:9');
-    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await dialog.getByText('Confirm disk change').waitFor();
-    await (await poll).fulfill({ status: 502, json: { error: 'Polling failed' } });
-    await page.locator('main .note', { hasText: 'Polling failed' }).waitFor();
-    same(await dialog.isVisible(), false, 'failed poll cancels the disk confirmation');
-    same(await onlyOff('button[data-act]'), true, 'failed automatic read locks actions');
-    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'failed read stops polling notice');
-    await page.getByRole('button', { name: 'Read it again' }).click();
-    await page.locator('#machine-install:enabled').waitFor();
-    same(await next.count(), 0, 'retry reads the actual request');
-    same(await page.inputValue('#own-1-STAGE2_IMAGE'), 'rocky:9', 'retry keeps the unconfirmed draft');
-
-    // The memory OS can report a failed first install while Advice is still in flight.
-    const installing = { PREPARING: true, STATUS: 'runs', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk0',
-      SYNC: 'in sync', DISK1_INSTALL: true };
-    await refresh(installing);
-    const advice = '**/api/workflows/' + API1;
-    const waiting = { output: 'Wait for the memory OS to finish the first install.' };
-    await snapshot({ ...installing, STATUS: 'stays', STATUS_LOG: ['first install failed'] });
-    await page.route(advice, route => route.fulfill({ json: waiting }), { times: 1 });
-    await page.locator('#wf-advice').click();
-    await page.locator('#workflow-out pre', { hasText: waiting.output }).waitFor();
-    let releaseAdvice;
-    const gate = new Promise(resolve => { releaseAdvice = resolve; });
-    await page.route(advice, async route => {
-      await gate;
-      await route.fulfill({ json: waiting });
-    });
-    const pending = page.waitForRequest(advice);
-    await page.locator('#wf-advice').click();
-    await pending;
-    await stage(0).locator('.tail', { hasText: 'first install failed' }).waitFor();
-    same(await page.locator('#workflow-out').innerText(), '', 'stays retires advice for runs');
-    releaseAdvice();
-    await page.locator('#wf-advice:enabled').waitFor();
-    await page.unroute(advice);
-    same(await page.locator('#workflow-out').innerText(), '', 'late advice for runs is discarded');
-    same(writes.length, 0, 'stage inspection and refresh make no changes');
+    same(writes.length, 0, 'inspection makes no changes');
     page.off('request', record);
-    console.log('ok: report, phone stage inspection, ages and failed polling');
+    console.log('ok: report, phone stage inspection and ages');
   }
 
   async function followInstall() {
@@ -620,9 +452,11 @@ async function waitForServer() {
     await tab.clock.install({ time: ago(60) });
     await tab.clock.pauseAt(new Date(now));
     let reads = 0;
+    let finished = false;
     await tab.route('**/api/instances/' + WEB1, route => {
       reads++;
-      return route.fulfill({ json: { ...m, STATUS: 'runs', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk0',
+      if (finished) return route.fulfill({ json: m });
+      return route.fulfill({ json: { ...m, PROGRESS: 'pending', PROGRESS_GOAL: 'disk2', PROGRESS_REASON: 'the memory OS installs',STATUS: 'runs', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk0',
         SSM: 'Online', SSM_LAST_PING: ago(599), STATUS_SINCE: ago(10), DISK1_INSTALL: reads === 1, DISK2_INSTALL: true,
         DISK1_INSTALL_SINCE: ago(150), DISK2_INSTALL_SINCE: ago(150), NEXTBOOT: 'disk2',
         STATUS_LOG: reads === 1 ? ['looking up the images', 'writing the stage 1 files to disk 0'] : ['installed disk 1', 'preparing disk 2'] } });
@@ -638,46 +472,44 @@ async function waitForServer() {
     same(await tab.locator('.ssm').innerText(), 'SSM Online · 10m ago', 'age changes without reclassifying SSM');
     same(reads, 1, 'age changes do not fetch the machine');
     await tab.locator('#s-stage2 > summary').click();
-    await tab.locator('#s-deploy > summary').click();
-    await tab.selectOption('#workflow-disk', '2');
-    await tab.selectOption('#workflow-definition', 'api');
-    await tab.selectOption('#workflow-boot', '1');
-    await tab.locator('.rail button').nth(2).press('Enter');
-    const draft = tab.locator('#own-2-KERNEL_OPTIONS');
-    await draft.fill('quiet splash');
-    await draft.press('Shift+Home');
-    const editing = () => draft.evaluate(el => [el === document.activeElement, el.value, el.selectionStart, el.selectionEnd, scrollY].join());
-    const before = await editing();
+    const values = tab.locator('#s-values > summary');
+    await values.press('Enter');
+    const reading = () => values.evaluate(el => [el === document.activeElement, el.parentElement.open, scrollY].join());
+    const before = await reading();
     await tab.clock.fastForward(1000);
     await tab.locator('.tail', { hasText: 'preparing disk 2' }).waitFor();
-    same(await editing(), before, 'poll preserves focus, draft, selection and scroll');
+    same(await reading(), before, 'a read keeps the focus, the open section and the scroll position');
     same(await tab.locator('#s-next time').count(), 1, 'only disk 2 remains pending');
-    same(await tab.locator('#s-stage2 .kv').first().isVisible(), true, 'poll keeps chosen stage open');
-    same((await tab.locator('#s-deploy select').evaluateAll(fields => fields.map(s => s.value))).join(), '2,api,1', 'poll keeps workflow choices');
-    // Even after a successful retry, a preview from before the failed poll has expired.
-    await tab.route('**/api/instances/' + WEB1, route => route.fulfill({ status: 502, json: { error: 'Poll failed' } }), { times: 1 });
+    same(await tab.locator('#s-stage2 .kv').first().isVisible(), true, 'a read keeps the chosen stage open');
+
+    // A preview from before a failed read has expired, also after the next read works.
+    finished = true;
+    await tab.clock.fastForward(3000);
+    await tab.locator('#machine-boot:enabled').waitFor();
     let releasePreview;
     const gate = new Promise(resolve => { releasePreview = resolve; });
-    await tab.route('**/api/instances/install', async route => {
+    const bootPath = '**/api/machines/' + WEB1 + '/boot';
+    await tab.route(bootPath, async route => {
       await gate;
-      await route.fulfill({ status: 409, json: { error: 'Confirm the wipe', need_yes: true } });
+      await route.fulfill({ status: 409, json: { error: 'Confirm the boot', need_yes: true, confirmation: 'old',
+        preview: { instance_id: WEB1, disk: 0 } } });
     });
-    const preview = tab.waitForRequest('**/api/instances/install');
-    await tab.locator('#machine-install').click();
+    await tab.locator('#machine-boot').click();
+    await tab.locator('#dlg input[name=disk][value="0"]').check();
+    const preview = tab.waitForRequest(bootPath);
     await tab.locator('#dlg button[value=ok]').click();
     await preview;
+    await tab.route('**/api/instances/' + WEB1, route => route.fulfill({ status: 502, json: { error: 'Read failed' } }), { times: 1 });
+    await tab.clock.fastForward(30000);
+    await tab.locator('.note', { hasText: 'This page is old' }).waitFor();
     await tab.clock.fastForward(3000);
-    await tab.getByRole('button', { name: 'Read it again' }).click();
-    await tab.locator('#refresh').waitFor();
+    await tab.locator('.note', { hasText: 'This page is old' }).waitFor({ state: 'detached' });
     releasePreview();
-    await tab.locator('#dlg[open], #machine-install:enabled').first().waitFor();
-    same(await tab.locator('#dlg').isVisible(), false, 'an expired confirmation cannot retry the install');
-    await tab.clock.fastForward(300000);
-    await tab.getByText(/UI stopped following after 5 minutes/).waitFor();
-    same(await tab.locator('.note', { hasText: 'Reading again' }).count(), 0, 'timeout ends the watch');
+    await tab.locator('#dlg[open], #machine-boot:enabled').first().waitFor();
+    same(await tab.locator('#dlg').isVisible(), false, 'an expired preview cannot be confirmed');
     await tab.waitForLoadState('networkidle');
     await tab.close();
-    console.log('ok: install progress, local clock, poll state and timeout');
+    console.log('ok: install progress, local clock and an expired preview');
   }
 
   try {
@@ -687,9 +519,6 @@ async function waitForServer() {
     await saveOutcomes('definitions/web', 'definitions/web', '#f-KERNEL_OPTIONS', 'Save the definition');
     await open('#/scripts/10-hostname.sh', '10-hostname.sh');
     await saveOutcomes('scripts/10-hostname.sh', 'scripts/10-hostname.sh', '#script-body', 'Save the script');
-    await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#machine .rail button').nth(1).click();
-    await saveOutcomes('instances', 'instances/' + WEB1, '#own-1-KERNEL_OPTIONS', 'Save disk 1 settings');
     await teamFleet();
     await phaseFleet();
 
@@ -710,25 +539,14 @@ async function waitForServer() {
     await page.setViewportSize({ width: 390, height: 844 });
     same(await page.evaluate(() => document.documentElement.scrollWidth), 390, 'machines fit the phone');
     await shot('machines-mobile');
-    const disk = page.locator('#rows tr', { hasText: 'api-01' }).locator('.rail button').nth(1);
+    const disk = page.locator('#rows tr', { hasText: 'api-01' }).locator('.rail > span').nth(1);
     const imageRef = 'docker.io/config0/ec2-boot-image-ubuntu:26.04-stage2';
     same((await disk.getAttribute('title')).includes(imageRef), true, 'hover shows the image');
-    await disk.click();
-    await dialog.waitFor();
-    same(await dialog.locator('.image-ref code').innerText(), imageRef, 'tap reveals full installed image');
-    same(await dialog.locator('.image-ref').evaluate(el => el.scrollWidth <= el.clientWidth), true, 'complete image tag fits the phone');
-    await page.keyboard.press('Escape');
     await page.locator('#menu').click();
     await page.locator('#side').waitFor();
     await page.keyboard.press('Escape');
     await page.locator('#side').waitFor({ state: 'hidden' });
     await page.setViewportSize({ width: 1400, height: 900 });
-    await page.route('**/api/definitions', route => route.fulfill({ status: 502, json: { error: 'Catalog unavailable' } }), { times: 1 });
-    await disk.click();
-    await dialog.getByText('Catalog unavailable', { exact: false }).waitFor();
-    same(await dialog.locator('.image-ref code').innerText(), imageRef, 'image available without definition lookup');
-    same(await dialog.locator('select').count(), 0, 'failed lookup offers no changes');
-    await dialog.getByText('Close').click();
     await page.fill('#q', 'missing');
     await page.locator('#rows .none').waitFor();
     await page.fill('#q', 'web');
@@ -847,10 +665,8 @@ async function waitForServer() {
     await page.locator('#script-body').waitFor();
     await shot('script');
     await open('#/machines/' + WEB1, 'web-01');
-    same(await page.locator('#s-own-1').isVisible(), false, 'settings start folded');
-    same(await page.locator('#own-1-TRANSITION').isVisible(), false, 'disk 1 settings form starts closed');
+    same(await page.locator('#s-values table').first().isVisible(), false, 'settings start folded');
     await page.locator('#s-stage1[open] .kv').getByText(/rocky:9-stage1/).first().waitFor();
-    same(await page.locator('#workflow-disk').isVisible(), false, 'workflow choices start folded');
     same(await page.locator('#s-request table').isVisible(), false, 'requests start folded');
     await shot('machine');
     await page.locator('#theme').click();
@@ -862,290 +678,30 @@ async function waitForServer() {
     await page.locator('#s-values tr', { hasText: 'rocky:9-stage2' }).first().waitFor();
     await page.locator('#s-values > summary').click();
 
-    // Hold, and clear hold, with the reads every 3 seconds
-    await page.getByRole('button', { name: 'Hold', exact: true }).click();
-    await dialog.getByText('touches no OS disk').waitFor();
-    await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
-    await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await settled('Holding', 'hold');
-    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
-    await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
-    await settled('OS 1', 'clear hold');
-
-    // A plain reboot asks first, names the machine, and reads again until OS 1 is back
-    const showBeforeReboot = await instanceApi(WEB1);
-    const sinceBeforeReboot = showBeforeReboot.STATUS_SINCE;
-    // The open tab predates a reboot through the CLI.
-    const rebootPath = '**/api/instances/' + WEB1;
-    await page.route(rebootPath, route => route.fulfill({ json: { ...showBeforeReboot, STATUS_SINCE: '2020-01-01T00:00:00Z' } }), { times: 1 });
-    await page.reload();
-    await page.locator('#s-log summary').click();
-    await statusLog().waitFor();
-    const logAtReboot = await statusLog().innerText();
-    // EC2 can accept a reboot well before the next boot report appears.
-    let reads = 0, reading = false, overlap = false;
-    await page.route(rebootPath, async route => {
-      if (reading) overlap = true;
-      reading = true;
-      const n = ++reads;
-      if (n === 2) await new Promise(resolve => setTimeout(resolve, 3500));
-      if (n === 3) await route.fulfill({ status: 502, json: { error: 'Cannot read the report' } });
-      else if (n <= 4) await route.fulfill({ json: showBeforeReboot });
-      else await route.continue();
-      reading = false;
-    });
-    await page.getByRole('button', { name: 'Reboot', exact: true }).click();
-    await dialog.locator('.who', { hasText: 'web-01' }).filter({ hasText: WEB1 }).waitFor();
-    await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
-    const rebootNotice = page.locator('.note', { hasText: 'Reboot requested' });
-    await rebootNotice.waitFor();
-    same(await rebootNotice.locator('use').getAttribute('href'), '#i-boot', 'boot icon while waiting for a fresh report');
-    same(await page.locator('#machine .boot').getByText('Last 1').isVisible(), true, 'previous boot while awaiting a fresh report');
-    same(await machinePill('Waiting for report').isVisible(), true, 'previous OS is not marked running during reboot');
-    same(await page.locator('#s-now .pill').count(), 0, 'old report carries no matching attempt badge');
-    await shot('phases-reboot', false);
-    await page.getByRole('button', { name: 'Read it again' }).click();
-    await page.locator('#refresh:enabled').waitFor();
-    same(await machinePill('Waiting for report').isVisible(), true, 'retry still waits for a newer boot report');
-    same(await page.locator('#wf-watch').isDisabled(), true, 'manual Watch cannot confirm the previous boot');
-    same(await page.locator('#s-now .pill').count(), 0, 'retry cannot turn the old report into a match');
-    await settled('OS 1', 'reboot');
-    same(await page.locator('#wf-watch').isEnabled(), true, 'Watch is available after the new report');
-    same(await page.locator('#machine .boot .now').getByText('Last 1').isVisible(), true, 'reported disk after reboot');
-    same(await rebootNotice.count(), 0, 'reboot notice clears after a fresh report');
-    same(await page.locator('#s-now .phase-boot use').getAttribute('href'), '#i-boot', 'stage 1 reported a boot');
-    await page.unroute(rebootPath);
-    same(overlap, false, 'a slow status read never overlaps the next poll');
-    same(reads >= 7, true, 'waits for a new report and two stable reads after retry');
-    const showAfterReboot = await instanceApi(WEB1);
-    same(await statusLog().innerText(), logAtReboot, 'status log unchanged across reboot');
-    same(showAfterReboot.STATUS_SINCE !== sinceBeforeReboot, true, 'STATUS_SINCE changed after reboot');
-
-    // Install of one machine: disk and boot are chosen first, and cancel sends nothing
-    let sent = 0;
-    const count = r => { if (r.url().includes('/api/instances/install')) sent++; };
-    page.on('request', count);
-    await page.getByRole('button', { name: 'Install', exact: true }).click();
-    await dialog.locator('#action-disk').waitFor();
-    await page.selectOption('#action-disk', '2');
-    await dialog.getByText('wipes disk 2 and installs').waitFor();
-    await page.selectOption('#action-disk', '1,2');
-    await dialog.getByText('wipes disks 1 and 2').waitFor();
-    await page.selectOption('#action-boot', '2');
-    await dialog.getByRole('button', { name: 'Wipe disks 1 and 2 and install, then boot disk 2 and reboot' }).waitFor();
-    await dialog.getByRole('button', { name: 'Cancel' }).click();
-    await open('#/machines/' + DB1, 'db-01');
-    await page.getByRole('button', { name: 'Boot', exact: true }).click();
-    same(await dialog.locator('#action-disk option[value="2"]').count(), 0, 'no disk 2 to boot');
-    await dialog.getByRole('button', { name: 'Cancel' }).click();
-    await page.getByRole('button', { name: 'Install', exact: true }).click();
-    same(await dialog.locator('#action-disk option').count(), 1, 'only the attached OS disk can be wiped');
-    same(await dialog.locator('#action-boot option[value="2"]').count(), 0, 'no disk 2 after install');
-    await dialog.locator('#action-boot').waitFor();
-    await page.selectOption('#action-boot', '1');
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).waitFor();
-    await page.selectOption('#action-boot', '');
-    await dialog.getByText('The memory OS wipes disk 1').waitFor();
-    same(await onlyOff('button[data-act]'), true, 'the action buttons are off while the dialog is open');
-    same(sent, 0, 'requests before the confirm');
-    same(await dialog.locator('input[type=checkbox]').count(), 1, 'only the reboot box');
-    await shot('install-confirm', false);
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).waitFor();
-    await dialog.locator('input[type=checkbox]').check();
-    await dialog.getByRole('button', { name: 'Cancel' }).click();
-    same(sent, 0, 'requests after cancel');
-    await page.waitForFunction(() => [...document.querySelectorAll('button[data-act]')].some(b => b.textContent === 'Install' && !b.disabled));
-    const dbPosts = [];
-    const recordDb = r => { if (r.method() === 'POST' && r.url().includes('/api/instances/install')) dbPosts.push(JSON.parse(r.postData())); };
-    page.on('request', recordDb);
-    await page.getByRole('button', { name: 'Install', exact: true }).click();
-    await dialog.locator('#action-disk').waitFor();
-    same(await dialog.locator('#action-disk').inputValue(), '1', 'install defaults to disk 1');
-    await page.selectOption('#action-boot', '1');
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
-    await dialog.getByText('disk 1 runs now').waitFor();
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
-    await page.locator('.note', { hasText: 'Reading again' }).waitFor();
-    await settled('OS 1', 'install');
-    samePostBodies(dbPosts, [
-      { ids: [DB1], reboot: true, yes: false, disk: '1', boot: '1' },
-      { ids: [DB1], reboot: true, yes: true, disk: '1', boot: '1' },
-    ], 'db-01 running reinstall');
-    page.off('request', count);
-    page.off('request', recordDb);
-
-    // Pending install is cleared with Boot to the memory OS, which cancels the queued wipe
-    const bootPostOk = () => page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/instances/boot') && r.ok());
-    const disk1InstallRow = () => page.locator('#s-request tr', { hasText: 'disk1/install' });
-    for (const id of [WEB1, WEB2]) {
-      await open('#/machines/' + id, id === WEB1 ? 'web-01' : 'web-02');
-      await page.locator('#machine').waitFor();
-      await page.getByRole('button', { name: 'Install', exact: true }).click();
-      same(await dialog.locator('.who code').innerText(), id, 'only this machine is targeted');
-      await dialog.locator('input[type=checkbox]').uncheck();
-      const install = dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true });
-      await install.click();
-      await dialog.getByText('no next boot disk is set').waitFor();
-      await install.click();
-      await page.locator('#s-request > summary').click();
-      await disk1InstallRow().getByText('set', { exact: true }).waitFor();
-      await page.getByRole('button', { name: 'Boot', exact: true }).click();
-      await dialog.locator('#action-disk').waitFor();
-      await page.selectOption('#action-disk', '0');
-      await dialog.getByText('cancels any hold and any queued install').waitFor();
-      await dialog.locator('input[type=checkbox]').uncheck();
-      await Promise.all([
-        bootPostOk(),
-        dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click(),
-      ]);
-      await disk1InstallRow().getByText('not set').waitFor();
-      const queued = await instanceApi(id);
-      same(queued.REQUESTED_BOOT, 'disk0', 'queued boot clears requested boot');
-      same(!!queued.DISK1_INSTALL, false, 'queued boot clears disk1 install');
-      same(!!queued.DISK2_INSTALL, false, 'queued boot clears disk2 install');
-    }
-    console.log('ok: install');
-
-    // Install is offered on a stopped machine, and the API decides what happens
-    await open('#/machines/' + API2, 'api-02');
-    same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install on a stopped machine');
-    await page.getByRole('button', { name: 'Install', exact: true }).click();
-    await dialog.locator('#action-disk').waitFor();
-    await page.selectOption('#action-boot', '1');
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1', exact: true }).waitFor();
-    same(await dialog.locator('input[type=checkbox]').count(), 0, 'no reboot box for a stopped machine');
-    await dialog.getByRole('button', { name: 'Cancel' }).click();
-    // Later steps start on web-02. web-01 and web-02 have boot/disk0 from booting each into the memory OS. db-01 has no install pending after its install with reboot. api-02 is still stopped.
-
     // An answer that comes after the operator has gone to another page draws nothing there
+    const bootPath = '**/api/machines/' + WEB2 + '/boot';
+    let answer;
+    const asked = new Promise(resolve => { answer = resolve; });
     await open('#/machines/' + WEB2, 'web-02');
-    let slow = true;
-    await page.route('**/api/instances/hold', async route => {
-      if (slow) await new Promise(r => setTimeout(r, 2500));
-      await route.continue();
-    });
-    await page.getByRole('button', { name: 'Hold', exact: true }).click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    const holdDone = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/instances/hold') && r.ok());
-    await Promise.all([
-      holdDone,
-      dialog.getByRole('button', { name: 'Hold', exact: true }).click(),
-    ]);
-    await page.evaluate(id => { location.hash = '#/machines/' + id; }, DB1);
-    await page.locator('main h1', { hasText: 'db-01' }).waitFor();
-    same(await page.locator('main h1').first().innerText(), 'db-01', 'the page of the machine that was opened last');
-    same(await page.getByRole('button', { name: 'Clear hold' }).count(), 0, 'nothing of the other machine is drawn');
-    slow = false;
-    await open('#/machines/' + WEB2, 'web-02');
-    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
-    await page.getByRole('button', { name: 'Hold', exact: true }).waitFor();
-    await page.unroute('**/api/instances/hold');
+    await page.route(bootPath, answer, { times: 1 });
+    await page.locator('#machine-boot').click();
+    await dialog.locator('input[name=disk][value="0"]').check();
+    await dialog.getByRole('button', { name: 'Continue' }).click();
+    const late = await asked;
+    await open('#/machines/' + DB1, 'db-01');
+    await late.fulfill({ status: 409, json: { error: 'Confirm the boot', need_yes: true, confirmation: 'late',
+      preview: { instance_id: WEB2, disk: 0 } } });
+    await page.locator('#machine-boot:enabled').waitFor();
+    same(await dialog.isVisible(), false, 'a late preview of another machine is not shown');
 
-    // An action that was done, and a reading after it that failed
-    let broken = false;
-    await page.route('**/api/instances/' + WEB2, async route => {
-      if (broken) await route.fulfill({ status: 502, contentType: 'application/json', body: '{"error":"EC2 is down"}' });
-      else await route.continue();
-    });
-    await page.getByRole('button', { name: 'Hold', exact: true }).click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    broken = true;
-    await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
-    await page.locator('.note', { hasText: 'The action was done' }).waitFor();
-    await page.locator('.note', { hasText: 'This page is old' }).waitFor();
-    same(await onlyOff('button[data-act]'), true, 'the old page offers no action');
-    await page.locator('#machine .rail button').nth(1).click();
-    await page.fill('#own-1-STAGE2_IMAGE', 'rocky:9');
-    same(await page.locator('#s-own-1 button').isDisabled(), true, 'stale disk save disabled');
-    await page.locator('#s-own-1 form').evaluate(form => form.requestSubmit());
-    same(await dialog.isVisible(), false, 'stale disk submission cannot reach confirmation');
-    broken = false;
-    let sendRetry;
-    const retry = new Promise(resolve => { sendRetry = resolve; });
-    await page.route('**/api/instances/' + WEB2, sendRetry, { times: 1 });
-    await page.getByRole('button', { name: 'Read it again' }).click();
-    const retryRead = await retry;
-    same(await page.locator('#s-own-1 button:enabled').count(), 0, 'retry never unlocks the old disk form');
-    await retryRead.fallback();
-    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().waitFor();
-    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
-    await page.getByRole('button', { name: 'Hold', exact: true }).waitFor();
-    await page.unroute('**/api/instances/' + WEB2);
-    console.log('ok: late answers and a failed reading');
-
-    // Hold without a reboot: the file is written, and nothing reads again
-    await open('#/machines/' + WEB2, 'web-02');
-    await page.getByRole('button', { name: 'Hold', exact: true }).click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Hold', exact: true }).click();
-    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().waitFor();
-    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'no reads without a reboot');
-    await page.getByRole('button', { name: 'Clear hold', exact: true }).first().click();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
-    await page.getByRole('button', { name: 'Hold', exact: true }).waitFor();
-
-    // A reboot is refused while install is pending, and boot to the memory OS clears it
-    await page.getByRole('button', { name: 'Install', exact: true }).click();
-    await dialog.locator('#action-disk').waitFor();
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
-    await dialog.getByText('stays in the memory OS while an OS runs now').waitFor();
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install', exact: true }).click();
-    await page.locator('#s-request > summary').click();
-    await page.locator('#s-request tr', { hasText: 'disk1/install' }).locator('.tag', { hasText: 'set' }).waitFor();
-    same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install is still offered with install pending');
-    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'queued install does not wait for a reboot');
-    const sinceBeforeRebootRefusal = (await instanceApi(WEB2)).STATUS_SINCE;
-    await page.getByRole('button', { name: 'Reboot', exact: true }).click();
-    await dialog.getByRole('button', { name: 'Reboot', exact: true }).click();
-    await dialog.getByText('pending install').waitFor();
-    await dialog.getByRole('button', { name: 'Reboot', exact: true }).waitFor();
+    // A stopped machine: Go says whether an action is possible, and the page shows the reason
+    await open('#/machines/' + API2, 'api-02');
+    await page.locator('#machine-boot').click();
+    await dialog.locator('input[name=disk]').first().waitFor();
+    same(await dialog.locator('input[name=disk]:enabled').count(), 0, 'nothing to boot on a stopped machine');
+    await dialog.getByText('stopped', { exact: false }).first().waitFor();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
-    same((await instanceApi(WEB2)).STATUS_SINCE, sinceBeforeRebootRefusal, 'cancel on need_yes reboot sent no reboot');
-    await page.getByRole('button', { name: 'Boot', exact: true }).click();
-    await dialog.locator('#action-disk').waitFor();
-    await page.selectOption('#action-disk', '0');
-    await dialog.locator('input[type=checkbox]').uncheck();
-    await Promise.all([
-      page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/instances/boot') && r.ok()),
-      dialog.getByRole('button', { name: 'Boot the memory OS', exact: true }).click(),
-    ]);
-    await page.locator('#s-request tr', { hasText: 'disk1/install' }).getByText('not set').waitFor();
-    await page.getByRole('button', { name: 'Install', exact: true }).waitFor();
-    console.log('ok: refusal of a reboot');
-
-    // Disk settings on web-01: kernel options on disk 2 only, then transition on disk 1
-    const moving = await instanceApi(WEB1);
-    Object.assign(moving, { STATUS: 'runs', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk0', SYNC: 'in sync', DISK1_INSTALL: true });
-    await page.route(rebootPath, route => route.fulfill({ json: moving }), { times: 2 });
-    await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#machine .rail button').nth(2).click();
-    const disk1KernelBefore = await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).first().innerText();
-    same(await page.locator('#own-2-DEFINITION').evaluate(el => el === document.activeElement), true, 'disk 2 opens its definition selector');
-    Object.assign(moving, { SYNC: 'needs a reboot', DISK1_INSTALL: false, DISK2_INSTALL: true });
-    await machinePill('Queued').waitFor({ timeout: 8000 });
-    same(await page.locator('#own-2-DEFINITION:focus').count(), 1, 'a status poll keeps keyboard focus');
-    await page.locator('#s-next', { hasText: 'Wipe requested' }).getByText('Disk 2').waitFor();
-    same(await machinePill('Install pending').count(), 0, 'a newer install request is queued');
-    await page.locator('#own-2-KERNEL_OPTIONS').fill('isolcpus=2-7 nohz_full=2-7');
-    await page.getByRole('button', { name: 'Save disk 2 settings' }).click();
-    await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).filter({ hasText: 'isolcpus=2-7' }).filter({ hasText: `instances/${WEB1}/disk2/definition.env` }).waitFor();
-    same(await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).first().innerText(), disk1KernelBefore, 'disk 1 kernel options unchanged');
-    await page.locator('#s-own-1 summary').click();
-    await page.locator('#own-1-TRANSITION').selectOption('kexec');
-    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).filter({ hasText: `instances/${WEB1}/disk1/definition.env` }).waitFor();
-    same(await page.locator('#own-1-TRANSITION').isVisible(), true, 'disk 1 settings stay open after save');
-    await page.locator('#own-1-TRANSITION').selectOption('');
-    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
-    await page.locator('#s-values tr', { hasText: 'TRANSITION' }).first().filter({ hasText: '(the default)' }).waitFor();
-    console.log('ok: values of a machine');
+    console.log('ok: late answers and a stopped machine');
 
     // A definition: look, edit, save, a second save over the first, create, delete
     await open('#/definitions/web', 'web');
@@ -1236,10 +792,10 @@ async function waitForServer() {
     await page.fill('#f-STAGE2_IMAGE', '');
     await saveShared(page);
     await page.locator('#f-STAGE2_IMAGE[placeholder*="definitions/default/"]').waitFor();
-    await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#machine .rail button').nth(1).click();
-    await page.selectOption('#own-1-DEFINITION', 'staging');
-    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await open('#/machines?scope=teams/demo/app/web', 'Machines');
+    await page.getByRole('button', { name: 'Change the default definition' }).click();
+    await dialog.getByLabel('Shared definition').selectOption('staging');
+    await dialog.getByRole('button', { name: 'Review the change' }).click();
     await dialog.getByText('Stage 2 image Inherited on the machine').waitFor();
     same((await dialog.innerText()).includes('rocky:10-stage2'), false, 'review omits standalone fallback');
     await dialog.getByText('Cancel').click();
@@ -1311,7 +867,6 @@ async function waitForServer() {
     // The machine that failed shows its report
     await open('#/machines/' + API1, 'api-01');
     await page.locator('#s-stage0[open] > summary', { hasText: 'Memory OS stayed' }).waitFor();
-    same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'a recovered stays machine does not auto watch');
     await page.locator('.tail', { hasText: 'stage 1 could not boot stage 2' }).waitFor();
     await page.locator('#s-log summary').click();
     await page.locator('#machine pre.lines.raw', { hasText: 'staying in the memory OS' }).waitFor();
@@ -1334,66 +889,37 @@ async function waitForServer() {
         body: JSON.stringify(body),
       });
     });
-    const wfDisk2Opts = () => page.locator('#workflow-disk option[value="2"]').count();
-    const disk2Settings = () => page.locator('#s-own-2').count();
-
-    await routeWeb1Get(body => {
-      body.DISK2_ATTACHED = true;
-      body.DISK2_DEFINITION = null;
-    });
-    await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#s-workflows').waitFor();
-    same(await wfDisk2Opts(), 1, 'disk 2 attached, broken own file: workflow offers disk 2');
-    same(await disk2Settings(), 1, 'disk 2 attached, broken own file: disk 2 settings');
-    await page.unroute(web1Api);
-
-    await routeWeb1Get(body => {
-      body.DISK2_ATTACHED = false;
-      body.DISK2_DEFINITION = 'web';
-    });
-    await page.waitForLoadState('networkidle');
-    await page.reload();
-    await page.locator('#s-workflows').waitFor();
-    same(await wfDisk2Opts(), 0, 'disk 2 detached, definition kept: workflow hides disk 2');
-    same(await disk2Settings(), 1, 'disk 2 detached, definition kept: disk 2 settings');
-    same(await page.locator('#machine .rail').getByText('2', { exact: true }).count(), 0, 'definition alone does not add a slot');
-    await page.unroute(web1Api);
-    console.log('ok: disk 2 UI states');
-
-    for (const [patch, expected] of [
-      [{ CURRENT_BOOT: 'unknown', STATUS: '', SYNC: '' }, 'Boot unknown'],
-      [{ CURRENT_BOOT: 'disk1', STATUS: 'starts', SYNC: 'needs a reboot' }, 'needs a reboot'],
+    for (const [patch, detached] of [
+      [{ DISK2_ATTACHED: true, DISK2_DEFINITION: null }, 0], [{ DISK2_ATTACHED: false, DISK2_DEFINITION: 'web' }, 1],
     ]) {
-      await open('#/machines/' + WEB2, 'web-02');
-      await routeWeb1Get(body => Object.assign(body, patch, { REQUESTED_BOOT: 'disk1', STATE: 3 }));
-      await open('#/machines/' + WEB1, 'web-01');
-      const boot = page.locator('#machine .boot');
-      await page.locator('#machine').getByText(expected, { exact: true }).waitFor();
-      same(await boot.getByText(patch.STATUS ? 'Last 1' : 'Next 1').isVisible(), true, expected);
-      same(await boot.getByText(patch.STATUS ? /^Next / : /^Last /).count(), 0, expected + ' has one disk label');
-      await page.unroute(web1Api);
-    }
-
-    // The API decides membership permissions even when a role is still visible.
-    const missing = 'instances/' + WEB1 + '/assigned/demo/app/web is missing used/' + WEB1;
-    const restricted = {
-      HOLD: true, USED: false, ALLOWED_ACTIONS: ['hold', 'repair'], BOOT_TARGETS: [],
-      ACTION_LIMIT: missing, ERRORS: [missing], DEFINITION_NAMES: [],
-    };
-    for (const patch of [restricted, {
-      ...restricted, ROLE: '', ROLE_ID: '', MEMBERSHIP: 'unassigned', ERRORS: [],
-      ACTION_LIMIT: 'membership "unassigned" requires a verified role assignment',
-    }]) {
       await open('#/machines/' + WEB2, 'web-02');
       await routeWeb1Get(body => Object.assign(body, patch));
       await open('#/machines/' + WEB1, 'web-01');
-      await page.locator('#machine .note', { hasText: patch.ACTION_LIMIT }).waitFor();
-      same((await page.locator('#machine button[data-act]').allInnerTexts()).join(), 'Refresh,Hold,Advice,Watch,Repair', 'recovery and inspection only');
-      same(await page.locator('#s-values form, #s-workflows select').count(), 0, 'no settings or workflow choices');
-      await page.getByRole('button', { name: 'Hold', exact: true }).click();
-      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await page.locator('#disk-2').waitFor();
+      same(await page.locator('#disk-2').getByText('Not attached').count(), detached, 'disk 2 with ' + JSON.stringify(patch));
       await page.unroute(web1Api);
     }
+    // Without evidence no disk is active, and the page says why.
+    await open('#/machines/' + WEB2, 'web-02');
+    await routeWeb1Get(body => Object.assign(body, { ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'the last SSM ping is old' }));
+    await open('#/machines/' + WEB1, 'web-01');
+    await page.locator('#s-disks').getByText('Nobody can tell which OS runs: the last SSM ping is old.').waitFor();
+    same(await page.locator('#s-disks .active').count(), 0, 'no disk is active without evidence');
+    await page.unroute(web1Api);
+    console.log('ok: disk 2 and an unknown OS');
+
+    // The API decides what the membership allows even when a role is still visible.
+    const missing = 'instances/' + WEB1 + '/assigned/demo/app/web is missing used/' + WEB1;
+    const restricted = { HOLD: true, USED: false, ACTION_LIMIT: missing, ERRORS: [missing], DEFINITION_NAMES: [] };
+    await open('#/machines/' + WEB2, 'web-02');
+    await routeWeb1Get(body => Object.assign(body, restricted, { ERRORS: [], INSTALL_CHOICES: [{ disk: 1, refusal: missing }] }));
+    await open('#/machines/' + WEB1, 'web-01');
+    await page.locator('#machine .note', { hasText: missing }).waitFor();
+    await page.locator('#machine-install').click();
+    await dialog.getByText(missing).waitFor();
+    same(await dialog.locator('input[name=disk]:enabled').count(), 0, 'no install without a verified role');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await page.unroute(web1Api);
 
     // web-02 names api on its only disk but still inherits the web template.
     await page.route('**/api/instances', async route => {
@@ -1411,10 +937,6 @@ async function waitForServer() {
     await open('#/machines', 'Machines');
     same(await page.locator('#rows tr', { hasText: 'api-01' }).locator('.image-os').count(), 0, 'custom image ignores registry and definition names');
     same(await page.locator('#rows tr', { hasText: 'api-02' }).locator('.image-os').textContent(), 'Ubuntu', 'a commit is not an OS version');
-    await page.locator('#rows tr', { hasText: 'web-01' }).locator('.rail button').nth(1).click();
-    await dialog.getByText('Close').waitFor();
-    same(await dialog.locator('select').count(), 0, 'no definition editing without set permission');
-    await dialog.getByText('Close').click();
     await page.selectOption('#def', 'web');
     const inherited = page.locator('#rows tr', { hasText: 'web-02' });
     same(await inherited.count(), 1, 'filter includes the inherited template');

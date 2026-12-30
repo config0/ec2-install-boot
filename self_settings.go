@@ -9,11 +9,14 @@ import (
 )
 
 func lookupInstallDisk(ctx context.Context, s reader, id, role string, disk int) (diskBootSettings, error) {
-	w, err := lookupKeysAt(ctx, s, instanceDiskDefinitionFile(id, disk), role)
+	w, install, err := lookupPendingInstall(ctx, s, id, role, disk)
 	if err != nil {
 		return diskBootSettings{}, err
 	}
-	d := diskBootSettings{found: w.found, broken: sanitizeSelfOutput(strings.Join(w.mistakes(), "; "))}
+	d := diskBootSettings{found: w.found, install: install, broken: sanitizeSelfOutput(strings.Join(w.mistakes(), "; "))}
+	if w.broken != "" || install.ID == "" {
+		return diskBootSettings{broken: d.broken}, nil
+	}
 	if err := sortScripts(w.found); err != nil {
 		// lookupKeysAt already included the invalid list in the disk's mistakes.
 		d.found = nil

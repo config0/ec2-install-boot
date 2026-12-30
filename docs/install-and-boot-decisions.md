@@ -1,8 +1,8 @@
 # Install and Boot decisions
 
-**Status: proposed behavior for review.** No implementation is part of this change.
-The [operator guide](../README.md), [disk design](two-os-disks-design.md) and
-[membership design](standby-membership-design.md) describe the current system.
+**Status: implemented.** The [operator guide](../README.md) says how to use it. The
+[disk design](two-os-disks-design.md) and [membership design](standby-membership-design.md) have the file contract.
+[Answers to the open questions](#answers-to-the-open-questions) are at the end.
 
 ## Two actions on one machine
 
@@ -80,7 +80,8 @@ The operator selects an available destination and confirms. Boot never installs 
 * **Disk 0** shows Hold checked. The Go utility writes `hold` to S3 before requesting a
   reboot. If GRUB starts stage 1, stage 1 reads the hold, selects disk 0 and reboots.
   The memory OS stays in RAM and skips installation. Confirm the destination with a fresh
-  memory OS report and SSM evidence. Do not count reboots.
+  memory OS report and SSM evidence. Do not count reboots. On a standby machine this emergency hold ends its
+  eligibility, so the dialog says so first and names the EC2 reboot that keeps the standby hold.
 * **Disk 1 or 2** starts the selected installed OS. The Go utility handles leaving hold
   as part of the boot request. Verify the selected installation through SSM.
 
@@ -161,24 +162,24 @@ Collect and validate every required role field before writing. The Go utility mu
 the complete role before reporting success. A partial role must never be usable as a
 complete role. S3 writes to separate keys can fail independently.
 
-## Questions for adversarial review
+## Answers to the open questions
 
-1. **Active disk evidence.** What evidence is fresh enough to enable Install? If the
-   active disk changes before confirmation, how should the Go utility reject an outdated
-   choice? Unknown state must never be mistaken for a confirmed memory OS boot.
-2. **Installation identity.** Agree on JSON or environment file format, the path inside
-   the OS and the S3 completion key. Candidate paths are `/etc/ec2-install-boot.json` and
-   `instances/<id>/diskN/installed.json`. How should the request pin the stage 1 and
-   stage 2 image pair if a tag changes between confirmation and installation?
-3. **Interrupted operations.** Define the commit point and retry behavior. How does the
-   operator distinguish a pending wipe, a failed install and a completed install awaiting
-   verification after reopening the UI? When can another action safely be offered?
-4. **Complete roles.** Should the Go utility verify the definition first and publish
-   the role ID last, or use a single object? How should a retry handle a partial write
-   without exposing an incomplete role or blocking unrelated machines?
-5. **Parent markers.** How should the Go utility handle a bucket containing existing
-   role paths without parent timestamps? Do not silently create parents during role creation.
-
-Review normal operator paths, including failure and recovery. Check that an install on
-disk 2 leaves disk 1 and shared data intact, that a reinstall gets a new UUID and that a
-changed definition cannot relabel a running OS. No live AWS resources are needed for review.
+1. **Active disk evidence.** A disk is active only when the last report is newer than every request and SSM has heard
+   from the machine after that report, within the last 10 minutes. Otherwise the active disk is unknown, with the reason,
+   and Install is refused. Boot is still possible, so the operator can boot disk 0 and then install. The Go utility reads
+   the machine again on the confirmation and refuses an outdated choice before it writes, also for disk 0. The operator
+   confirms the facts of that reading: the current OS, the active disk and the new OS never come from the older page.
+2. **Installation identity.** One JSON object with the UUID, both image references and both digests. It is the body of
+   `diskN/install`, then `/etc/ec2-install-boot.json` and `diskN/installed.json`. The Go utility looks up the digests when
+   it writes the request, and the memory OS installs by digest. A tag that moves later changes nothing, and neither does a
+   definition that loses its images. The live scripts and other settings must still be valid.
+3. **Interrupted operations.** Writing `diskN/install` is the commit point, and it is written last. An install is complete
+   when `diskN/installed.json` is there and the request is gone. In between, the next boot starts the same install again.
+   The progress comes from S3 and SSM each time, so it is the same after the page was closed: pending, failed after a
+   newer report that ends elsewhere, timeout after 10 minutes without news or 15 minutes for one install. Another action is offered
+   after a failure or a timeout, and the page says when an install may still wipe its disk. The memory OS removes the old
+   boot file before it writes the new one. In between, and after a failure there, the page says that the destination is unknown.
+4. **Complete roles.** Definition first, role ID last, then read back. A role without its ID or definition is a problem of that
+   role alone. The same `role create` finishes it. Deleting removes the ID first.
+5. **Parent markers.** Existing role paths without markers go on working. The lists show such a team or application as not
+   created, and the operator creates it once, explicitly, before adding to it.

@@ -15,7 +15,8 @@ import (
 func emptyDiskBlock(n int, install bool) string {
 	prefix := fmt.Sprintf("DISK%d_", n)
 	s := prefix + "INSTALL=" + yesNo(install) + "\n" + prefix + "BROKEN=\n"
-	for _, key := range []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION", "KERNEL_OPTIONS"} {
+	for _, key := range []string{"STAGE0_SCRIPTS", "STAGE2_SCRIPTS", "STAGE1_IMAGE", "STAGE2_IMAGE", "TRANSITION", "KERNEL_OPTIONS",
+		"INSTALL_ID", "STAGE1_PULL", "STAGE2_PULL"} {
 		s += prefix + key + "=\n"
 	}
 	return s
@@ -68,8 +69,10 @@ func TestTwoDiskSelfShowFullInstallAndNextbootDisk(t *testing.T) {
 		"definitions/default/definition.env": "STAGE1_IMAGE=def-1\nSTAGE2_IMAGE=def-2\nKERNEL_OPTIONS=from-def\n",
 		"instances/i-1/disk1/definition.env": "STAGE2_IMAGE=d1-2\nKERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7\n",
 		"instances/i-1/disk2/definition.env": "KERNEL_OPTIONS=on-d2\n",
+		"instances/i-1/disk1/install":        testInstall("def-1", "d1:2"),
 		"scripts/10-a.sh":                    "#",
 	}
+	digest := "@sha256:" + strings.Repeat("0", 64)
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/nextboot"})
 	set, err := bootSettingsForRequest(t.Context(), store, id, webRole, req)
 	if err != nil {
@@ -84,9 +87,12 @@ DISK1_BROKEN=
 DISK1_STAGE0_SCRIPTS=
 DISK1_STAGE2_SCRIPTS=
 DISK1_STAGE1_IMAGE=def-1
-DISK1_STAGE2_IMAGE=d1-2
+DISK1_STAGE2_IMAGE=d1:2
 DISK1_TRANSITION=switchroot
 DISK1_KERNEL_OPTIONS=isolcpus=2-7 nohz_full=2-7
+DISK1_INSTALL_ID=11111111-2222-4333-8444-555555555555
+DISK1_STAGE1_PULL=def-1` + digest + `
+DISK1_STAGE2_PULL=d1:2` + digest + `
 DISK2_INSTALL=no
 DISK2_BROKEN=
 DISK2_STAGE0_SCRIPTS=
@@ -95,6 +101,9 @@ DISK2_STAGE1_IMAGE=
 DISK2_STAGE2_IMAGE=
 DISK2_TRANSITION=
 DISK2_KERNEL_OPTIONS=on-d2
+DISK2_INSTALL_ID=
+DISK2_STAGE1_PULL=
+DISK2_STAGE2_PULL=
 REQUEST_AT=absent
 `
 	if got := formatTwoDiskSelfShow(req, set, "absent"); got != want {
@@ -107,6 +116,8 @@ func TestTwoDiskSelfShowMalformedScriptList(t *testing.T) {
 		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two",
 		"instances/i-1/disk1/definition.env": "STAGE0_SCRIPTS=wrong name",
+		"instances/i-1/disk1/install":        testInstall("one", "two"),
+		"instances/i-1/disk2/install":        testInstall("one", "two"),
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
 	set, err := bootSettingsForRequest(t.Context(), store, "i-1", webRole, req)

@@ -206,11 +206,11 @@ func TestWorkflowDefinitionPlanWithPreview(t *testing.T) {
 	if plan.Request != req {
 		t.Fatalf("request=%+v", plan.Request)
 	}
-	preview.verdicts["web1"] = verdict{}
-	preview.verdicts["web2"] = verdict{}
+	preview.verdicts["web1"] = verdict{digest: "sha256:" + strings.Repeat("1", 64)}
+	preview.verdicts["web2"] = verdict{digest: "sha256:" + strings.Repeat("2", 64)}
 	c := &call{account: preview, out: io.Discard}
 	var lines []string
-	if err := c.checkSelectedInstallDisks(ctx, previewOperatorRequest(m, req), 1, func(s string) { lines = append(lines, s) }); err != nil {
+	if err := c.checkSelectedInstallDisks(ctx, previewOperatorRequest(m, req), &req, func(s string) { lines = append(lines, s) }); err != nil {
 		t.Fatal(err)
 	}
 	if len(lines) != 0 {

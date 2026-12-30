@@ -13,16 +13,16 @@ import (
 
 const envSelfBootInstallComplete = "EIB_SELF_BOOT_INSTALL_COMPLETE"
 
-// The memory OS may select an OS only after all installs have finished.
-// The first boot after assignment always requires the operator.
-func (r guestRequest) selfBootOK() error {
+// The memory OS may select an OS only after all installs have finished. The first boot after
+// assignment also needs the record of the install that the operator requested with nextboot.
+func (r guestRequest) selfBootOK(disk string, installComplete bool) error {
 	switch {
 	case r.hold:
 		return errors.New("hold is set")
 	case r.problem != "":
 		return errors.New(r.problem)
-	case r.preparing:
-		return errors.New("prepare requires the operator to select the first boot")
+	case r.preparing && !(installComplete && r.installed[disk[len(disk)-1]-'1']):
+		return errors.New("prepare permits only the boot of " + disk + " right after its install")
 	case r.member.Role == "":
 		return errors.New("no assigned role")
 	case r.disk1Install || r.disk2Install:
@@ -74,7 +74,7 @@ func selfBoot(ctx context.Context, disk string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", action, err)
 	}
-	if err := req.selfBootOK(); err != nil {
+	if err := req.selfBootOK(disk, guarded); err != nil {
 		return fmt.Errorf("%s: %w", action, err)
 	}
 

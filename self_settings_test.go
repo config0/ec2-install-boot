@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
 
 type countingReader struct {
@@ -68,6 +70,7 @@ func TestBootSettingsReadSets(t *testing.T) {
 		def:                                  "STAGE1_IMAGE=def-1\nSTAGE2_IMAGE=def-2\nKERNEL_OPTIONS=from-def",
 		"instances/i-1/disk1/definition.env": "STAGE2_IMAGE=d1-2\nKERNEL_OPTIONS=on-d1",
 		"instances/i-1/disk2/definition.env": "KERNEL_OPTIONS=on-d2",
+		"instances/i-1/disk1/install":        testInstall("def-1", "confirmed"),
 		"scripts/10-a.sh":                    "#",
 	}
 	ctx := t.Context()
@@ -77,7 +80,8 @@ func TestBootSettingsReadSets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Disk1.found["STAGE2_IMAGE"].value != "d1-2" || got.Disk1.found["STAGE1_IMAGE"].value != "def-1" {
+	// The definition changed after the request. The install keeps the image that was confirmed.
+	if got.Disk1.found["STAGE2_IMAGE"].value != "confirmed" || got.Disk1.found["STAGE1_IMAGE"].value != "def-1" {
 		t.Fatalf("disk1 install lookup: %+v", got.Disk1.found)
 	}
 	if got.Disk2.found != nil {
@@ -119,6 +123,8 @@ func TestBootSettingsBothInstallsOneBroken(t *testing.T) {
 		"definitions/default/definition.env": "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two\n",
 		"instances/i-1/disk1/definition.env": "TRANSITION=reboot",
 		"instances/i-1/disk2/definition.env": "STAGE2_IMAGE=d2\n",
+		"instances/i-1/disk1/install":        testInstall("one", "two"),
+		"instances/i-1/disk2/install":        testInstall("one", "d2"),
 		"scripts/10-a.sh":                    "#",
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
@@ -141,6 +147,7 @@ func TestBootSettingsScriptsSortedAndMissing(t *testing.T) {
 		"scripts/10-a.sh":                    "#",
 		"scripts/50-b.sh":                    "#",
 		"scripts/1.sh":                       "#",
+		"instances/i-1/disk1/install":        testInstall("one", "two"),
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install"})
 	got, err := bootSettingsForRequest(t.Context(), store, "i-1", webRole, req)
@@ -242,6 +249,8 @@ func TestBootSettingsInvalidScriptList(t *testing.T) {
 		roleFile(webRole):                    "DEFINITION=default",
 		"definitions/default/definition.env": "STAGE1_IMAGE=one\nSTAGE2_IMAGE=two",
 		"instances/i-1/disk1/definition.env": "STAGE0_SCRIPTS=wrong name",
+		"instances/i-1/disk1/install":        testInstall("one", "two"),
+		"instances/i-1/disk2/install":        testInstall("one", "two"),
 	}
 	req := bootRequestFromNames([]string{bootDisk0, "disk1/install", "disk2/install"})
 	got, err := bootSettingsForRequest(t.Context(), store, "i-1", webRole, req)
@@ -276,6 +285,9 @@ func TestBootSettingsInstallRejectsCLIFlagImages(t *testing.T) {
 				def:               "STAGE1_IMAGE=registry.example/one:1\nSTAGE2_IMAGE=registry.example/two:1\n",
 				disk1:             "KERNEL_OPTIONS=ok\n",
 				disk2:             "KERNEL_OPTIONS=ok\n",
+
+				"instances/i-1/disk1/install": testInstall("registry.example/one:1", "registry.example/two:1"),
+				"instances/i-1/disk2/install": testInstall("registry.example/one:1", "registry.example/two:1"),
 			}
 			badFile := disk2
 			if tc.badDisk == 1 {
@@ -326,5 +338,47 @@ func TestBootSettingsBootReadsOnlyDefinitions(t *testing.T) {
 	}
 	if strings.Join(r.calls, ",") != ownDisk1+","+roleFile(webRole)+","+defaultFile {
 		t.Fatalf("unexpected S3 reads: %v", r.calls)
+	}
+}
+
+// An install that waits in S3 has its own images. The operator and the memory OS must agree on whether it is valid.
+func TestPendingInstallKeepsItsImages(t *testing.T) {
+	const install, resume = "instances/i-1/disk1/install", "workflow resume i-1 --yes --no-wait"
+	w := newWorld(t)
+	guest := func(want ...string) {
+		t.Helper()
+		withInstanceRole(t)
+		w.ok("self show", want...)
+		t.Setenv("AWS_ACCESS_KEY_ID", fakeaws.OperatorKey)
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "s")
+		t.Setenv("AWS_REGION", "eu-west-1")
+	}
+	w.webTemplate("STAGE1_IMAGE=" + w.one + "\nSTAGE2_IMAGE=" + w.two + "\n")
+	w.write(defaultFile, "")
+	w.ok("workflow deploy i-1 --disk 1 --yes --no-wait")
+	want := w.identity(install)
+
+	// The shared images are removed. The request keeps its pair, and nothing calls it invalid.
+	w.webTemplate("KERNEL_OPTIONS=quiet\n")
+	if show := w.show("i-1"); strings.Contains(strJSON(show["ERRORS"]), "IMAGE") || show["STATE"] == float64(0) {
+		t.Errorf("a valid pending install: %v %v", show["STATE"], show["ERRORS"])
+	}
+	guest("DISK1_BROKEN=\n", "DISK1_STAGE2_IMAGE="+w.two+"\n", "DISK1_STAGE2_PULL="+pinnedImage(w.two, want.Stage2Digest)+"\n", "DISK1_KERNEL_OPTIONS=quiet\n")
+	w.ok(resume, w.two)
+	if got := w.identity(install); got != want {
+		t.Errorf("resume changed the request from %+v to %+v", want, got)
+	}
+	w.refused("workflow deploy i-1 --disk 1 --yes --no-wait", "no STAGE1_IMAGE and no STAGE2_IMAGE") // a new install
+
+	// The rest of the settings is live, and still has to be valid.
+	for body, why := range map[string]string{
+		"STAGE2_SCRIPTS=gone.sh\n": "scripts/gone.sh does not exist",
+		"TRANSITION=reboot\n":      "TRANSITION",
+		"STAGE2_IMAGE=--help\n":    "looks like a command-line flag",
+		"STAGE0_SCRIPTS=a b\n":     "STAGE0_SCRIPTS",
+	} {
+		w.webTemplate(body)
+		w.refused(resume, why)
+		guest("DISK1_BROKEN=", why)
 	}
 }

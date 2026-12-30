@@ -66,6 +66,9 @@ func newWorld(t *testing.T) *world {
 	w.write(defaultFile, "STAGE1_IMAGE="+w.one+"\nSTAGE2_IMAGE="+w.two+"\n")
 	w.write("teams/"+webRole+"/role-web.id", "")
 	w.write(roleFile(webRole), "DEFINITION=default\n")
+	for _, parent := range []string{"data", "data/db"} {
+		w.write(createdAtFile(parent), "1790000000\n")
+	}
 	w.addAssigned("i-1")
 	return w
 }
@@ -81,9 +84,30 @@ func (w *world) webTemplate(body string) {
 	w.write(roleFile(webRole), "DEFINITION=web\n")
 }
 
-// write writes an object by hand, as an operator without the CLI does.
+// testInstall is an install request for the images one and two.
+func testInstall(one, two string) string {
+	i := installation{ID: "11111111-2222-4333-8444-555555555555", Stage1Image: one, Stage2Image: two}
+	for _, f := range []struct {
+		image  string
+		digest *string
+	}{{one, &i.Stage1Digest}, {two, &i.Stage2Digest}} {
+		*f.digest = "sha256:" + strings.Repeat("0", 64)
+		if strings.HasPrefix(f.image, "127.0.0.1:") {
+			if digest, err := lookup(context.Background(), f.image); err == nil {
+				*f.digest = digest
+			}
+		}
+	}
+	return string(i.bytes())
+}
+
+// write writes an object by hand, as an operator without the CLI does. An install request without
+// content gets an identity with the default images. Use a line break for an empty one.
 func (w *world) write(key, content string) {
 	w.t.Helper()
+	if content == "" && (strings.HasSuffix(key, "/disk1/install") || strings.HasSuffix(key, "/disk2/install")) {
+		content = testInstall(w.one, w.two)
+	}
 	name := filepath.Join(w.Dir, key)
 	if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o755), os.WriteFile(name, []byte(content), 0o644)); err != nil {
 		w.t.Fatal(err)
@@ -622,8 +646,7 @@ func TestRiskierCommands(t *testing.T) {
 	w.ok("instance set i-1 --stage2-image " + w.two + "x")
 	w.refused("instance install i-1 --disk 1", "the registry does not give the image "+w.two+"x")
 	w.ok("instance set i-1 --stage2-image " + always(t, 429) + "/x:1")
-	w.ok("instance install i-1 --disk 1 --yes", "not checked: ", "429")
-	w.ok("instance boot i-1 --disk 0")
+	w.refused("instance install i-1 --disk 1 --yes", "cannot read the digest of ", "429")
 	w.write(ownDisk1, "STAGE2_IMAGE=\"quoted\"\n")
 	w.refused("instance install i-1 --disk 1", "could not parse reference")
 	w.write(defaultFile, "STAGE2_IMAGE="+w.two+"\n")
@@ -864,7 +887,11 @@ func TestInstanceSet(t *testing.T) {
 }
 
 func instanceShowJSONFieldNames() []string {
-	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "MEMBERSHIP", "ROLE", "ROLE_ID", "USED", "PREPARING", "ALLOWED_ACTIONS", "ACTION_LIMIT", "BOOT_TARGETS", "SSM", "SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
+	names := []string{"INSTANCE_ID", "NAME", "EC2_STATE", "MEMBERSHIP", "ROLE", "ROLE_ID", "USED", "PREPARING", "ACTION_LIMIT", "SSM",
+		"ACTIVE", "ACTIVE_UNKNOWN", "PROGRESS", "PROGRESS_REASON", "PROGRESS_GOAL", "INSTALL_CHOICES", "BOOT_CHOICES",
+		"DISK1_INSTALLED_ID", "DISK1_INSTALLED_STAGE1", "DISK1_INSTALLED_STAGE2", "DISK1_REQUESTED_ID", "DISK1_REQUESTED_STAGE1", "DISK1_REQUESTED_STAGE2",
+		"DISK2_INSTALLED_ID", "DISK2_INSTALLED_STAGE1", "DISK2_INSTALLED_STAGE2", "DISK2_REQUESTED_ID", "DISK2_REQUESTED_STAGE1", "DISK2_REQUESTED_STAGE2",
+		"SSM_LAST_PING", "SYNC", "STATE", "STATUS", "CURRENT_BOOT",
 		"REQUESTED_BOOT", "DISK1", "DISK2", "DISK2_ATTACHED", "DISK2_SETTINGS_ACTIVE", "HOLD", "HOLD_SINCE", "DISK1_INSTALL", "DISK2_INSTALL", "DISK1_INSTALL_SINCE", "DISK2_INSTALL_SINCE",
 		"NEXTBOOT", "STATUS_SINCE", "STATUS_COMMIT", "STATUS_LOG", "DISK1_DEFINITION", "DISK2_DEFINITION", "DEFINITION_NAMES"}
 	for _, prefix := range []string{"DISK1_", "DISK2_"} {
@@ -1819,7 +1846,6 @@ func TestOperatorBootDisk0RequestID(t *testing.T) {
 		t.Fatal("boot/disk0 must carry a request id")
 	}
 	for _, key := range []string{
-		"instances/i-1/disk1/install",
 		"instances/i-1/disk1/nextboot",
 		"instances/i-1/disk2/install",
 		"instances/i-1/disk2/nextboot",

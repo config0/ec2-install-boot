@@ -25,7 +25,7 @@ func membershipErrors(m machine) []string {
 			errs = append(errs, "standby requires hold")
 		}
 		for _, key := range []string{bootDisk1, bootDisk2, "disk1/install", "disk2/install", "disk1/nextboot", "disk2/nextboot",
-			"disk1/definition.env", "disk2/definition.env", "prepare"} {
+			"disk1/definition.env", "disk2/definition.env", "disk1/installed.json", "disk2/installed.json", "prepare"} {
 			if filePresent(m.files, key) {
 				errs = append(errs, "standby must not have "+key)
 			}
@@ -100,7 +100,12 @@ func (a *account) evaluateOperator(ctx context.Context, m machine) (state int, e
 		if !install(disk) || role == "" {
 			continue
 		}
-		ans, err := a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), role)
+		var ans answer
+		if m.planned&(1<<(disk-1)) != 0 { // a preview: the identity is written with the request
+			ans, err = a.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), role)
+		} else {
+			ans, _, err = lookupPendingInstall(ctx, a, m.id, role, disk)
+		}
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -291,10 +296,14 @@ func check(ctx context.Context, c *call) error {
 	}
 
 	// Check roles even if no instance uses them yet.
-	roles, err := c.roleCatalog(ctx)
+	h, err := c.hierarchy(ctx)
 	if err != nil {
 		find("ERROR", "teams/", err.Error())
 	}
+	for _, role := range slices.Sorted(maps.Keys(h.incomplete)) {
+		find("ERROR", "role "+role, incompleteProblem(role, h.incomplete[role]))
+	}
+	roles := h.roles
 	for _, role := range slices.Sorted(maps.Keys(roles)) {
 		w, err := c.lookupKeys(ctx, roleFile(role), "")
 		if err != nil {

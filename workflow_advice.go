@@ -148,7 +148,7 @@ func (c *call) sayFirstInstallAdvice(m machine, op operatorView) {
 		c.say("The last runs report is stale. Check ec2-install-boot instance show %s and use ec2-install-boot workflow watch %s --once to check SSM progress.", m.id, m.id)
 		return
 	}
-	c.say("Wait for the memory OS to finish the first install and report stays. Check ec2-install-boot instance show %s", m.id)
+	c.say("Wait for the memory OS to finish the first install. Check ec2-install-boot instance show %s", m.id)
 }
 
 func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView) error {
@@ -191,12 +191,12 @@ func (c *call) sayWorkflowAdvice(ctx context.Context, m machine, op operatorView
 	if validPool(m.member.Marker) {
 		return c.sayStandbyAdvice(ctx, m)
 	}
+	if op.preparing && operatorInstallPending(m) && !op.hold && len(op.errs) == 0 {
+		c.sayFirstInstallAdvice(m, op)
+		return nil
+	}
 	if op.actionLimit != "" {
-		if op.preparing && operatorInstallPending(m) && !op.hold && len(op.errs) == 0 {
-			c.sayFirstInstallAdvice(m, op)
-		} else {
-			c.say("%s: %s", m.label(), op.actionLimit)
-		}
+		c.say("%s: %s", m.label(), op.actionLimit)
 		return nil
 	}
 	if op.statusWord == "" {

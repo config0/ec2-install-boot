@@ -53,6 +53,7 @@ func TestExecuteWorkflowDefinitionBeforeBoot(t *testing.T) {
 	if plan.Refusal != "" {
 		t.Fatalf("plan: %s", plan.Refusal)
 	}
+	plan.Request.pairs = testPairs(w)
 	w.Calls()
 	when, err := (&call{account: a, out: io.Discard, yes: true}).executeWorkflowPlan(ctx, m, plan, prep)
 	if err != nil {
@@ -245,6 +246,7 @@ func TestExecuteWorkflowRebootFailureLeavesVerifiedRequest(t *testing.T) {
 	}
 	ctx, a, m := operatorMachine(t, w)
 	plan := planWorkflowSetup(ctx, m, workflowSetupInput{}, a.evaluateOperator)
+	plan.Request.pairs = testPairs(w)
 	_, err := (&call{account: a, out: io.Discard}).executeWorkflowPlan(ctx, m, plan, workflowDefinitionPrep{})
 	if err == nil || !strings.Contains(err.Error(), "already in S3") || !strings.Contains(err.Error(), "instance show i-1") {
 		t.Fatalf("want warning that S3 was updated: %v", err)

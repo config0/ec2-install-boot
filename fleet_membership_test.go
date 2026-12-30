@@ -70,7 +70,7 @@ func TestFleetNoSettingsWithoutOwnership(t *testing.T) {
 		{"", "missing membership"},
 		{"unassigned", "standby requires hold"},
 		{"assigned/data/db/server", "used/i-1"},
-		{"assigned/data/db/unknown", "unknown or invalid role"},
+		{"assigned/data/db/unknown", "unknown, incomplete or invalid role"},
 	} {
 		t.Run(tc.problem, func(t *testing.T) {
 			w := fleetMembershipWorld(t)
@@ -108,15 +108,18 @@ func TestFleetPrepare(t *testing.T) {
 	w.write("used/i-1", "")
 	w.write("instances/i-1/prepare", "")
 	ctx, a, m := operatorMachine(t, w)
-	for _, req := range []operatorRequest{{install: 1}, {install: 3}, {install: 1, nextboot: 1}} {
-		_, state, errs, warns, err := a.checkOperatorRequest(ctx, m, req)
-		valid := req.install == 1 && req.nextboot == 0
-		if err != nil || len(warns) != 0 || valid && (state != 5 || len(errs) != 0) || !valid && !strings.Contains(fmt.Sprint(errs), "prepare") {
-			t.Errorf("request %+v: state %d, errors %v, warnings %v, err %v", req, state, errs, warns, err)
+	for _, tc := range []struct {
+		req   operatorRequest
+		state int // 0 is refused
+	}{{operatorRequest{install: 1}, 5}, {operatorRequest{install: 1, nextboot: 1}, 6}, {operatorRequest{install: 3}, 0}} {
+		_, state, errs, warns, err := a.checkOperatorRequest(ctx, m, tc.req)
+		if err != nil || len(warns) != 0 || state != tc.state || (len(errs) == 0) != (tc.state != 0) ||
+			tc.state == 0 && !strings.Contains(fmt.Sprint(errs), "prepare") {
+			t.Errorf("request %+v: state %d, errors %v, warnings %v, err %v", tc.req, state, errs, warns, err)
 		}
 	}
 	w.write("instances/i-1/boot/disk1", "")
-	const problem = "instances/i-1/prepare permits only memory or one install without nextboot"
+	const problem = "instances/i-1/prepare permits boot/disk1 only after a completed install with disk1/installed.json"
 	w.refused("check", problem)
 	w.write("instances/i-1/status", statusBody(stays, "disk0", w.two, ""))
 	for _, state := range []float64{0, 1} {

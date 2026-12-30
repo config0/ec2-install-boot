@@ -71,11 +71,11 @@ ec2-install-boot() {
   case "$1 $2" in
     "export s"*)
       case $2 in
-        s1-*)
+        s1-*@sha256:1)
           [ "$cancel" != stage1 ] || supersede_show_file
           [ "$failure" != stage1 ] || return 1
           tar -C "$work/payload" -cf - stage1-vmlinuz stage1-initrd.img stage1.sha256 ;;
-        s2-*)
+        s2-*@sha256:2)
           [ "$cancel" != stage2 ] || supersede_show_file
           [ "$failure" != no_data ] || return 75
           : > "$work/os/stage2-bytes-touched"
@@ -99,6 +99,8 @@ base_state() {
   state+=$'DISK1_STAGE1_IMAGE=\nDISK1_STAGE2_IMAGE=\nDISK1_TRANSITION=\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
   state+=$'DISK2_STAGE1_IMAGE=\nDISK2_STAGE2_IMAGE=\nDISK2_TRANSITION=\nDISK2_KERNEL_OPTIONS=\n'
+  state+=$'DISK1_INSTALL_ID=\nDISK1_STAGE1_PULL=\nDISK1_STAGE2_PULL=\n'
+  state+=$'DISK2_INSTALL_ID=\nDISK2_STAGE1_PULL=\nDISK2_STAGE2_PULL=\n'
 }
 
 patch_state() {
@@ -130,6 +132,10 @@ set_install_disk() {
   patch_state "DISK${n}_INSTALL" yes
   patch_state "DISK${n}_STAGE1_IMAGE" "s1-${diskN}"
   patch_state "DISK${n}_STAGE2_IMAGE" "s2-${diskN}"
+  patch_state "DISK${n}_INSTALL_ID" "id-${diskN}"
+  patch_state "DISK${n}_STAGE1_PULL" "s1-${diskN}@sha256:1"
+  patch_state "DISK${n}_STAGE2_PULL" "s2-${diskN}@sha256:2"
+  echo "{\"installation_id\":\"id-$diskN\"}" > "$work/$diskN/installation.json"
   patch_state "DISK${n}_TRANSITION" switchroot
   patch_state "DISK${n}_KERNEL_OPTIONS" ''
   install_device[$diskN]=$tmp/device-$n
@@ -154,6 +160,7 @@ expect_die no_device "no device" install_builtin disk1
 # disk1 built-in: label, fstab, stage2 scripts, completion on disk 0
 reset_fixture
 printf '# no final newline' > "$work/os/etc/fstab"
+ln -s /nowhere/identity "$work/os/etc/ec2-install-boot.json"
 set_install_disk disk1
 begin_install disk1
 install_builtin disk1
@@ -161,6 +168,9 @@ if [ "$(cat "$work/last-mkfs")" = "DISK1 $tmp/device-1" ] &&
   ! grep -q PERSISTENT "$root/etc/fstab" &&
   grep -qFx 'LABEL=DISK1 / ext4 defaults 0 1' "$root/etc/fstab" &&
   [ -f "$root/etc/ec2-install-boot/stage2.d/10-disk1.sh" ] &&
+  [ ! -L "$root/etc/ec2-install-boot.json" ] &&
+  cmp -s "$work/disk1/installation.json" "$root/etc/ec2-install-boot.json" &&
+  [ "$(cat "$root/etc/ec2-install-boot.installed")" = s2-disk1 ] &&
   complete_os disk1 && [ "$(cat "$disk0/disk1/image")" = s2-disk1 ]; then
   echo "PASS: install_builtin disk1"
   pass=$((pass + 1))
@@ -298,6 +308,14 @@ run_changed_role() { EIB_DISK=1 run_script_builtin; }
 expect_die builtin_role_changed "stopping the built-in install" run_changed_role
 expect_rc role_change_no_wipe 1 test -e "$work/wipe"
 expect_rc role_change_no_image 1 has_image disk1
+
+# Another tool replaced the install request alone. The old one stops before the wipe.
+reset_fixture
+set_install_disk disk1
+sed -i 's/^DISK1_INSTALL_ID=.*/DISK1_INSTALL_ID=id-newer/' "$work/show.state"
+expect_rc replaced_install 0 install_builtin disk1
+expect_rc replaced_install_no_wipe 1 test -e "$work/wipe"
+expect_rc replaced_install_no_image 1 has_image disk1
 
 # Built-in child reads the saved request snapshot, not a fresh setting change.
 reset_fixture

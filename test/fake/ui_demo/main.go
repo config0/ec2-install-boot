@@ -40,7 +40,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/config0/ec2-install-boot/test/fakeaws"
@@ -75,8 +75,9 @@ func check(err error) {
 	}
 }
 
-// serveHub serves the images on 127.0.0.1:443 as index.docker.io, and returns the file with the certificate.
-func serveHub(dir string, images []string) string {
+// serveHub serves the images on 127.0.0.1:443 as index.docker.io, and returns the file with the certificate and the
+// digest of each image.
+func serveHub(dir string, images []string) (string, map[string]string) {
 	key := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "index.docker.io"}, DNSNames: []string{"index.docker.io"},
@@ -102,10 +103,22 @@ func serveHub(dir string, images []string) string {
 			return (&net.Dialer{}).DialContext(ctx, network, "127.0.0.1:443")
 		},
 	}
+	digests := map[string]string{}
 	for _, image := range images {
-		check(remote.Write(must(name.ParseReference(image)), empty.Image, remote.WithTransport(push)))
+		content := must(random.Image(256, 1))
+		check(remote.Write(must(name.ParseReference(image)), content, remote.WithTransport(push)))
+		digests[image] = must(content.Digest()).String()
 	}
-	return file
+	return file, digests
+}
+
+// identity is the body of diskN/install and diskN/installed.json, and the content of /etc/ec2-install-boot.json.
+type identity struct {
+	ID           string `json:"installation_id"`
+	Stage1Image  string `json:"stage1_image"`
+	Stage1Digest string `json:"stage1_digest"`
+	Stage2Image  string `json:"stage2_image"`
+	Stage2Digest string `json:"stage2_digest"`
 }
 
 // statusBodyAt is instances/<id>/status as in section 8 of docs/two-os-disks-design.md.
@@ -133,14 +146,8 @@ func jsonBool(m map[string]any, key string) bool {
 	return v
 }
 
-func diskStageImages(m map[string]any, disk int) (stage1, stage2 string) {
-	if disk == 1 {
-		return jsonStr(m, "DISK1_STAGE1_IMAGE"), jsonStr(m, "DISK1_STAGE2_IMAGE")
-	}
-	return jsonStr(m, "DISK2_STAGE1_IMAGE"), jsonStr(m, "DISK2_STAGE2_IMAGE")
-}
-
-func installedLog(disk int, one, two string) []string {
+func installedLog(disk int, i identity) []string {
+	one, two := i.Stage1Image, i.Stage2Image
 	dev, mark := "/dev/nvme1n1", "disk1"
 	if disk == 2 {
 		dev, mark = "/dev/nvme2n1", "disk2"
@@ -151,35 +158,9 @@ func installedLog(disk int, one, two string) []string {
 		"wrote the stage 1 files of " + one + " to disk 0: /run/ec2-install-boot/disk0/stage1-initrd.img 62M /run/ec2-install-boot/disk0/stage1-vmlinuz 15M",
 		"installing " + two + " on " + dev,
 		"installed " + two + " on " + dev,
+		"recorded installation " + i.ID + " for " + mark,
 		"deleted " + mark + "/install in S3",
 	}
-}
-
-func installLogLines(show map[string]any) []string {
-	var lines []string
-	if jsonBool(show, "DISK1_INSTALL") {
-		one, two := diskStageImages(show, 1)
-		lines = append(lines, installedLog(1, one, two)...)
-	}
-	if jsonBool(show, "DISK2_INSTALL") {
-		one, two := diskStageImages(show, 2)
-		lines = append(lines, installedLog(2, one, two)...)
-	}
-	return lines
-}
-
-func afterInstallDiskImages(show map[string]any, disk1, disk2 string) (string, string) {
-	if jsonBool(show, "DISK1_INSTALL") {
-		if _, two := diskStageImages(show, 1); two != "" {
-			disk1 = two
-		}
-	}
-	if jsonBool(show, "DISK2_INSTALL") {
-		if _, two := diskStageImages(show, 2); two != "" {
-			disk2 = two
-		}
-	}
-	return disk1, disk2
 }
 
 func installPending(show map[string]any) bool {
@@ -245,11 +226,28 @@ func main() {
 	for _, base := range []string{rocky + ":10", rocky + ":9", ubuntu + ":26.04", rocky + ":" + commit + "-10"} {
 		images = append(images, base+"-stage1", base+"-stage2")
 	}
-	caFile := serveHub(tmp, images)
+	caFile, digests := serveHub(tmp, images)
 
-	rocky9s1, rocky9s2 := rocky+":9-stage1", rocky+":9-stage2"
-	rocky10s1, rocky10s2 := rocky+":10-stage1", rocky+":10-stage2"
-	ubuntu26s1, ubuntu26s2 := ubuntu+":26.04-stage1", ubuntu+":26.04-stage2"
+	rocky9, rocky10, ubuntu26 := rocky+":9", rocky+":10", ubuntu+":26.04"
+	rocky9s2, rocky10s2, ubuntu26s2 := rocky9+"-stage2", rocky10+"-stage2", ubuntu26+"-stage2"
+
+	// records is the content of /etc/ec2-install-boot.json on each OS disk, as in i-1/disk1.
+	records := map[string]string{}
+	newIdentity := func(base string) identity {
+		b := make([]byte, 16)
+		rand.Read(b)
+		b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+		return identity{fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:]),
+			base + "-stage1", digests[base+"-stage1"], base + "-stage2", digests[base+"-stage2"]}
+	}
+	body := func(i identity) string { return string(must(json.Marshal(i))) + "\n" }
+	installed := func(id string, disk int, base string, ago time.Duration) identity {
+		i := newIdentity(base)
+		at := fmt.Sprintf("%s/disk%d", id, disk)
+		records[at] = body(i)
+		write("instances/"+at+"/installed.json", body(i), ago)
+		return i
+	}
 
 	pair := func(base, tag string) string {
 		return "STAGE1_IMAGE=" + base + ":" + tag + "-stage1\nSTAGE2_IMAGE=" + base + ":" + tag + "-stage2\n"
@@ -265,22 +263,25 @@ func main() {
 	doneIntoStage1 := "install is done: rebooting into stage 1"
 
 	// web-01: OS 1 running, second volume attached, Rocky 9 on disk 1 and Rocky 10 on disk 2 (deploy / rollback demo).
-	writeStarts(web1, "disk1", "disk1", rocky9s2, rocky10s2, 3*time.Hour, append(installedLog(1, rocky9s1, rocky9s2), doneIntoStage1)...)
+	web1OS := installed(web1, 1, rocky9, 3*time.Hour)
+	installed(web1, 2, rocky10, 4*time.Hour)
+	writeStarts(web1, "disk1", "disk1", rocky9s2, rocky10s2, 3*time.Hour, append(installedLog(1, web1OS), doneIntoStage1)...)
 
-	writeStarts(web2, "disk1", "disk1", rocky9s2, "", 26*time.Hour, append(installedLog(1, rocky9s1, rocky9s2), doneIntoStage1)...)
+	writeStarts(web2, "disk1", "disk1", rocky9s2, "", 26*time.Hour, append(installedLog(1, installed(web2, 1, rocky9, 26*time.Hour)), doneIntoStage1)...)
 
 	write("instances/"+web3+"/hold", "hold "+rand.Text(), 21*time.Minute)
 	writeBootDisk0(web3, 22*time.Minute)
 	writeStatus(web3, "stays", "disk0", rocky9s2, "", 20*time.Minute, "hold is in S3: staying in the memory OS. No disk is touched, and every other file in S3 is left as it is")
 
 	writeBootDisk0(web4, 4*time.Minute)
-	write("instances/"+web4+"/disk1/install", "", 3*time.Minute)
-	writeStatus(web4, "runs", "disk0", rocky9s2, "", 90*time.Second, installedLog(1, rocky9s1, rocky9s2)[:2]...)
+	web4OS := newIdentity(rocky9)
+	write("instances/"+web4+"/disk1/install", body(web4OS), 3*time.Minute)
+	writeStatus(web4, "runs", "disk0", rocky9s2, "", 90*time.Second, installedLog(1, web4OS)[:2]...)
 
-	writeStarts(api2, "disk1", "disk1", ubuntu26s2, "", 5*24*time.Hour, append(installedLog(1, ubuntu26s1, ubuntu26s2), doneIntoStage1)...)
+	writeStarts(api2, "disk1", "disk1", ubuntu26s2, "", 5*24*time.Hour, append(installedLog(1, installed(api2, 1, ubuntu26, 5*24*time.Hour)), doneIntoStage1)...)
 
 	write("instances/"+db1+"/disk1/definition.env", "TRANSITION=kexec\n", 40*time.Hour)
-	writeStarts(db1, "disk1", "disk1", rocky10s2, "", 40*time.Hour, append(installedLog(1, rocky10s1, rocky10s2), doneIntoStage1)...)
+	writeStarts(db1, "disk1", "disk1", rocky10s2, "", 40*time.Hour, append(installedLog(1, installed(db1, 1, rocky10, 40*time.Hour)), doneIntoStage1)...)
 
 	api1Status := time.Now().Add(-12 * time.Minute)
 	writeBootMarkerAt(api1, "disk1", api1Status.Add(-3*time.Minute))
@@ -288,6 +289,9 @@ func main() {
 		"stage 1 could not boot stage 2: kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(259,2)",
 		"staying in the memory OS. A reboot tries stage 1 again, and disk1/install in S3 installs disk 1 again")
 
+	for _, parent := range []string{"demo", "demo/app", "data", "data/clickhouse"} {
+		write("teams/"+parent+"/.created_at", fmt.Sprintf("%d\n", time.Now().Add(-49*time.Hour).Unix()), 49*time.Hour)
+	}
 	role := func(path, id, definition string) {
 		write("teams/"+path+"/role-"+id+".id", "", 48*time.Hour)
 		write("teams/"+path+"/definition.env", "DEFINITION="+definition+"\n", 48*time.Hour)
@@ -328,8 +332,25 @@ func main() {
 	assign(db1, "db")
 	instances[api2].State = "stopped"
 	instances[api2].Ping = time.Time{}
+	for _, id := range []string{web1, web2, db1} {
+		instances[id].Record = records[id+"/disk1"]
+	}
 
 	srv := &fakeaws.Server{Dir: dir, Instances: instances}
+	// The SSM agent of a machine that is up pings by itself. From a reboot to the first answer it is silent.
+	// The server locks rebooting too, because Rebooted and Edit run under its lock.
+	rebooting := map[string]int{}
+	go func() {
+		for range time.Tick(time.Minute) {
+			srv.Edit(func(all map[string]*fakeaws.Instance) {
+				for id, i := range all {
+					if i.State == "" && rebooting[id] == 0 {
+						i.Ping = time.Now()
+					}
+				}
+			})
+		}
+	}()
 
 	env := append(os.Environ(),
 		"AWS_ENDPOINT_URL="+endpoint, "AWS_REGION=eu-west-1",
@@ -352,42 +373,53 @@ func main() {
 		}
 		return doc
 	}
-	applyInstall := func(id string, show map[string]any, disk0Before string, at time.Time) {
-		if jsonBool(show, "HOLD") || !installPending(show) || readBootDisk0(id) != disk0Before {
-			return
+	// runs sets what the OS that starts now has in /etc/ec2-install-boot.json.
+	runs := func(id, disk string) {
+		srv.Edit(func(all map[string]*fakeaws.Instance) {
+			if all[id] != nil {
+				all[id].Record = records[id+"/"+disk]
+			}
+		})
+	}
+	// requested is the identity in each install file, as the memory OS reads it.
+	requested := func(id string) map[int]identity {
+		all := map[int]identity{}
+		for disk := 1; disk <= 2; disk++ {
+			var i identity
+			data, err := os.ReadFile(instPath(id, fmt.Sprintf("disk%d/install", disk)))
+			if err == nil && json.Unmarshal(data, &i) == nil {
+				all[disk] = i
+			}
 		}
-		lines := installLogLines(show)
+		return all
+	}
+	applyInstall := func(id string, show map[string]any, disk0Before string) {
+		at := time.Now()
+		images := [3]string{}
+		images[1], images[2] = statusDisks(id)
+		var lines []string
+		for disk, i := range requested(id) {
+			at := fmt.Sprintf("%s/disk%d", id, disk)
+			records[at] = body(i)
+			write("instances/"+at+"/installed.json", body(i), 0)
+			_ = os.Remove(instPath(id, fmt.Sprintf("disk%d/install", disk)))
+			images[disk] = i.Stage2Image
+			lines = append(lines, installedLog(disk, i)...)
+		}
 		if readBootDisk0(id) != disk0Before {
 			return
 		}
-		if jsonBool(show, "DISK1_INSTALL") {
-			_ = os.Remove(instPath(id, "disk1/install"))
-		}
-		if jsonBool(show, "DISK2_INSTALL") {
-			_ = os.Remove(instPath(id, "disk2/install"))
-		}
-		next := jsonStr(show, "NEXTBOOT")
-		switch next {
-		case "disk1":
-			_ = os.Remove(instPath(id, "disk1/nextboot"))
-		case "disk2":
-			_ = os.Remove(instPath(id, "disk2/nextboot"))
-		}
-		if readBootDisk0(id) != disk0Before {
-			return
-		}
-		d1, d2 := statusDisks(id)
-		d1, d2 = afterInstallDiskImages(show, d1, d2)
 		word, boot := "stays", "disk0"
 		tail := "the install is done: staying in the memory OS"
-		if next == "disk1" || next == "disk2" {
+		if next := jsonStr(show, "NEXTBOOT"); next != "" {
+			_ = os.Remove(instPath(id, next+"/nextboot"))
 			_ = os.Remove(instPath(id, "boot/disk0"))
 			writeBootMarkerAt(id, next, at.Add(-time.Second))
 			word, boot = "starts", next
 			tail = "install is done: rebooting into stage 1 of " + next
+			runs(id, next)
 		}
-		lines = append(lines, tail)
-		writeStatusAt(id, word, boot, d1, d2, at, lines...)
+		writeStatusAt(id, word, boot, images[1], images[2], at, append(lines, tail)...)
 	}
 	bootTarget := func(id string, show map[string]any, at time.Time) {
 		if jsonBool(show, "HOLD") || installPending(show) {
@@ -404,6 +436,7 @@ func main() {
 		}
 		switch req {
 		case "disk1", "disk2":
+			runs(id, req)
 			writeStatusAt(id, "starts", req, d1, d2, at, "nothing is pending in S3: rebooting into "+req)
 		case "disk0":
 			writeStatusAt(id, "stays", "disk0", d1, d2, at, "nothing to do in S3: staying in the memory OS")
@@ -413,68 +446,53 @@ func main() {
 	pingSSM := func(id string) {
 		time.Sleep(demoStep)
 		srv.Edit(func(all map[string]*fakeaws.Instance) {
+			rebooting[id]--
 			if all[id] != nil {
 				all[id].Ping = time.Now()
 			}
 		})
 	}
+	boot := func(id string) {
+		time.Sleep(demoStep)
+		show := showInstance(id)
+		if show == nil {
+			return
+		}
+		disk0Before := readBootDisk0(id)
+		if jsonBool(show, "HOLD") {
+			d1, d2 := statusDisks(id)
+			writeStatusAt(id, "stays", "disk0", d1, d2, time.Now(), holdStatusLine)
+			return
+		}
+		install := installPending(show)
+		if install {
+			d1, d2 := statusDisks(id)
+			var lines []string
+			for disk, i := range requested(id) {
+				lines = append(lines, installedLog(disk, i)[0])
+				_ = os.Remove(instPath(id, fmt.Sprintf("disk%d/installed.json", disk)))
+			}
+			writeStatusAt(id, "runs", "disk0", d1, d2, time.Now(), lines...)
+		}
+		time.Sleep(demoStep)
+		show = showInstance(id)
+		if show == nil || jsonBool(show, "HOLD") || installPending(show) != install {
+			return
+		}
+		if !install {
+			bootTarget(id, show, time.Now())
+		} else if readBootDisk0(id) == disk0Before {
+			applyInstall(id, show, disk0Before)
+		}
+	}
 	srv.Rebooted = func(id string) {
 		if instances[id] == nil {
 			return
 		}
+		instances[id].Record = "" // the memory OS runs first
+		rebooting[id]++
 		go func() {
-			time.Sleep(demoStep)
-			show := showInstance(id)
-			if show == nil {
-				return
-			}
-			disk0Before := readBootDisk0(id)
-
-			if jsonBool(show, "HOLD") {
-				show = showInstance(id)
-				if show == nil || !jsonBool(show, "HOLD") {
-					pingSSM(id)
-					return
-				}
-				d1, d2 := statusDisks(id)
-				writeStatusAt(id, "stays", "disk0", d1, d2, time.Now(), holdStatusLine)
-				pingSSM(id)
-				return
-			}
-
-			if installPending(show) {
-				show = showInstance(id)
-				if show == nil || jsonBool(show, "HOLD") || !installPending(show) {
-					pingSSM(id)
-					return
-				}
-				d1, d2 := statusDisks(id)
-				lines := installLogLines(show)
-				first := "the memory OS runs"
-				if len(lines) > 0 {
-					first = lines[0]
-				}
-				writeStatusAt(id, "runs", "disk0", d1, d2, time.Now(), first)
-				time.Sleep(demoStep)
-				show = showInstance(id)
-				if show == nil || jsonBool(show, "HOLD") || !installPending(show) {
-					pingSSM(id)
-					return
-				}
-				if readBootDisk0(id) != disk0Before {
-					pingSSM(id)
-					return
-				}
-				applyInstall(id, show, disk0Before, time.Now())
-			} else {
-				time.Sleep(demoStep)
-				show = showInstance(id)
-				if show == nil || jsonBool(show, "HOLD") || installPending(show) {
-					pingSSM(id)
-					return
-				}
-				bootTarget(id, show, time.Now())
-			}
+			boot(id)
 			pingSSM(id)
 		}()
 	}
@@ -493,7 +511,7 @@ func main() {
 			assign(id, "default")
 		}
 		srv.Edit(func(all map[string]*fakeaws.Instance) { all[id] = m })
-		at := time.Now()
+		at := time.Now().Add(-2 * time.Second) // SSM answers after the report
 		writeBootDisk0At(id, at.Add(-time.Second))
 		writeStatusAt(id, "stays", "disk0", "", "", at, msg)
 		fmt.Fprint(w, id)

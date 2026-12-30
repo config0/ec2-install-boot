@@ -42,16 +42,21 @@ func TestRoleCatalog(t *testing.T) {
 	const role = "data/clickhouse/server"
 	const id = "teams/" + role + "/role-7b382c.id"
 	def := roleFile(role)
-	catalog := func(keys ...string) (roleCatalog, error) {
+	catalog := func(keys ...string) (hierarchy, error) {
 		var entries []entry
 		for _, key := range keys {
 			entries = append(entries, entry{key: key})
 		}
-		return catalogFromListing(entries)
+		return hierarchyFromListing(entries)
 	}
-	roles, err := catalog("teams/", "teams/other/", "teams/data/other/", id, def)
+	h, err := catalog("teams/", "teams/other/", "teams/data/other/", "teams/data/.created_at",
+		"teams/data/clickhouse/.created_at", "teams/empty/.created_at", id, def)
 	if err != nil {
 		t.Fatal(err)
+	}
+	roles := h.roles
+	if !h.markers["data"] || !h.markers["data/clickhouse"] || !h.markers["empty"] || len(h.markers) != 3 {
+		t.Errorf("parent markers %v", h.markers)
 	}
 	if got, err := roles.resolve("role-7b382c"); got != role || err != nil {
 		t.Errorf("resolve: %q, %v", got, err)
@@ -68,14 +73,39 @@ func TestRoleCatalog(t *testing.T) {
 		t.Error(err)
 	}
 	for _, bad := range [][]string{
-		{def}, {id}, {def, id, "teams/" + role + "/role-other.id"},
+		{def, id, "teams/" + role + "/role-other.id"},
 		{def, id, "teams/data/clickhouse/keeper/role-7b382c.id"},
 		{def, "teams/" + role + "/role-.id"}, {def, "teams/" + role + "/role-A.id"},
 		{def, "teams/" + role + "/role-a-b.id"}, {def, id, id + "/"},
+		{"teams/.created_at"}, {"teams/" + role + "/.created_at"}, {"teams/Data/.created_at"}, {"teams/data//.created_at"},
+		{"teams/data/created_at"}, {"teams/data/.created_at/"}, {"teams/data/.created_at.bak"},
 		{"teams/data//server/definition.env"}, {"teams/Data/app/server/role-1.id"},
 	} {
-		if got, err := catalog(bad...); got != nil || err == nil || !strings.Contains(err.Error(), bad[len(bad)-1]) {
+		if got, err := catalog(bad...); got.roles != nil || err == nil || !strings.Contains(err.Error(), bad[len(bad)-1]) {
 			t.Errorf("bad catalog %q: got %v, %v", bad, got, err)
+		}
+	}
+}
+
+func TestIncompleteRoleBlocksOnlyItself(t *testing.T) {
+	const good, partial = "data/db/server", "data/db/client"
+	for _, key := range []string{roleFile(partial), "teams/" + partial + "/role-2.id"} {
+		h, err := hierarchyFromListing([]entry{{key: roleFile(good)}, {key: "teams/" + good + "/role-1.id"}, {key: key}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, incomplete := h.incomplete[partial]; !incomplete || len(h.incomplete) != 1 {
+			t.Errorf("%s: incomplete %v", key, h.incomplete)
+		}
+		used := object{found: true}
+		if m := classifyMembership("i-1", []string{"assigned/" + good}, used, h.roles); m.Problem != "" {
+			t.Errorf("%s blocked an unrelated machine: %s", key, m.Problem)
+		}
+		if m := classifyMembership("i-1", []string{"assigned/" + partial}, used, h.roles); !strings.Contains(m.Problem, "incomplete") {
+			t.Errorf("%s: used an incomplete role: %+v", key, m)
+		}
+		if _, err := h.roles.resolve("role-2"); err == nil {
+			t.Errorf("%s: resolved an incomplete role", key)
 		}
 	}
 }

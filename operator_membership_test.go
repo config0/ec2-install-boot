@@ -100,9 +100,7 @@ func TestOperatorPrepare(t *testing.T) {
 		"instance clear-hold i-1 --yes",
 		"instance boot i-1 --disk 1 --yes",
 		"instance install i-1 --disk 1,2 --yes",
-		"instance install i-1 --disk 1 --boot 1 --yes",
-		"workflow setup i-1 --definition default --yes --no-wait",
-		"workflow deploy i-1 --disk 1 --definition default --yes --no-wait",
+		"instance reboot i-1 --yes",
 		"workflow resume i-1 --yes --no-wait",
 		"workflow boot i-1 --disk 1 --yes --no-wait",
 	} {
@@ -120,17 +118,10 @@ func TestOperatorPrepare(t *testing.T) {
 	if err := os.Remove(filepath.Join(w.Dir, prefix+"disk1/install")); err != nil {
 		t.Fatal(err)
 	}
-	w.aged(prefix+bootDisk0, "request", time.Hour)
-	w.aged(prefix+"status", statusBody(stays, "disk0", w.two, ""), 90*time.Minute)
-	w.refused("instance boot i-1 --disk 1", "prepare")
-	w.write(prefix+"status", statusBody(stays, "disk0", "", ""))
-	w.refused("instance boot i-1 --disk 1", "prepare")
+	// A report can repeat an image from before the assignment. Only the record of the install counts.
 	w.write(prefix+"status", statusBody(stays, "disk0", w.two, ""))
-	w.write(prefix+"disk1/nextboot", "")
 	w.refused("instance boot i-1 --disk 1", "prepare")
-	if err := os.Remove(filepath.Join(w.Dir, prefix+"disk1/nextboot")); err != nil {
-		t.Fatal(err)
-	}
+	w.write(prefix+"disk1/installed.json", testInstall(w.one, w.two))
 	w.Fail = func(call string) (int, string) {
 		if call == "s3:DeleteObject "+prefix+"prepare" {
 			return http.StatusForbidden, "AccessDenied"
@@ -146,6 +137,51 @@ func TestOperatorPrepare(t *testing.T) {
 	got := s3MutationCalls(w.Calls())
 	if len(got) < 2 || got[0] != "s3:DeleteObject "+prefix+"prepare" || got[1] != "s3:PutObject "+prefix+bootDisk1 {
 		t.Fatalf("prepare must be cleared before OS selection: %v", got)
+	}
+}
+
+func TestOperatorPrepareInstallsAndBootsOneDisk(t *testing.T) {
+	for _, disk := range []string{"1", "2"} {
+		w := newGuestWorld(t)
+		w.Instances["i-1"].Volumes = append(w.Instances["i-1"].Volumes, "/dev/sdc")
+		w.write("instances/i-1/prepare", "")
+		w.write(holdKey, "standby original")
+		w.write("instances/i-1/status", statusBody(stays, "disk0", "", ""))
+		w.ok("workflow deploy i-1 --disk " + disk + " --definition default --yes --no-wait")
+		w.has("instances/i-1/disk"+disk+"/nextboot", true)
+		w.has("instances/i-1/prepare", true)
+		w.has(holdKey, false)
+
+		// The memory OS ends the install as the scripts do, then selects the disk.
+		target := "disk" + disk
+		prefix := "instances/i-1/" + target
+		selfW := &world{Server: w.Server, t: t, one: w.one, two: w.two}
+		t.Run("memory OS "+target, func(t *testing.T) {
+			withInstanceRole(t)
+			record := filepath.Join(t.TempDir(), "installation.json")
+			body := selfW.ok("self installation " + target + " " + selfW.identity(prefix+"/install").ID)
+			if err := os.WriteFile(record, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, at, _ := strings.Cut(strings.TrimSpace(selfW.ok("self show")), "REQUEST_AT=")
+			selfW.ok("self delete " + prefix + "/nextboot")
+			selfW.ok("self delete " + prefix + "/install")
+			t.Setenv(envSelfBootInstallComplete, at)
+			selfW.fails("self boot "+target, "prepare permits only")
+			selfW.ok("self installed " + target + " " + record)
+			selfW.ok("self boot " + target)
+			t.Setenv(envSelfBootInstallComplete, "")
+			selfW.ok("self show", "PROBLEM=\n", "BOOT="+target+"\n")
+		})
+		w.has("instances/i-1/prepare", true) // the machine has no right to remove it
+		w.write("instances/i-1/status", statusBody(starts, target, w.two, w.two))
+		w.ok("instance show i-1", "PREPARING=no\n")
+		// The CLI can install the other disk and keep booting the first one.
+		other := map[string]string{"1": "2", "2": "1"}[disk]
+		w.ok("workflow deploy i-1 --disk " + other + " --boot " + disk + " --definition default --yes --no-wait")
+		w.has("instances/i-1/disk"+other+"/install", true)
+		w.has(prefix+"/nextboot", true)
+		w.has("instances/i-1/prepare", false)
 	}
 }
 

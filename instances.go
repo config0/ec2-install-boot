@@ -193,15 +193,10 @@ func (w answer) fields(prefix string) record {
 }
 
 func instanceShow(ctx context.Context, c *call) error {
-	machines, err := c.look(ctx, c.args)
-	if err != nil {
+	m, pings, err := c.machineAndPing(ctx, c.args[0])
+	if err != nil && m.id == "" {
 		return err
 	}
-	m := machines[0]
-	if !m.known {
-		return errors.New(unknownInstance(m.id))
-	}
-	pings, err := c.pings(ctx, m.id)
 	if err != nil {
 		log.Printf("SSM is not read, which needs the right ssm:DescribeInstanceInformation: %v", err)
 	}
@@ -211,9 +206,15 @@ func instanceShow(ctx context.Context, c *call) error {
 	}
 	r := record{{"INSTANCE_ID", m.id}, {"NAME", m.name}, {"EC2_STATE", m.state}}
 	r = append(r, ssmFields(pings, m.id)...)
+	r = append(r, newMachinePage(m, pings[m.id].last, time.Now()).fields()...)
 	r = append(r, op.operatorFields(true)...)
+	identities, problems, err := c.installationFields(ctx, m)
+	if err != nil {
+		return err
+	}
+	r = append(r, identities...)
 	r = append(r, op.definitionOutputFields(true)...)
-	return c.print(append(r, field{"ERRORS", op.errs}, field{"WARNINGS", op.warns}))
+	return c.print(append(r, field{"ERRORS", op.errs}, field{"WARNINGS", appendUnique(op.warns, problems...)}))
 }
 
 func unknownInstance(id string) string {
@@ -497,18 +498,18 @@ func instanceSet(ctx context.Context, c *call) error {
 
 // Bind the preview to the whole batch before any write or EC2 dry run.
 // Check an echoed approval even if the new request no longer needs a warning.
-func (c *call) actionConfirmation(ctx context.Context, action string, req operatorRequest, machines []machine, cautions []string) (string, error) {
+func (c *call) actionConfirmation(ctx context.Context, action string, reqs []operatorRequest, machines []machine, cautions []string) (string, error) {
 	if c.confirmation == "" && (c.yes || len(cautions) == 0) {
 		return "", nil
 	}
 	hash := sha256.New()
-	fmt.Fprintf(hash, "%q %q %q %t %d %d %q %v", c.name, c.ec2.Options().Region, action, c.reboot, c.disk, c.installNextboot, c.definition, req)
-	for _, m := range machines {
+	fmt.Fprintf(hash, "%q %q %q %t %d %d %q %q", c.name, c.ec2.Options().Region, action, c.reboot, c.disk, c.installNextboot, c.definition, fmt.Sprint(reqs))
+	for i, m := range machines {
 		fmt.Fprintf(hash, " %q %q %q %q %q", m.id, m.member.Marker, m.member.RoleID, m.requestVersions,
 			[]string{m.status.word, m.status.boot, m.status.disk1, m.status.disk2})
 
 		// Reboot and clear-hold keep each machine's own request. A held reboot cannot install.
-		mask := req.install
+		mask := reqs[i].install
 		if action == "instance clear-hold" || action == "instance reboot" && !m.hold {
 			mask = operatorRequestFromFiles(m.files).install
 		}
@@ -582,8 +583,8 @@ func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold boo
 		if err != nil {
 			return fmt.Errorf("nothing was written: %w", err)
 		}
-		if filePresent(m.files, "prepare") && (clearHold || state != 5 && state != 8) {
-			refuse("prepare permits reboot only for one pending install without nextboot")
+		if why := prepareIdleProblem(m); why != "" {
+			refuse(why)
 			continue
 		}
 		if state == 0 {
@@ -611,7 +612,7 @@ func (c *call) executeOperatorRebootClearHold(ctx context.Context, clearHold boo
 	if clearHold {
 		action = "instance clear-hold"
 	}
-	confirmation, err := c.actionConfirmation(ctx, action, operatorRequest{}, machines, cautions)
+	confirmation, err := c.actionConfirmation(ctx, action, make([]operatorRequest, len(machines)), machines, cautions)
 	if err != nil {
 		return err
 	}
@@ -685,6 +686,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	}
 	var refused, cautions []string
 	next := make([]string, len(machines))
+	reqs := make([]operatorRequest, len(machines))
 	for i, m := range machines {
 		refuse := func(why string) { refused = append(refused, m.label()+": "+why) }
 		switch {
@@ -697,6 +699,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 		case c.reboot && m.state != "running":
 			refuse("it is " + m.state + ", so it cannot be rebooted")
 		}
+		reqs[i] = req
 		preview, state, errs, warns, err := c.checkOperatorRequest(ctx, m, req)
 		if err != nil {
 			return fmt.Errorf("nothing was written: %w", err)
@@ -710,7 +713,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 			continue
 		}
 		if req.install != 0 {
-			if err := c.checkSelectedInstallDisks(ctx, m, req.install, refuse); err != nil {
+			if err := c.checkSelectedInstallDisks(ctx, m, &reqs[i], refuse); err != nil {
 				return fmt.Errorf("nothing was written: %w", err)
 			}
 			for _, why := range operatorInstallWipeCautions(m, req.install, req.nextboot) {
@@ -728,7 +731,7 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	if req.install != 0 {
 		action = "instance install"
 	}
-	confirmation, err := c.actionConfirmation(ctx, action, req, machines, cautions)
+	confirmation, err := c.actionConfirmation(ctx, action, reqs, machines, cautions)
 	if err != nil {
 		return err
 	}
@@ -745,7 +748,8 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	}
 	done := operatorRequestDone(req)
 	return c.reboot1by1(ctx, machines, func(m machine) (machine, error) {
-		out, err := c.writeOperatorRequest(ctx, m, req)
+		i := slices.IndexFunc(machines, func(other machine) bool { return other.id == m.id })
+		out, err := c.writeOperatorRequest(ctx, m, reqs[i])
 		if err != nil {
 			return machine{}, err
 		}
@@ -754,37 +758,66 @@ func (c *call) executeOperatorRequest(ctx context.Context, req operatorRequest) 
 	}, done)
 }
 
-func (c *call) checkSelectedInstallDisks(ctx context.Context, m machine, mask int, refuse func(string)) error {
+// checkSelectedInstallDisks finds the image pair of each disk that req installs and pins both images
+// by digest. A tag that moves after the confirmation then changes nothing. A disk whose request is
+// already in S3 keeps its own pair.
+func (c *call) checkSelectedInstallDisks(ctx context.Context, m machine, req *operatorRequest, refuse func(string)) error {
 	for _, disk := range []int{1, 2} {
-		if mask&(1<<(disk-1)) == 0 {
+		if req.install&(1<<(disk-1)) == 0 {
 			continue
 		}
-		ans, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.verifiedRole())
-		if err != nil {
-			return err
-		}
-		for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
-			if image := ans.found[key].value; image != "" && ans.broken == "" {
-				v := c.judge(ctx, image)
-				if v.missing != "" {
-					refuse(fmt.Sprintf("disk %d: %s", disk, v.missing))
-				} else if v.unchecked != "" {
-					c.say("%s: disk %d not checked: %s", m.label(), disk, v.unchecked)
-				}
+		pair := &req.pairs[disk-1]
+		from := [2]string{instanceFile(m.id, installFile(disk)), instanceFile(m.id, installFile(disk))}
+		if req.keep {
+			pending, err := c.pendingInstall(ctx, m, disk)
+			if err != nil {
+				return err
+			}
+			*pair = pending
+		} else {
+			ans, err := c.lookupKeys(ctx, instanceDiskDefinitionFile(m.id, disk), m.verifiedRole())
+			if err != nil {
+				return err
+			}
+			if ans.broken != "" {
+				continue // the request check has reported it
+			}
+			one, two := ans.found["STAGE1_IMAGE"], ans.found["STAGE2_IMAGE"]
+			pair.Stage1Image, pair.Stage2Image = one.value, two.value
+			from = [2]string{one.from, two.from}
+			if w := mixedPair(ans.found); w != "" {
+				c.say("%s: disk %d warning: %s", m.label(), disk, w)
 			}
 		}
-		if w := mixedPair(ans.found); w != "" {
-			c.say("%s: disk %d warning: %s", m.label(), disk, w)
+		for _, image := range []struct {
+			name   string
+			digest *string
+		}{{pair.Stage1Image, &pair.Stage1Digest}, {pair.Stage2Image, &pair.Stage2Digest}} {
+			if image.name == "" {
+				continue
+			}
+			ref := image.name
+			if *image.digest != "" {
+				ref = pinnedImage(image.name, *image.digest)
+			}
+			v := c.judge(ctx, ref)
+			switch {
+			case v.missing != "":
+				refuse(fmt.Sprintf("disk %d: %s", disk, v.missing))
+			case v.unchecked != "" && *image.digest == "":
+				refuse(fmt.Sprintf("disk %d: cannot read the digest of %s, which the install request must hold: %s", disk, image.name, v.unchecked))
+			case v.unchecked != "":
+				c.say("%s: disk %d not checked: %s", m.label(), disk, v.unchecked)
+			default:
+				*image.digest = v.digest
+			}
 		}
-		s1, s2 := ans.found["STAGE1_IMAGE"], ans.found["STAGE2_IMAGE"]
-		lost := installedDiskImage(m, disk)
-		if lost != "" && lost != diskImageUnknown {
-			c.say("%s: disk %d wipes %s and installs stage 1 %s (%s) and stage 2 %s (%s)",
-				m.label(), disk, lost, s1.value, s1.from, s2.value, s2.from)
-		} else {
-			c.say("%s: disk %d installs stage 1 %s (%s) and stage 2 %s (%s)",
-				m.label(), disk, s1.value, s1.from, s2.value, s2.from)
+		does := "installs"
+		if lost := installedDiskImage(m, disk); lost != "" && lost != diskImageUnknown {
+			does = "wipes " + lost + " and installs"
 		}
+		c.say("%s: disk %d %s stage 1 %s (%s) and stage 2 %s (%s)",
+			m.label(), disk, does, pair.Stage1Image, from[0], pair.Stage2Image, from[1])
 	}
 	return nil
 }
@@ -869,6 +902,8 @@ type operatorRequest struct {
 	boot     int
 	install  int
 	nextboot int
+	keep     bool            // continue the install requests that are already in S3
+	pairs    [2]installation // the images of each install. The ID is made when the request is written
 }
 
 func bootMark(disk int) string {
@@ -923,7 +958,14 @@ func applyOperatorRequestFiles(files map[string]time.Time, req operatorRequest, 
 func previewOperatorRequest(m machine, req operatorRequest) machine {
 	out := m
 	out.files = maps.Clone(m.files)
+	// Replacing the boot marker hides the evidence that the first install finished.
+	if !m.stillPreparing() {
+		delete(out.files, "prepare")
+	}
 	applyOperatorRequestFiles(out.files, req, time.Now())
+	if !req.keep {
+		out.planned = req.install
+	}
 	out.hold = false
 	out.holdVersion = object{}
 	return out
@@ -939,13 +981,6 @@ func (a *account) checkOperatorRequest(ctx context.Context, m machine, req opera
 		return
 	}
 	preview = previewOperatorRequest(m, req)
-	if why := preparationProblem(m, req); why != "" {
-		errs = []string{why}
-		return
-	}
-	if req.boot != 0 {
-		delete(preview.files, "prepare")
-	}
 	state, errs, warns, err = a.evaluateOperator(ctx, preview)
 	return preview, state, errs, warns, err
 }
@@ -997,7 +1032,7 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 	if err := a.verifyHold(ctx, m.id, m.holdVersion); err != nil {
 		return machine{}, err
 	}
-	if req.boot != 0 && filePresent(current.files, "prepare") {
+	if filePresent(current.files, "prepare") && (req.boot != 0 || !current.stillPreparing()) {
 		m, err = a.finishPreparation(ctx, current)
 		if err != nil {
 			return machine{}, fmt.Errorf("%s: could not finish preparation, so do not reboot: %w", current.id, err)
@@ -1007,11 +1042,22 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		}
 	}
 	wantBoot := bootMark(req.boot)
-	var disk0RequestID string
+	bodies := map[string]string{} // what the readback must find
+	for _, disk := range []int{1, 2} {
+		if req.install&(1<<(disk-1)) != 0 && !req.keep {
+			install := req.pairs[disk-1]
+			install.ID = newInstallationID()
+			key := installFile(disk)
+			if _, err := parseInstallation(instanceFile(m.id, key), install.bytes()); err != nil {
+				return machine{}, fmt.Errorf("%s: nothing was written: %w", m.id, err)
+			}
+			bodies[key] = string(install.bytes())
+		}
+	}
 	var bootBody []byte
 	if wantBoot == bootDisk0 {
-		disk0RequestID = rand.Text()
-		bootBody = []byte(disk0RequestID)
+		bodies[bootDisk0] = rand.Text()
+		bootBody = []byte(bodies[bootDisk0])
 	}
 	if err := a.putInstanceMark(ctx, m.id, wantBoot, bootBody); err != nil {
 		return machine{}, fmt.Errorf("%s: could not finish updating boot/, so do not reboot: %w", m.id, err)
@@ -1036,13 +1082,14 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		}
 		for _, disk := range []string{"disk1/", "disk2/"} {
 			key := disk + action
-			if filePresent(preview.files, key) && !filePresent(m.files, key) {
+			body, replace := bodies[key]
+			if filePresent(preview.files, key) && (replace || !filePresent(m.files, key)) {
 				if action == "install" {
 					if _, err := a.recheckAssignment(ctx, m); err != nil {
 						return machine{}, fmt.Errorf("cannot set %s, so do not reboot: %w", key, err)
 					}
 				}
-				if err := a.putInstanceMark(ctx, m.id, key, nil); err != nil {
+				if err := a.putInstanceMark(ctx, m.id, key, []byte(body)); err != nil {
 					return machine{}, fmt.Errorf("%s: could not set %s, so do not reboot: %w", m.id, key, err)
 				}
 			}
@@ -1052,7 +1099,7 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 	if heldAt, held := m.files["hold"]; held {
 		// Verify the complete request under hold before releasing it.
 		preview.files["hold"] = heldAt
-		if _, err := a.verifyOperatorRequest(ctx, m, preview.files, disk0RequestID); err != nil {
+		if _, err := a.verifyOperatorRequest(ctx, m, preview.files, bodies); err != nil {
 			return machine{}, err
 		}
 		delete(preview.files, "hold")
@@ -1064,10 +1111,10 @@ func (a *account) writeOperatorRequest(ctx context.Context, m machine, req opera
 		}
 	}
 
-	return a.verifyOperatorRequest(ctx, m, preview.files, disk0RequestID)
+	return a.verifyOperatorRequest(ctx, m, preview.files, bodies)
 }
 
-func (a *account) verifyOperatorRequest(ctx context.Context, m machine, want map[string]time.Time, disk0RequestID string) (machine, error) {
+func (a *account) verifyOperatorRequest(ctx context.Context, m machine, want map[string]time.Time, bodies map[string]string) (machine, error) {
 	out, state, errs, err := a.readbackOperatorMachine(ctx, m)
 	if err != nil {
 		return machine{}, fmt.Errorf("%s: wrote the request but could not read it back, so do not reboot: %w", m.id, err)
@@ -1079,13 +1126,13 @@ func (a *account) verifyOperatorRequest(ctx context.Context, m machine, want map
 	if key := operatorMarkerMismatch(want, out.files); key != "" {
 		return machine{}, fmt.Errorf("%s: %s changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
 	}
-	if disk0RequestID != "" {
-		got, found, err := a.fresh().get(ctx, instanceFile(m.id, bootDisk0))
+	for _, key := range slices.Sorted(maps.Keys(bodies)) {
+		got, found, err := a.fresh().get(ctx, instanceFile(m.id, key))
 		if err != nil {
-			return machine{}, fmt.Errorf("%s: wrote the request but could not read boot/disk0 back, so do not reboot: %w", m.id, err)
+			return machine{}, fmt.Errorf("%s: wrote the request but could not read %s back, so do not reboot: %w", m.id, key, err)
 		}
-		if !found || string(got) != disk0RequestID {
-			return machine{}, fmt.Errorf("%s: boot/disk0 changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, m.id)
+		if !found || string(got) != bodies[key] {
+			return machine{}, fmt.Errorf("%s: %s changed during the write, so do not reboot. Run ec2-install-boot instance show %s", m.id, key, m.id)
 		}
 	}
 	return out, nil

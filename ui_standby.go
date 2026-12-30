@@ -24,6 +24,16 @@ func (s *uiServer) membershipRoutes(mux *http.ServeMux) {
 			handler(w, r)
 		})
 	}
+	route(http.MethodGet, "/api/teams", func(w http.ResponseWriter, r *http.Request) {
+		s.readJSON(w, r, teamList, nil)
+	})
+	route(http.MethodGet, "/api/applications", func(w http.ResponseWriter, r *http.Request) {
+		s.readJSON(w, r, applicationList, nil)
+	})
+	route(http.MethodPost, "/api/teams/create", s.membershipWrite("team create", teamCreate, "team"))
+	route(http.MethodPost, "/api/teams/delete", s.membershipWrite("team delete", teamDelete, "team", "yes"))
+	route(http.MethodPost, "/api/applications/create", s.membershipWrite("application create", applicationCreate, "application"))
+	route(http.MethodPost, "/api/applications/delete", s.membershipWrite("application delete", applicationDelete, "application", "yes"))
 	route(http.MethodGet, "/api/roles", func(w http.ResponseWriter, r *http.Request) {
 		s.readJSON(w, r, roleList, nil)
 	})
@@ -40,9 +50,9 @@ func (s *uiServer) membershipRoutes(mux *http.ServeMux) {
 
 func (s *uiServer) membershipWrite(name string, fn func(context.Context, *call) error, fields ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var role, id, pool, definition, confirmation string
+		var team, application, role, id, pool, definition, confirmation string
 		var yes bool
-		values := map[string]any{"role": &role, "id": &id, "pool": &pool, "definition": &definition, "yes": &yes, "confirmation": &confirmation}
+		values := map[string]any{"team": &team, "application": &application, "role": &role, "id": &id, "pool": &pool, "definition": &definition, "yes": &yes, "confirmation": &confirmation}
 		if err := decodeMembershipBody(r, fields, values); err != nil {
 			writeAPIFail(w, err, "")
 			return
@@ -53,6 +63,10 @@ func (s *uiServer) membershipWrite(name string, fn func(context.Context, *call) 
 		}
 		args := []string{role}
 		switch name {
+		case "team create", "team delete":
+			args = []string{team}
+		case "application create", "application delete":
+			args = []string{application}
 		case "standby enroll":
 			args = []string{id}
 		case "standby reserve":

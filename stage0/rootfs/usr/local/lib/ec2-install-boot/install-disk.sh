@@ -26,15 +26,16 @@ stage1_boot_files_ready() {
   done
 }
 
-# write_disk_stage1 <diskN> <stage1_image>: stage 1 payload for one OS disk on disk 0.
+# write_disk_stage1 <diskN> <stage1_image> <pull>: stage 1 payload for one OS disk on disk 0. pull is the
+# same image by its digest.
 write_disk_stage1() {
-  local diskN=$1 image=$2 dir new
+  local diskN=$1 image=$2 pull=$3 dir new
   check_install_disk "$diskN"
   dir=$disk0/$diskN
   new=$dir/stage1.new
   say "writing the stage 1 files of $image to $diskN on disk 0"
   rm -rf "$new" && mkdir "$new" || die "cannot prepare $new"
-  unpack "$image" "disk 0 ($diskN)" : "$new" stage1-vmlinuz stage1-initrd.img stage1.sha256 ||
+  unpack "$pull" "disk 0 ($diskN)" : "$new" stage1-vmlinuz stage1-initrd.img stage1.sha256 ||
     die "cannot unpack $image onto disk 0 ($diskN)"
   sync -f "$disk0" && drop_disk_caches || die "cannot prepare to verify the stage 1 files on $diskN"
   (cd "$new" && sha256sum --quiet -c stage1.sha256) ||
@@ -150,8 +151,9 @@ stop_install_before_wipe() {
 }
 
 assert_install_request_unchanged() {
-  local diskN=$1 before_wipe=${2:-no} expected_at expected_nextboot want1 want2 got1 got2
+  local diskN=$1 before_wipe=${2:-no} expected_at expected_nextboot expected_install want1 want2 got1 got2
   check_install_disk "$diskN"
+  expected_install=$(disk_setting "$diskN" INSTALL_ID)
   local expected_owner
   expected_owner=$(current_owner) || die "missing or invalid INSTANCE_ID or ROLE_ID"
   expected_at=$(value REQUEST_AT)
@@ -191,6 +193,37 @@ assert_install_request_unchanged() {
   if [ "$got1" != "$want1" ] || [ "$got2" != "$want2" ]; then
     die "install markers in S3 are $got1 and $got2, expected $want1 and $want2"
   fi
+  # Another tool can replace the install request alone. The new one is not what is on the disk.
+  if [ "$(disk_setting "$diskN" INSTALL_ID)" != "$expected_install" ]; then
+    if [ "$before_wipe" = yes ]; then
+      stop_install_before_wipe
+    else
+      stop_install_on_supersession
+    fi
+  fi
+}
+
+# The record of the last completed install must be gone before the disk changes.
+forget_installation() {
+  local id
+  id=$(value INSTANCE_ID)
+  [ -n "$id" ] || die "INSTANCE_ID is missing"
+  ec2-install-boot self delete "instances/$id/$1/installed.json" || exit $?
+}
+
+# record_installation <diskN>: the OS on the disk is complete, so S3 says which install it is. That stays true
+# when a newer request is waiting, so only S3 that cannot be reached makes this wait.
+record_installation() {
+  local rc
+  while :; do
+    rc=0
+    ec2-install-boot self installed "$1" "$work/$1/installation.json" || rc=$?
+    [ "$rc" = 0 ] && break
+    [ "$rc" = 75 ] || die "cannot record the install of $1 in S3"
+    say "cannot reach S3 for the install record: trying again in 10 seconds"
+    sleep 10
+  done
+  say "recorded installation $(disk_setting "$1" INSTALL_ID) for $1"
 }
 
 # When disk 0 shows a complete nextboot disk that is not being reinstalled, the
@@ -233,6 +266,8 @@ preflight_installs() {
     s1=$(disk_setting "$target" STAGE1_IMAGE)
     s2=$(disk_setting "$target" STAGE2_IMAGE)
     [ -n "$s1" ] && [ -n "$s2" ] || die "disk $n install has no stage 1 or stage 2 image"
+    [ -n "$(disk_setting "$target" INSTALL_ID)" ] && [ -n "$(disk_setting "$target" STAGE1_PULL)" ] &&
+      [ -n "$(disk_setting "$target" STAGE2_PULL)" ] || die "disk $n install has no installation ID or digests"
     install_device[$target]=$(find_os_disk "$n") && [ -n "${install_device[$target]}" ] ||
       die "cannot find the disk for OS $n"
   done
@@ -246,8 +281,10 @@ preflight_installs() {
     s2=$(disk_setting "$target" STAGE2_IMAGE)
     say "looking up $s1 and $s2 for $target"
     # Keep exit 75 for the boot script's network retry loop.
-    ec2-install-boot lookup "$s1" "$s2" || exit $?
+    ec2-install-boot lookup "$(disk_setting "$target" STAGE1_PULL)" "$(disk_setting "$target" STAGE2_PULL)" || exit $?
     mkdir -p "$work/$target" || die "cannot prepare $work/$target"
+    ec2-install-boot self installation "$target" "$(disk_setting "$target" INSTALL_ID)" > "$work/$target/installation.json" ||
+      exit $?
     fetch "$work/$target/stage0.d" "$(disk_setting "$target" STAGE0_SCRIPTS)" || exit $?
     fetch "$work/$target/stage2.d" "$(disk_setting "$target" STAGE2_SCRIPTS)" || exit $?
   done
@@ -349,6 +386,7 @@ run_one_disk_install() {
   [ -n "${install_device[$target]:-}" ] || die "install on $target has no device from preflight"
   assert_install_request_unchanged "$target"
   memory_status runs
+  forget_installation "$target"
   begin_install "$target"
   list=$(disk_setting "$target" STAGE0_SCRIPTS)
   if [ -z "$list" ]; then
@@ -372,6 +410,7 @@ run_one_disk_install() {
   fi
   complete_os "$target" || die "install on $target did not finish: the completion marker is missing"
   install_completion_phase=yes
+  record_installation "$target"
   # The next boot request is checked against the images in status. Publish
   # the completed image before S3 starts pointing at it, even on a first install.
   if [ "$target" = disk1 ] && disk_install_requested disk2; then
@@ -432,9 +471,10 @@ install_builtin() {
   transition=$(disk_setting "$target" TRANSITION)
   kernel_opts=$(disk_setting "$target" KERNEL_OPTIONS)
   assert_install_request_unchanged "$target"
-  write_disk_stage1 "$target" "$stage1"
+  write_disk_stage1 "$target" "$stage1" "$(disk_setting "$target" STAGE1_PULL)"
   assert_install_request_unchanged "$target"
-  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d"
+  install_os "$stage2" "$disk_dev" "$transition" "$label" "$n" "$work/$target/stage2.d" \
+    "$(disk_setting "$target" STAGE2_PULL)" "$work/$target/installation.json"
   assert_install_request_unchanged "$target"
   finish_install "$target" "$stage2" "$transition" "$kernel_opts"
 }

@@ -46,8 +46,14 @@ func init() {
 		{"definition create", "NAME " + keyArgs, "", "keys", definitionCreate, nil},
 		{"definition set", "NAME " + keyArgs, "Change the keys given and keep the others. An empty value removes a key: --transition=", "keys", definitionSet, nil},
 		{"definition delete", "NAME", "Refused while an instance uses it.", "", definitionDelete, nil},
+		{"team list", "[--json]", "EXISTS is no for a path that roles use and that has no .created_at.", "json", teamList, nil},
+		{"team create", "TEAM", "Write teams/TEAM/.created_at. An empty team stays until you delete it.", "", teamCreate, nil},
+		{"team delete", "TEAM [--yes]", "Refused while the team has an application.", "yes", teamDelete, nil},
+		{"application list", "[--json]", "", "json", applicationList, nil},
+		{"application create", "TEAM/APPLICATION", "The team must exist.", "", applicationCreate, nil},
+		{"application delete", "TEAM/APPLICATION [--yes]", "Refused while the application has a role.", "yes", applicationDelete, nil},
 		{"role list", "[--json]", "", "json", roleList, nil},
-		{"role create", "ROLE --definition NAME", "ROLE is a lowercase team/application/role path. NAME is a shared definition.", "named-definition", roleCreate, nil},
+		{"role create", "ROLE --definition NAME", "ROLE is a lowercase team/application/role path. NAME is a shared definition. The application must exist.\nRun it again to finish a role that lacks its ID or its definition.", "named-definition", roleCreate, nil},
 		{"role set", "ROLE --definition NAME", "", "named-definition", roleSet, nil},
 		{"role delete", "ROLE [--yes]", "", "yes", roleDelete, nil},
 		{"standby list", "[--json]", "Show membership and readiness for every known instance.", "json", standbyList, nil},
@@ -66,6 +72,7 @@ func init() {
 		{"instance hold", "ID... [--reboot] [--yes]", "The next boot stays in stage 0, with SSM, and touches no disk.", "reboot yes", instanceHold, nil},
 		{"instance clear-hold", "ID... [--reboot] [--yes]", "", "reboot yes", instanceClearHold, nil},
 		{"instance reboot", "ID... [--yes]", "", "yes", instanceReboot, nil},
+		{"instance verify", "ID [--json]", "Read " + installedRecordPath + " in the OS that runs, through SSM, and compare it with diskN/installed.json.\nFails unless they are the same. It does not check the services of the OS.", "json", instanceVerify, nil},
 		{"instance forget", "ID...", "Delete the folder of an instance that EC2 shows as terminated. It does not terminate anything.", "", instanceForgetCLI, nil},
 		{"workflow", "ID", "What runs now, what is on each disk, and the workflow commands that make sense now.", "", workflowAdviceCLI, nil},
 		{"workflow setup", "ID [--definition NAME] [--yes] [--no-wait]", "Install on every attached OS disk and boot disk 1.", "yes named-definition no-wait", workflowCLI("setup"), nil},
@@ -90,6 +97,14 @@ func init() {
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error { return selfDelete(ctx, args[0]) })
 			}},
+		{"self installation", "disk1|disk2 INSTALL_ID", "Write the identity in diskN/install to stdout. Fail when the request has another ID.", "", nil,
+			func(args []string, out io.Writer) error {
+				return onInstance(func(ctx context.Context) error { return selfInstallation(ctx, args[0], args[1], out) })
+			}},
+		{"self installed", "disk1|disk2 FILE", "Write FILE as diskN/installed.json after the install is complete.", "", nil,
+			func(args []string, _ io.Writer) error {
+				return onInstance(func(ctx context.Context) error { return selfInstalled(ctx, args[0], args[1]) })
+			}},
 		{"self status", "runs|stays|starts [BOOT DISK1 DISK2]", "Write instances/<id>/status, with the last lines of the boot service.", "", nil,
 			runSelfStatus},
 		{"self boot", "disk1|disk2", "Remove the other boot/ files and write this one.", "", nil,
@@ -98,7 +113,7 @@ func init() {
 			func(args []string, _ io.Writer) error {
 				return onInstance(func(ctx context.Context) error {
 					for _, image := range args {
-						if err := lookup(ctx, image); err != nil {
+						if _, err := lookup(ctx, image); err != nil {
 							return err
 						}
 					}
@@ -139,6 +154,60 @@ func selfDelete(ctx context.Context, key string) error {
 		return err
 	}
 	return t.bucket.delete(ctx, key)
+}
+
+func selfInstallDisk(name string) (int, error) {
+	if name != "disk1" && name != "disk2" {
+		return 0, fmt.Errorf("the disk is disk1 or disk2, not %q", name)
+	}
+	return int(name[4] - '0'), nil
+}
+
+// selfInstallation gives the memory OS the identity of the install that it checked with self show.
+func selfInstallation(ctx context.Context, name, id string, out io.Writer) error {
+	disk, err := selfInstallDisk(name)
+	if err != nil {
+		return err
+	}
+	t, err := openThisInstance(ctx)
+	if err != nil {
+		return err
+	}
+	key := instanceFile(t.id, installFile(disk))
+	data, _, err := t.bucket.get(ctx, key)
+	if err != nil {
+		return err
+	}
+	i, err := parseInstallation(key, data)
+	if err != nil {
+		return err
+	}
+	if i.ID != id {
+		return fmt.Errorf("%s now has installation %s, not %s", key, i.ID, id)
+	}
+	_, err = out.Write(i.bytes())
+	return err
+}
+
+// selfInstalled records what a completed install put on the disk, also when S3 has a newer request by now.
+func selfInstalled(ctx context.Context, name, file string) error {
+	disk, err := selfInstallDisk(name)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	i, err := parseInstallation(file, data)
+	if err != nil {
+		return err
+	}
+	t, err := openThisInstance(ctx)
+	if err != nil {
+		return err
+	}
+	return t.bucket.put(ctx, instanceFile(t.id, installedFile(disk)), i.bytes(), nil)
 }
 
 // wants is the number of arguments that the command needs: the words before the first flag.
@@ -185,8 +254,10 @@ On the instance, with the bucket from its tags:
 type call struct {
 	*account
 	out                io.Writer
-	confirmation       string // preview echoed by the HTTP caller
-	typed              string // the command line, to repeat it with --yes
+	confirmation       string          // preview echoed by the HTTP caller
+	ask                string          // the machine page: what a workflow must always ask before it writes
+	page               *machinePreview // the machine page: what the operator sees and confirms
+	typed              string          // the command line, to repeat it with --yes
 	args               []string
 	listen             string
 	json, yes, reboot  bool
@@ -264,6 +335,8 @@ func (c *call) setInstallBootTarget(v string) error {
 // Check the literal arguments before either interface opens a role or pool path.
 func validateMembershipArgs(name string, args []string, definition string) error {
 	switch name {
+	case "team create", "team delete", "application create", "application delete":
+		return validParent(strings.Fields(name)[0], args[0])
 	case "role create", "role set":
 		if definition == "" {
 			return fmt.Errorf("%s needs --definition NAME", name)
@@ -423,7 +496,7 @@ func dispatch(args []string, out io.Writer) error {
 	if assignID != "" {
 		o.args = append(o.args, assignID)
 	}
-	if strings.HasPrefix(c.name, "role ") || strings.HasPrefix(c.name, "standby ") {
+	if slices.Contains([]string{"team", "application", "role", "standby"}, strings.Fields(c.name)[0]) {
 		if err := validateMembershipArgs(c.name, o.args, o.definition); err != nil {
 			return err
 		}
@@ -471,6 +544,7 @@ func dispatch(args []string, out io.Writer) error {
 // in spite of it. A failure of AWS or a bad value is no refusal.
 type refusal struct {
 	confirmation string
+	preview      *machinePreview // only for the machine page
 	msg          string
 	yes          bool
 }

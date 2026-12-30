@@ -50,7 +50,7 @@ stub_unpack_ok() {
 fill_stage1() {
   local diskN=$1 image=$2
   unpack() { stub_unpack_ok "$@"; }
-  write_disk_stage1 "$diskN" "$image"
+  write_disk_stage1 "$diskN" "$image" "$image"
   unset -f unpack
 }
 
@@ -136,7 +136,7 @@ fi
 reset_disk0
 begin_install disk1
 unpack() { return 1; }
-expect_die unpack_fails "cannot unpack" write_disk_stage1 disk1 missing.img
+expect_die unpack_fails "cannot unpack" write_disk_stage1 disk1 missing.img missing.img
 unset -f unpack
 if has_image disk1; then
   echo "FAIL: failed unpack left image"
@@ -156,7 +156,7 @@ unpack() {
   printf bad > "$dir/stage1-initrd.img"
   printf '0000000000000000000000000000000000000000000000000000000000000000  stage1-vmlinuz\n' > "$dir/stage1.sha256"
 }
-expect_die sha_mismatch stage1.sha256 write_disk_stage1 disk1 bad.img
+expect_die sha_mismatch stage1.sha256 write_disk_stage1 disk1 bad.img bad.img
 unset -f unpack
 expect_rc sha_no_complete 1 complete_os disk1
 

@@ -50,6 +50,7 @@ async function waitForServer() {
   try {
     await page.goto(base + '#/machines/' + id);
     await page.locator('#machine .note', { hasText: 'missing membership under instances/' + id }).waitFor();
+    await page.waitForLoadState('networkidle');
     await page.route(base + 'api/standby', async route => {
       const response = await route.fetch();
       const rows = await response.json();
@@ -94,6 +95,18 @@ async function waitForServer() {
     const file = async key => (await fetch(fakeAWS + 'control/file?key=instances/' + id + '/' + key)).text();
     const hold = await file('hold');
     assert.match(hold, /^standby /);
+
+    // Boot disk 0 replaces the standby hold. Review the warning and leave the machine eligible.
+    await page.goto(base + '#/machines/' + id);
+    await page.locator('#machine-boot').click();
+    await dialog.locator('.sub', { hasText: 'aws ec2 reboot-instances --instance-ids ' + id }).waitFor();
+    await dialog.locator('input[name=disk][value="0"]').check();
+    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await dialog.locator('.note.is-bad', { hasText: 'Nobody can then enroll, reserve or assign this machine' }).waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    assert.equal(await file('hold'), hold);
+    await page.goto(base + '#/standby');
+
     const reboot = await fetch(fakeAWS, {
       method: 'POST',
       headers: { Authorization: 'Credential=AKIDOPERATOR/' },
@@ -118,90 +131,53 @@ async function waitForServer() {
     await machine.getByText('Assigned · Preparing').waitFor();
     await machine.getByText(role, { exact: true }).waitFor();
     assert.equal(await machine.getByRole('button').count(), 0);
-    const shared = page.locator('[id="standby-' + role + '"]');
-    await shared.getByLabel('Shared definition').selectOption('default');
+
+    // The role page shows the machine that a change of the shared definition reaches. Cancel writes nothing.
     const writes = [];
     page.on('request', r => {
       if (r.url().startsWith(base + 'api/roles/') && r.method() === 'POST') writes.push(r.postDataJSON());
     });
-    const newRole = page.locator('.card', { hasText: 'New role' });
-    await newRole.getByLabel('Role path').fill('data/clickhouse/reader');
-    await newRole.getByLabel('Shared definition').selectOption('default');
-    await newRole.getByText('Create role', { exact: true }).click();
-    await dialog.getByText('Create role data/clickhouse/reader?').waitFor();
-    await dialog.getByText('Cancel').click();
-    await shared.getByText('Set definition', { exact: true }).click();
+    await page.goto(base + '#/machines?scope=teams/' + role);
+    await page.locator('#team-admin').getByRole('button', { name: 'Change the default definition' }).click();
+    await dialog.getByLabel('Shared definition').selectOption('web');
+    await dialog.getByRole('button', { name: 'Review the change' }).click();
     await dialog.getByText('Change role ' + role + '?').waitFor();
     await dialog.getByText(id, { exact: true }).waitFor();
-    await dialog.getByText('Cancel').click();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
     assert.deepEqual(writes, []);
+    await page.goto(base + '#/standby');
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Standby overflows on mobile');
     await machine.screenshot({ path: '/shots/standby-preparing.png', style: '.toasts { visibility: hidden }' });
     await machine.getByRole('link').click();
-    await page.locator('#machine').getByText(/Preparing for first boot/).waitFor();
     const detail = page.locator('#machine');
-    const workflows = detail.locator('#s-workflows');
-    assert.equal(await workflows.getByRole('button', { name: /^(Setup|Deploy|Resume|Boot now)$/ }).count(), 0);
-    const choose = async verb => {
-      await detail.getByRole('button', { name: verb, exact: true }).click();
-      await dialog.locator('#action-disk').selectOption('1');
-    };
-    const submit = async (verb, name) => {
-      const send = async () => {
-        const response = page.waitForResponse(r => r.url() === base + 'api/instances/' + verb);
-        await dialog.getByRole('button', { name, exact: true }).click();
-        return response;
-      };
-      let response = await send();
-      if (response.status() === 409 && (await response.json()).need_yes) response = await send();
-      assert.ok(response.ok(), await response.text());
-    };
-    await choose('Install');
-    assert.equal(await dialog.locator('#action-disk option[value="1,2"]').count(), 0);
-    assert.equal(await dialog.locator('#action-boot option').count(), 1);
-    assert.equal(await dialog.locator('#action-boot').inputValue(), '');
-    const install = 'Wipe disk 1 and install and reboot';
-    const attempts = [];
-    await page.route(base + 'api/instances/install', route => {
-      const body = route.request().postDataJSON();
-      attempts.push(body);
-      return route.fulfill(body.yes
-        ? { status: 412, json: { error: 'Install target changed' } }
-        : { status: 409, json: { error: 'Review install', need_yes: true, confirmation: 'preview-' + attempts.length } });
-    }, { times: 4 });
-    for (const i of [0, 2]) {
-      await dialog.getByRole('button', { name: install }).click();
-      await dialog.getByText('Review install').waitFor();
-      await dialog.getByRole('button', { name: install }).click();
-      await dialog.getByText('Install target changed').waitFor();
-      await dialog.getByText(/review a new preview/).waitFor();
-      assert.deepEqual(await dialog.getByRole('button').allTextContents(), ['Close']);
-      assert.equal('confirmation' in attempts[i], false);
-      assert.deepEqual(attempts[i + 1], { ...attempts[i], yes: true, confirmation: 'preview-' + (i + 1) });
-      await dialog.getByRole('button', { name: 'Close' }).click();
-      await choose('Install');
-    }
-    await submit('install', install);
-    await detail.locator('#s-stage0[open] .tail', { hasText: 'the install is done: staying in the memory OS' }).waitFor({ timeout: 90000 });
-    await detail.locator('#s-log summary').click();
-    await detail.locator('pre.raw', { hasText: 'the install is done: staying in the memory OS' }).waitFor();
+    const button = name => dialog.getByRole('button', { name, exact: true });
     const instance = async () => (await page.request.get(base + 'api/instances/' + id)).json();
+    assert.equal((await instance()).PREPARING, true);
+
+    // No OS can boot before the first install. The first install is one request, and it ends in the OS.
+    await detail.getByRole('button', { name: 'Boot', exact: true }).click();
+    assert.equal(await dialog.locator('input[name=disk][value="1"]').isDisabled(), true);
+    await button('Cancel').click();
+    await detail.getByRole('button', { name: 'Install', exact: true }).click();
+    await dialog.locator('input[name=disk][value="1"]').check();
+    await dialog.locator('#install-definition').selectOption('default');
+    await button('Continue').click();
+    await button('Erase disk 1, install Rocky Linux 10 and reboot').click();
+    await detail.locator('.note.is-ok', { hasText: 'Verified. The running OS is the installation on disk 1' }).waitFor({ timeout: 90000 });
     const installed = await instance();
-    assert.equal(installed.PREPARING, true);
-    assert.equal(installed.STATUS, 'stays');
-    assert.ok(installed.DISK1);
-    assert.ok(!installed.DISK1_INSTALL && !installed.DISK2_INSTALL && !installed.NEXTBOOT);
-    await detail.locator('#s-stage2 summary').click();
-    await detail.locator('#s-stage2 .kv').getByText(installed.DISK1.replace(/^docker\.io\//, ''), { exact: true }).first().waitFor();
-    assert.equal(await detail.locator('#s-next .phase-install').count(), 0);
-    await choose('Boot');
-    await submit('boot', 'Boot disk 1 and reboot');
-    await workflows.locator('#s-deploy > summary').click();
-    await workflows.getByRole('button', { name: 'Setup' }).waitFor();
-    const selected = await instance();
-    assert.equal(selected.PREPARING, false);
-    assert.equal(selected.REQUESTED_BOOT, 'disk1');
+    assert.equal(installed.ROLE, role);
+    assert.equal(installed.REQUESTED_BOOT, 'disk1');
+    assert.equal(installed.ACTIVE, 'disk1');
+    assert.ok(!installed.HOLD && !installed.DISK1_INSTALL && !installed.NEXTBOOT);
+
+    // The next write of the Go utility ends the preparation.
+    await detail.getByRole('button', { name: 'Boot', exact: true }).click();
+    await dialog.locator('input[name=disk][value="0"]').check();
+    await button('Continue').click();
+    await button('Hold and reboot into the memory OS').click();
+    await detail.locator('#disk-0 .state', { hasText: 'Active' }).waitFor({ timeout: 60000 });
+    assert.equal((await instance()).PREPARING, false);
     assert.deepEqual(errors, []);
   } catch (e) {
     await page.screenshot({ path: '/shots/standby-failure.png', fullPage: true }).catch(() => {});

@@ -83,11 +83,11 @@ A hand edit can produce that marker without any of the steps that make the claim
   common defaults in descending priority. Reject a role path as a template. Invalid or
   unassigned membership inherits nothing, even with a group tag and a default definition.
 * For both assignment paths, verify an empty `prepare` and permanent `used/<id>`.
-  Reject setup, deploy, both disks together, pending boot and install with `--boot`.
+  Reject setup, both disks together, a `nextboot` of the other disk and a boot of a disk without `installed.json`.
+  Accept one install with `nextboot` of the same disk, and boot that disk without another request.
   Install disk 1 alone on a single disk machine or disk 2 alone on a two disk machine.
-  Wait for a current `stays` report with the selected image and no waiting markers.
-  Only explicit selection of the verified disk clears preparation. Then check ordinary
-  deployment and rollback without changing membership or adding a boot state.
+  Wait for `installed.json` of the selected disk and no waiting markers. The boot stages leave `prepare` alone.
+  The next request of the Go utility clears it. Then check ordinary deployment and rollback without changing membership or adding a boot state.
 * In the memory OS and stage 1, test each selected disk against its own `diskN/owner`
   on disk 0. Require exactly `INSTANCE_ID=...` then `ROLE_ID=...`, each newline terminated.
   Omit the file, change either ID or append a line. Even with identical image names,

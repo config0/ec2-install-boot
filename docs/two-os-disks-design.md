@@ -60,13 +60,15 @@ instances/<instance id>/
 │  └─ disk2             OS 2
 ├─ disk1/
 │  ├─ definition.env    the keys as before, with DEFINITION=<name>
-│  ├─ install           empty. Wipe and install disk 1
-│  └─ nextboot          empty. When the installs are done, boot disk 1
+│  ├─ install           JSON with a new UUID and the two images with their digests. Wipe and install disk 1
+│  ├─ nextboot          empty. When the installs are done, boot disk 1
+│  └─ installed.json    written by the memory OS when an install is complete: the body of that install
 └─ disk2/               the same for disk 2
 ```
 - Write a fresh unique ID in the body of `boot/disk0` every time, even for a repeat or cancellation.
 The Go utility generates random text. Other tools can use a new UUID for each request.
-Leave `boot/disk1`, `boot/disk2`, `hold`, `install` and `nextboot` empty.
+Leave `boot/disk1`, `boot/disk2` and `nextboot` empty. An empty `install` is a mistake, and nothing is installed.
+- `installed.json` is a record and no request. It changes none of the 13 states. The boot stages read only whether it is there, for the first boot of a new owner.
 - Each disk has its own lookup, with the rules as before: `instances/<id>/disk<N>/definition.env`, then the definition it names or else that of the
   group-id tag, then `default`. So a machine that takes everything from its tag needs no `definition.env` of its own.
 - `KERNEL_OPTIONS` is a new key of a definition, for one line of extra kernel options, such as `isolcpus=2-7 nohz_full=2-7`. Section 5 says how it reaches the kernel.
@@ -233,6 +235,19 @@ boot/ is disk0 or empty
    ├─ no nextboot             stay
    └─ nextboot                remove it together with the last install, remove boot/disk0, write boot/diskN, point GRUB at diskN, reboot
 ```
+### The identity of an install
+The Go utility writes the identity into `install`. The memory OS installs exactly those digests and carries the same JSON along:
+```
+delete diskN/installed.json      before the first change of the disk. When that fails: wipe nothing, stay
+stage 1 files and stage 2        by digest, not by tag
+/etc/ec2-install-boot.json       in the new OS
+/diskN/image on disk 0           the disk is complete
+write diskN/installed.json       again and again while S3 cannot be reached
+remove the request               as below
+```
+So `installed.json` is there only for a complete disk. A machine that stops in between has the request and no record, and installs again.
+A request that somebody replaces during the install has another UUID. The memory OS then leaves the new request alone.
+
 With a `nextboot` the order of the last changes is: remove `nextboot`, remove the last `install`, remove `boot/disk0`, write `boot/diskN`. So S3 matches a valid state at every
 moment, and nobody who looks sees an error. A machine that dies halfway may install a disk once more, or waits in the memory OS. It never boots half an OS.
 
@@ -269,6 +284,8 @@ BOOT=disk0|disk1|disk2    disk0 when there is no file
 PROBLEM=                  no state matches: which file is wrong. Else empty
 NEXTBOOT=disk1|disk2      empty when there is none
 DISK1_INSTALL=yes|no
+DISK1_INSTALL_ID=         the UUID in the body of disk1/install
+DISK1_STAGE1_PULL=        DISK1_STAGE2_PULL=     the two images by digest. The memory OS installs these
 DISK1_BROKEN=             why this disk cannot be installed: the lookup fails or an image is missing
 DISK1_STAGE0_SCRIPTS=     DISK1_STAGE2_SCRIPTS=  DISK1_STAGE1_IMAGE=  DISK1_STAGE2_IMAGE=  DISK1_TRANSITION=
 DISK1_KERNEL_OPTIONS=
@@ -281,6 +298,8 @@ settings and sets `PROBLEM`, or honours `hold`.
 
 `self status runs|stays|starts [BOOT DISK1 DISK2]` writes the status. The stage 1 build has it too.
 `self boot disk1|disk2` removes the other files of `boot/` and writes this one.
+`self installation diskN ID` writes the identity of the waiting install to stdout, and fails when the request has another UUID.
+`self installed diskN FILE` writes that file as `diskN/installed.json`.
 `self report` is gone. `self get`, `self delete`, `lookup` and `export` stay as they are.
 
 ## 10. CLI
@@ -289,7 +308,10 @@ instance install ID... --disk 1|2|1,2 [--boot 1|2] [--reboot] [--yes]     withou
 instance boot ID... --disk 0|1|2 [--reboot] [--yes]                       also cancels an install that is still waiting
 instance hold, clear-hold, reboot, show, list, forget                     as before, but for the lines below
 instance set ID... [--disk 1|2] KEYS                                      --disk is 1 when it is left out
+instance verify ID                                                        which installation runs, asked over SSM
 ```
+- `instance verify` is the only command that runs something on a machine: `cat /etc/ec2-install-boot.json`, through SSM Run Command. It asks only when the last request has reached an installed OS, and compares the answer with `diskN/installed.json`. The answer is verified, mismatch or unverified. It is not stored, and it says nothing about the services of the OS.
+- The machine page of the UI has the same check, and only Install and Boot. Its rules, such as installing on the disk that does not run, are in Go, in `machine_page.go`. The CLI does not have them.
 - `--yes` is needed to wipe the OS that runs, to reboot a machine with an `install` that waits (`reboot`, `clear-hold`), and for an install without `--boot` while an OS runs, because the machine does not come back to an OS by itself.
 - `hold --reboot` never asks.
 - `forget` is refused for a machine that is not terminated: without its folder it would stay in the memory OS at the next reboot.
@@ -342,7 +364,7 @@ What a workflow does:
 - `watch --once` looks one time and exits with 0 done, 1 failed, 2 could not look, for example no credentials, 3 not yet.
 - The machine finishes without the utility. When the utility stops or loses its connection, `workflow watch` goes on from what S3 says. It keeps no file of its own.
 - A step function can call a workflow with `--no-wait`, and then `workflow watch --once` in a loop.
-- It needs no new right: `ec2:RebootInstances` and `ssm:DescribeInstanceInformation`, as before. It runs no command on the machine.
+- It needs `ec2:RebootInstances` and `ssm:DescribeInstanceInformation`. It runs no command on the machine. `instance verify` does.
 - After `repair` it prints how to log in through SSM and how to mount the disk, and the three commands that can come next.
 
 GRUB: stage 1 of disk 1 and stage 1 of disk 2 are both stored on disk 0, not on the OS disk, and both can point GRUB at disk0. Without that a broken OS could never get back to the memory OS.
