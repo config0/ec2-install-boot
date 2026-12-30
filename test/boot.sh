@@ -63,7 +63,14 @@ EOF
   picked=$(for n in ${CASES:-}; do
     tr -s ' ' '\n' <<< "$all" | grep -E "^$n[a-z]?-" || { echo "there is no case $n" >&2; exit 1; }
   done)
-  xargs -P "${JOBS:-2}" -n 1 "$0" <<< "${picked:-$all}"
+  # CI takes every Nth case, starting at zero. Keep all intact for the instance IDs and ports.
+  picked=${picked:-$all}
+  if [ -n "${QEMU_SHARD:-}" ]; then
+    picked=$(tr -s '[:space:]' '\n' <<< "$picked" |
+      awk -v shard="$QEMU_SHARD" -v count="${QEMU_SHARDS:?}" '(NR - 1) % count == shard')
+    [ -n "$picked" ] || { echo "empty QEMU shard $QEMU_SHARD" >&2; exit 1; }
+  fi
+  xargs -P "${JOBS:-2}" -n 1 "$0" <<< "$picked"
   exit
 fi
 

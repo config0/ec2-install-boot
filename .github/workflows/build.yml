@@ -24,29 +24,20 @@ jobs:
       - name: Install task
         run: sudo snap install task --classic
 
-      - name: Build vmlinuz, initrd.img, disk.raw and the CLI
-        run: task build
-
-      # 4 machines of 2 GB at a time: the runner has 4 CPUs and 16 GB.
-      - name: Run the unit tests, try the CLI image, and install and boot in QEMU
-        env:
-          JOBS: 4
-        run: task test
-
-      - name: Click through the UI in a browser
-        run: task ui-test
-
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/cache@v4
+        id: compiler
         with:
-          name: ui-pictures
-          path: out/ui
+          path: out/go-build
+          key: go-build-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
 
-      - name: Lint workflow files
-        run: task actionlint
+      - name: Seed the Go compiler cache in Docker
+        if: steps.compiler.outputs.cache-hit == 'true'
+        run: task cache-import
 
-      - name: Build the own-image example and check the kernel
-        run: task example
+      - name: Build the memory OS and disk, and build and try the CLI image
+        run: |
+          task --parallel ci-disk cli-image
+          test "$(out/cli/ec2-install-boot version)" = "$GITHUB_SHA"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -55,21 +46,153 @@ jobs:
             out/vmlinuz
             out/initrd.img
             out/disk.raw
+          compression-level: 1
 
-      - name: Push the OCI images
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-cli
+          path: out/cli/ec2-install-boot
+          retention-days: 1
+
+      - name: Save the images for publication
         if: github.ref == 'refs/heads/main'
+        run: docker save -o out/release.tar ec2-install-boot-os ec2-install-boot-disk ec2-install-boot-cli
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: release-images
+          path: out/release.tar
+          compression-level: 1
+          retention-days: 1
+
+      - name: Save the Go compiler cache from Docker
+        if: steps.compiler.outputs.cache-hit != 'true'
+        run: task cache-export
+
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - name: Run the Go and disk selection tests
+        run: task unit
+
+      - name: Lint workflow files
+        run: task actionlint
+
+      - name: Build the own-image example and check the kernel
+        run: task example
+
+  images:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - name: Build the test images once for all QEMU runners
+        run: |
+          task images
+          docker save -o out/qemu.tar ec2-install-boot-test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-images
+          path: |
+            out/images
+            out/qemu.tar
+          compression-level: 1
+          retention-days: 1
+
+  qemu:
+    needs: [build, images]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: boot-*
+          merge-multiple: true
+          path: out
+
+      # 4 machines of 2 GB at a time on each runner with 4 CPUs and 16 GB.
+      - name: Install and boot in QEMU
+        env:
+          JOBS: 4
+          QEMU_SHARD: ${{ matrix.shard }}
+          QEMU_SHARDS: ${{ strategy.job-total }}
+        run: |
+          chmod +x out/ec2-install-boot
+          docker load -i out/qemu.tar
+          task boot
+
+  ui:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: boot-cli
+          path: out
+
+      - name: Click through the UI in a browser
+        run: |
+          chmod +x out/ec2-install-boot
+          task ui-browser
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-pictures
+          path: out/ui
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build, checks, images, qemu, ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-images
+          path: out
+
+      - name: Push the tested OCI images from this main run
         env:
           TAG: ${{ github.sha }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
+          docker load -i out/release.tar
           echo "$DOCKERHUB_TOKEN" | docker login -u config0 --password-stdin
           task push
 
       # The local image goes first, so that this is the one that operators get from Docker Hub.
       - name: Try the published CLI
-        if: github.ref == 'refs/heads/main'
         env:
           CLI: docker.io/config0/ec2-install-boot:${{ github.sha }}-cli
         run: |
           docker image rm "$CLI"
           task cli-try CLI="$CLI"
+          test "$(out/cli/ec2-install-boot version)" = "$GITHUB_SHA"

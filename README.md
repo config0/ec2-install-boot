@@ -1200,7 +1200,13 @@ Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the
 machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
 Fake AWS checks the object paths allowed for each role. Real IAM policies require separate validation.
 
-The GitHub Action runs `build`, `test` (which includes `unit`) and `ui-test`, and on `main` it pushes to Docker Hub:
+GitHub Actions caches compiled Go packages between runs. Each build links the commit into the CLI
+used by the operator and the memory OS. The browser tests run alongside two QEMU runners. Each runner
+takes alternate cases from the same list, with four machines at a time. QEMU boots the disk from the
+disk image. The browser and boot tests use the CLI extracted from the CLI image.
+
+Only a run on `main` publishes to Docker Hub. After all checks pass, GitHub Actions pushes the three
+images built and tested in the same run.
 
 | Tag | What |
 |---|---|
