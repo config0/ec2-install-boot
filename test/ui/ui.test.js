@@ -865,14 +865,22 @@ async function waitForServer() {
     let sent = 0;
     const count = r => { if (r.url().includes('/api/instances/install')) sent++; };
     page.on('request', count);
-    await open('#/machines/' + DB1, 'db-01');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.locator('#action-disk').waitFor();
     await page.selectOption('#action-disk', '2');
     await dialog.getByText('wipes disk 2 and installs').waitFor();
     await page.selectOption('#action-disk', '1,2');
     await dialog.getByText('wipes disks 1 and 2').waitFor();
-    await page.selectOption('#action-disk', '1');
+    await page.selectOption('#action-boot', '2');
+    await dialog.getByRole('button', { name: 'Wipe disks 1 and 2 and install, then boot disk 2 and reboot' }).waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await open('#/machines/' + DB1, 'db-01');
+    await page.getByRole('button', { name: 'Boot', exact: true }).click();
+    same(await dialog.locator('#action-disk option[value="2"]').count(), 0, 'no disk 2 to boot');
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByRole('button', { name: 'Install', exact: true }).click();
+    same(await dialog.locator('#action-disk option').count(), 1, 'only the attached OS disk can be wiped');
+    same(await dialog.locator('#action-boot option[value="2"]').count(), 0, 'no disk 2 after install');
     await dialog.locator('#action-boot').waitFor();
     await page.selectOption('#action-boot', '1');
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).waitFor();
@@ -944,10 +952,8 @@ async function waitForServer() {
     same(await page.getByRole('button', { name: 'Install', exact: true }).isEnabled(), true, 'install on a stopped machine');
     await page.getByRole('button', { name: 'Install', exact: true }).click();
     await dialog.locator('#action-disk').waitFor();
-    await page.selectOption('#action-disk', '1,2');
-    await dialog.getByText('wipes disks 1 and 2').waitFor();
-    await page.selectOption('#action-boot', '2');
-    await dialog.getByRole('button', { name: 'Wipe disks 1 and 2 and install, then boot disk 2', exact: true }).waitFor();
+    await page.selectOption('#action-boot', '1');
+    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1', exact: true }).waitFor();
     same(await dialog.locator('input[type=checkbox]').count(), 0, 'no reboot box for a stopped machine');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     // Later steps start on web-02. web-01 and web-02 have boot/disk0 from booting each into the memory OS. db-01 has no install pending after its install with reboot. api-02 is still stopped.

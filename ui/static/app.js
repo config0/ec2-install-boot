@@ -499,7 +499,7 @@ const INSTALL_BOOT_OPTS = [
 ];
 
 const disksWiped = disk => (disk === '1,2' ? 'disks 1 and 2' : 'disk ' + disk);
-const replaceNote = () => h('p', { class: 'soft' }, 'This replaces any hold, install, or nextboot already set for these machines, including a queued install on another disk.');
+const replaceNote = () => h('p', { class: 'soft' }, 'This replaces any hold, install, or nextboot already set for this machine, including a queued install on another disk.');
 
 function installExplain(disk, boot) {
   const kids = [h('p', {}, `The memory OS wipes ${disksWiped(disk)} and installs stage 1 and stage 2 on each selected disk. What is on ${disksWiped(disk)} is lost.`)];
@@ -548,12 +548,13 @@ function machineIdentity(m) {
 // Ask for disk and boot before install or boot. Cancel resolves null.
 function askActionChoices(verb, m) {
   const v = VERBS[verb];
+  const available = o => disk2PhysicallyAttached(m) || (o.value !== '2' && o.value !== '1,2');
   const diskOpts = v.pickDisk === 'boot'
-    ? BOOT_DISK_OPTS.filter(o => m.BOOT_TARGETS.includes(o.value))
-    : INSTALL_DISK_OPTS.filter(o => o.value !== '1,2' || allowed(m, 'install-both'));
+    ? BOOT_DISK_OPTS.filter(o => available(o) && m.BOOT_TARGETS.includes(o.value))
+    : INSTALL_DISK_OPTS.filter(o => available(o) && (o.value !== '1,2' || allowed(m, 'install-both')));
   const diskSel = h('select', { id: 'action-disk', 'aria-label': 'Disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
   const bootSel = v.pickBoot ? h('select', { id: 'action-boot', 'aria-label': 'After install' },
-    INSTALL_BOOT_OPTS.filter(o => !o.value || allowed(m, 'install-boot')).map(o => h('option', { value: o.value }, o.text))) : null;
+    INSTALL_BOOT_OPTS.filter(o => available(o) && (!o.value || allowed(m, 'install-boot'))).map(o => h('option', { value: o.value }, o.text))) : null;
   let okButton = null;
   const explain = h('div', {});
   const rebootInput = m.EC2_STATE === 'running' ? h('input', { type: 'checkbox', checked: true }) : null;
