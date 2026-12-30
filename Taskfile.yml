@@ -19,12 +19,13 @@ tasks:
   # Each CI runner starts with an empty Docker cache.
   cache-import:
     cmds:
-      - docker build --target cache-import --output type=cacheonly -f Dockerfile out/go-build
+      - test -s out/go-cache/go-build.tar
+      - docker build --target cache-import --output type=cacheonly -f Dockerfile out/go-cache
 
   cache-export:
     cmds:
-      - docker build --target go-cache --output type=local,dest=out/go-build .
-      - test -n "$(find out/go-build -type f -size +0c -print -quit)"
+      - docker build --target go-cache --output type=local,dest=out/go-cache .
+      - test -s out/go-cache/go-build.tar
 
   # The boot tests use the files from the same images that main saves for publication.
   ci-disk:

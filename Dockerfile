@@ -14,16 +14,17 @@ ARG STAGE1_BASE=docker.io/config0/ec2-boot-image-ubuntu
 ARG PACK_OS=os
 
 # CI carries the Go compiler cache between runners. Both steps use the same
-# BuildKit cache mount as the builds below. Only the Go build cache is exported.
+# BuildKit cache mount as the builds below. Transfer one file to the runner.
 FROM golang:1.27 AS cache-import
-RUN --mount=type=bind,target=/seed --mount=type=cache,target=/root/.cache/go-build \
-    cp -a /seed/. /root/.cache/go-build/
+RUN --mount=type=bind,source=go-build.tar,target=/go-build.tar --mount=type=cache,target=/root/.cache/go-build \
+    tar -xf /go-build.tar -C /root/.cache/go-build
 
 FROM golang:1.27 AS cache-export
-RUN --mount=type=cache,target=/root/.cache/go-build cp -a /root/.cache/go-build /export
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    tar -cf /go-build.tar -C /root/.cache/go-build .
 
 FROM scratch AS go-cache
-COPY --from=cache-export /export/ /
+COPY --from=cache-export /go-build.tar /go-build.tar
 
 FROM golang:1.27 AS source
 WORKDIR /src

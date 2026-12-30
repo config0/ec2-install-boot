@@ -1207,8 +1207,8 @@ between runs. Each build links the commit into the CLI used by the operator and 
 GitHub Actions compares the pull request base with the merge commit, or the commits before and after
 a push. It adds the extensive tests for changes to the boot stages, shared boot scripts, backend Go
 code or dependencies, Dockerfiles, boot tests, the example image, the Taskfile or the workflow.
-If the comparison fails, GitHub Actions runs the extensive tests. Changes limited to the UI or
-documentation only need the routine checks.
+Changes limited to the UI or documentation need only the routine checks. GitHub Actions runs the
+extensive tests if the comparison fails or if it cannot confirm the previous push to `main` passed.
 
 For a manual run, open **Actions**, select **build** and choose **Run workflow**.
 With **Build only**, GitHub Actions tries the CLI image and saves the boot files and CLI as artifacts.
