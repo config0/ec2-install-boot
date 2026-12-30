@@ -161,9 +161,13 @@ func ssmFields(pings map[string]ping, id string) record {
 	}
 	p, ok := pings[id]
 	if !ok {
-		p.status = "not registered"
+		return record{{"SSM", "not registered"}, {"SSM_LAST_PING", nil}}
 	}
-	return record{{"SSM", p.status}, {"SSM_LAST_PING", p.last}}
+	var last any
+	if !p.last.IsZero() {
+		last = p.last
+	}
+	return record{{"SSM", p.displayStatus(time.Now())}, {"SSM_LAST_PING", last}}
 }
 
 // fields includes the source of each setting and the order in which scripts run.

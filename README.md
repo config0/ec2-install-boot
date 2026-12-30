@@ -21,6 +21,13 @@ You need no checkout, build tools or AWS account for the local checks.
 
 ## Deploy and roll back
 
+For example, keep Rocky Linux on disk 1 and deploy Ubuntu to disk 2. Each disk uses its own
+definition. In the UI, open the machine, expand **Workflows**, choose disk **2** and the Ubuntu
+definition, then use **Deploy**. Verify the target before confirming the wipe. **Setup** wipes
+both attached OS disks. To return to Rocky, choose disk **1** and **Boot now**. Rollback is manual.
+The memory OS lives on disk 0. The optional shared data volume uses the label `PERSISTENT` and
+mounts at `/data`. It has no boot number.
+
 Before deploying a new OCI image pair across a fleet, use the Go utility to install and boot the pair on a
 [disposable test instance](docs/aws-test-plan.md). Verify the application and recovery through the memory OS.
 
@@ -62,9 +69,14 @@ Select the verified disk explicitly. The Go utility clears `prepare` when it req
 
 ```sh
 ec2-install-boot instance boot i-0abc123 --disk 1 --reboot
+ec2-install-boot workflow watch i-0abc123
+aws ssm start-session --target i-0abc123
 ```
 
-With disk 1 running, deploy to disk 2. Verify the application after the new OS starts.
+Before deploying to disk 2, verify stage 2 in the new session. Check the OS with `cat /etc/os-release`
+and confirm `findmnt -no SOURCE,LABEL /` shows the root filesystem on `DISK1`. Send a request to the
+application on the instance and check the expected response from `web-v41`. Stop if any check fails.
+Exit the session and deploy from the operator shell. Repeat the checks for `DISK2` and `web-v42`.
 
 ```sh
 ec2-install-boot workflow deploy i-0abc123 --disk 2 --definition web-v42
@@ -436,8 +448,9 @@ removed. If the upload for disk 2 fails twice, the memory OS stops and leaves th
 That header time is not the S3 LastModified of the status object, which moves on every upload.
 
 When status is `runs` but `boot/` already names an installed OS, the CLI cannot tell which disk runs.
-If both stage 1 and the memory OS fail to report recovery, watch can mistake an SSM ping from the
-memory OS for a successful OS boot.
+Stage 1 reports `starts` before handing control to stage 2. Both the memory OS and stage 2 run an SSM
+agent. If stage 1 and the memory OS both fail to report recovery, even a recent ping can be from the
+memory OS.
 
 With `hold` the memory OS does not mount the OS disks. `DISK1` and `DISK2` are copied from the previous status.
 
@@ -448,6 +461,12 @@ or when `hold`, a `boot/` file or a `diskN/install` is newer than the status. Ot
 Without valid status, `SYNC` is blank.
 When `STATUS` is `starts` and `CURRENT_BOOT` is `disk1` or `disk2`, that OS is the one that was starting.
 The utility uses that to see which disk a deploy would wipe.
+
+`instance list` and `instance show` report `SSM` and `SSM_LAST_PING` in the CLI and API. For AWS
+`Online`, the Go utility shows `Stale` if the last ping is more than 10 minutes old and `Unknown`
+if AWS omitted the time. Otherwise it shows `Online`. It keeps `ConnectionLost` and shows
+`not registered` when SSM has no entry. If the read fails, both fields are `not read` (`null` in JSON).
+`SSM_LAST_PING` keeps the reported time when available and is `null` in JSON when missing.
 
 ### Switch root and kexec
 
@@ -597,10 +616,13 @@ lists `workflow boot`, `workflow deploy`, or `workflow resume` as next steps.
 
 **Failed or stuck workflow**
 
-`ec2-install-boot workflow watch i-0abc123` follows until the goal is met. It compares S3 modification
-times on the status object to the request time, not the timestamp printed in the status header. Success
-needs a matching body, a newer status upload, then SSM after that upload. With `--once` it polls once and
-returns `0` for done, `1` for failure, `2` for a read error or `3` for pending.
+`ec2-install-boot workflow watch i-0abc123` reports `done` when S3 has a matching status upload newer
+than the request and SSM recorded a ping after the upload. Watch uses the S3 modification time for
+the upload. Stage 1 reports `starts` for the requested OS disk. The memory OS reports `stays` for a
+memory OS request. A later watch can still report `done` when the ping is now stale or SSM has lost
+contact. Watch verifies neither stage 2 nor service health. [Check both before deploying](#deploy-and-roll-back).
+With `--once` the Go utility polls once and returns `0` for done, `1` for failure, `2` for a read error
+or `3` for pending.
 
 Watch reports failure when an OS boot ends in the memory OS, or an install is still pending when the
 memory OS stops to wait. Repair can leave installs pending under hold. Watch also checks for ten minutes
@@ -644,20 +666,30 @@ The pictures show made-up machines of `task ui-demo`.
 
 ![Machines](docs/images/machines.png)
 
-The list shows every machine with its stage, definitions and images on each OS disk, running boot, requested boot, sync
-and pending request files. Rows that need you come first.
+The list shows the last boot report, the boot requested in S3, disk definitions and pending requests.
+Rows that need you come first. Check the SSM status and ping age separately from the boot report.
 
 Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
 links to its machines through membership. Each machine's files live under `instances/<instance id>/`.
 Expand **Paths** to see the membership key, pending requests and definition references reported by the Go utility.
-Select a machine name to open it. Switching views keeps your filters and clears any bulk selection.
+Click a row in the list or a machine name on the map to open one machine. Switching views keeps your filters.
+**Pending requests only** filters the list. It never selects machines for an action.
 
 ![S3 map grouping the demo machines by role](docs/images/s3-map.png)
 
-**Status on the list and on one machine.** Running boot comes from `BOOT=` in the newest status. Requested boot comes
-from the request files. Sync is `in sync` when they match and nothing newer is waiting, else `needs a reboot`. The lamp
-and row labels use only S3 and the status file. They do not use SSM. The page treats an OS as up only when status is
-`starts`, running boot is `disk1` or `disk2`, and sync is `in sync`.
+**Read a machine's last report.** Open a machine to compare the last reported disk with the next request in S3.
+`in sync` means the report matches the request and nothing newer is waiting. A matching report and a recent
+SSM ping still leave [the installed OS and application to verify](#deploy-and-roll-back).
+
+The page opens the stage associated with the last report. Without a report, all three stages start closed.
+Click a stage to inspect it. Opening a stage leaves the boot request unchanged.
+
+* Stage 0 shows disk 0 reports and the configured install scripts. A `runs` report while S3 requests an OS disk leaves the boot unconfirmed. Stage 1 can also send `runs` before returning to the memory OS.
+* Stage 1 shows which disk it tried to start and the configured boot settings.
+* Stage 2 shows the last reported and configured OS images and the configured boot scripts. Stage 2 sends no boot report.
+
+Use **Refresh** to read the machine again. The report age measures time since the upload to S3.
+The SSM ping age measures time since the agent last contacted SSM. Neither age measures how long an install has been running.
 
 **Roles and standby.** Open **Standby** to create a role with a shared definition or use **Enroll from tags**
 for a new, clean launch. On an **Unassigned · Ready** machine, use **Reserve** to change its pool or select an
@@ -701,14 +733,20 @@ preparation when you accept losing both installed systems.
 The confirm dialog names the machine, says which disk or disks are wiped, and offers Reboot now when EC2 shows running.
 Cancel sends nothing. A second dialog appears when the API answers with `need_yes`, the same warnings as `--yes` on the CLI.
 
-**Fleet.** On the list, select several running machines and press Install. One question covers every name. Each selected
-machine gets the same disk and after-install choice. The API processes them one at a time. If one write fails, earlier
-machines keep their new request. Open `#/machines?def=NAME` to find machines that use a definition on either
-OS disk, then try one machine before a batch.
+**One machine at a time.** The browser sends each install, boot, hold or reboot for one instance.
+Use the Go CLI for a batch. Open `#/machines?def=NAME` to find the machines that reference a definition.
+
+Click disk 0 to inspect the memory OS. Click disk 1 or 2 to choose a definition for that disk.
+Choose **Review change** and check the instance ID, disk and image references before confirming.
+The machine page also asks before saving a definition or changing an image override.
+Saving does not start an install. A queued install may use the new settings.
 
 ![A definition](docs/images/definition.png)
 
-The operator edits the images, the transition and the scripts of a definition. A save that somebody else changed in the meantime is refused.
+Before saving a shared definition or changing a role's default definition, review the proposed settings
+and the list of machines in scope. The list shows references or role membership at review time.
+Disk overrides can still take precedence. The common `default` can supply missing values across the fleet.
+The Go utility refuses a definition save if somebody else changed its file since you opened it.
 
 ![Scripts](docs/images/scripts.png)
 

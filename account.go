@@ -193,6 +193,18 @@ type ping struct {
 	last   time.Time
 }
 
+func (p ping) displayStatus(now time.Time) string {
+	if p.status == "Online" {
+		if p.last.IsZero() {
+			return "Unknown"
+		}
+		if now.Sub(p.last) > 10*time.Minute {
+			return "Stale"
+		}
+	}
+	return p.status
+}
+
 // pings asks SSM about all instances, or about one.
 func (a *account) pings(ctx context.Context, id string) (map[string]ping, error) {
 	in := &ssm.DescribeInstanceInformationInput{MaxResults: aws.Int32(50)}

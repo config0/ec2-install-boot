@@ -878,6 +878,46 @@ func instanceShowJSONFieldNames() []string {
 	return append(names, "ERRORS", "WARNINGS")
 }
 
+func TestInstanceSSMPingAge(t *testing.T) {
+	w := newWorld(t)
+	for _, tc := range []struct {
+		ago  time.Duration
+		want string
+	}{
+		{time.Minute, "Online"},
+		{11 * time.Minute, "Stale"},
+	} {
+		last := time.Now().UTC().Add(-tc.ago).Truncate(time.Second)
+		w.Instances["i-1"].Ping = last
+		var rows []map[string]any
+		w.json("instance list", &rows)
+		for _, row := range []map[string]any{rows[0], w.show("i-1")} {
+			if row["SSM"] != tc.want || row["SSM_LAST_PING"] != last.Format(time.RFC3339) {
+				t.Errorf("ping %v ago: SSM=%v SSM_LAST_PING=%v, want %s at %v", tc.ago, row["SSM"], row["SSM_LAST_PING"], tc.want, last)
+			}
+		}
+	}
+}
+
+func TestSSMFields(t *testing.T) {
+	last := time.Now().Add(-time.Hour)
+	for _, tc := range []struct {
+		pings map[string]ping
+		want  any
+		last  any
+	}{
+		{nil, nil, nil},
+		{map[string]ping{}, "not registered", nil},
+		{map[string]ping{"i-1": {status: "Online"}}, "Unknown", nil},
+		{map[string]ping{"i-1": {status: "ConnectionLost", last: last}}, "ConnectionLost", last},
+	} {
+		got := ssmFields(tc.pings, "i-1")
+		if got[0].value != tc.want || got[1].value != tc.last {
+			t.Errorf("pings %v: got %v, want %v at %v", tc.pings, got, tc.want, tc.last)
+		}
+	}
+}
+
 // The rows and the fields that automation reads.
 func TestInstanceListAndShow(t *testing.T) {
 	w := newWorld(t)
