@@ -1104,7 +1104,11 @@ function startWorkflowWatch(page, id) {
       return;
     }
     if (!wfWatchAlive(w)) return;
-    if (data.code === 0 || data.code === 1 || data.code === 2) {
+    if (data.code === 2) {
+      machineReadFailed(page, new Error(data.output), 'Workflow watch stopped. Could not read progress. ');
+      return;
+    }
+    if (data.code === 0 || data.code === 1) {
       let fresh;
       try {
         fresh = await refreshMachinePage(page, id, { still: () => wfWatchAlive(w) });
@@ -1149,16 +1153,19 @@ async function runWorkflow(page, m, verb) {
     const mine = generation;
     const r = await sendWorkflow(verb, id, opts, false, who, mine);
     if (!r || mine !== generation) return;
-    supersedeMachineWatches();
-    page.watchNote.replaceChildren();
-    page.output.replaceChildren();
     if (r.error) {
-      // Go may already have written S3 before EC2 refused the reboot.
+      // Reread S3 even if EC2 refused the reboot. A running workflow watch
+      // already follows the request in S3, including after a rejected action.
+      stopWatch();
+      if (!wfWatching) page.watchNote.replaceChildren();
       const e = r.error;
       page.output.replaceChildren(h('pre', { class: 'lines' }, [e.message, e.output].filter(Boolean).join('\n')));
       await Promise.all([readAgain(page), ask({ title: `Workflow ${verb} ${who}`, parts: actionFailure(e) })]);
       return;
     }
+    supersedeMachineWatches();
+    page.watchNote.replaceChildren();
+    page.output.replaceChildren();
     toast(r.output);
     delete page.beforeReboot;
     paintMachine(page, m, 'workflow');
@@ -1226,7 +1233,7 @@ function workflowSection(m, definitions, page, diskOpts) {
     h('div', { class: 'btns' }, h('h2', {}, 'Inspect and recover'),
       actionButton({ id: 'wf-advice', class: 'btn sm', onclick: () => runWorkflowAdvice(page, m) }, 'Advice'),
       link('#/check', 'Check', 'btn sm'),
-      actionButton({ id: 'wf-watch', class: 'btn sm', disabled: page.following, onclick: () => runWorkflowWatchManual(page, m) }, 'Watch'),
+      actionButton({ id: 'wf-watch', class: 'btn sm', disabled: page.following || page.beforeReboot != null, onclick: () => runWorkflowWatchManual(page, m) }, 'Watch'),
       wf('repair', 'Repair'), wf('resume', 'Resume')),
     page.output,
     allowed(m, 'setup') && h('details', { id: 's-deploy', class: 'fold' },

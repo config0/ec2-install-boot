@@ -907,8 +907,10 @@ async function waitForServer() {
     await page.getByRole('button', { name: 'Read it again' }).click();
     await page.locator('#refresh:enabled').waitFor();
     same(await machinePill('Waiting for report').isVisible(), true, 'retry still waits for a newer boot report');
+    same(await page.locator('#wf-watch').isDisabled(), true, 'manual Watch cannot confirm the previous boot');
     same(await page.locator('#s-now .pill').count(), 0, 'retry cannot turn the old report into a match');
     await settled('OS 1', 'reboot');
+    same(await page.locator('#wf-watch').isEnabled(), true, 'Watch is available after the new report');
     same(await page.locator('#machine .boot .now').getByText('Last 1').isVisible(), true, 'reported disk after reboot');
     same(await rebootNotice.count(), 0, 'reboot notice clears after a fresh report');
     same(await page.locator('#s-now .phase-boot use').getAttribute('href'), '#i-boot', 'stage 1 reported a boot');

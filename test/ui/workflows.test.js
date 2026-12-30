@@ -269,6 +269,15 @@ async function waitForServer() {
     await page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/watch'));
     await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
     same(await page.locator('#read-age time').getAttribute('datetime'), readAt, 'pending watch does not refresh the machine snapshot');
+    // A refusal before writing must leave the previous workflow under observation.
+    await page.route('**/api/workflows/' + id + '/resume', route =>
+      route.fulfill({ status: 409, json: { error: 'Resume refused' } }), { times: 1 });
+    await page.locator('#wf-resume').click();
+    await confirmOnce();
+    await dialog.getByText('Resume refused').waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await page.locator('#wf-resume:enabled').waitFor();
+    same(await page.locator('#wf-watch').isDisabled(), true, 'automatic watch continues after refusal');
     // A completed watch can mean hold won while an install remains pending.
     await page.route(instPath, route => route.fulfill({ json: { ...holdingSnap, DISK2_INSTALL: true } }));
     mockCode3 = false;
@@ -430,6 +439,22 @@ async function waitForServer() {
     await workflowDone();
     await settled('OS 1');
     has((await (await fetch(BASE + 'api/instances/' + id)).json()).CURRENT_BOOT || '', 'disk1', 'deploy disk 1 ends on OS 1');
+
+    // Go reports an unreadable watch as HTTP 200 with exit code 2.
+    let failPoll;
+    const poll = new Promise(resolve => { failPoll = resolve; });
+    await page.route(watchPath, failPoll, { times: 1 });
+    await page.locator('#wf-repair').click();
+    await confirmOnce();
+    const pending = await poll;
+    await page.locator('#machine-install').click();
+    await dialog.locator('#action-disk').waitFor();
+    await pending.fulfill({ json: { code: 2, output: 'SSM read failed' } });
+    await page.locator('main .note', { hasText: 'SSM read failed' }).waitFor();
+    same(await dialog.isVisible(), false, 'failed workflow poll expires the install confirmation');
+    same(await page.locator('#machine-install').isDisabled(), true, 'failed workflow poll locks changes');
+    await page.getByRole('button', { name: 'Read it again' }).click();
+    await page.locator('#machine-install:enabled').waitFor();
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
     await page.screenshot({ path: '/shots/workflow-failure.png', fullPage: true }).catch(() => {});
