@@ -278,6 +278,18 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Close' }).click();
     await page.locator('#wf-resume:enabled').waitFor();
     same(await page.locator('#wf-watch').isDisabled(), true, 'automatic watch continues after refusal');
+    // A single install can write S3 even while a different workflow is being watched.
+    await page.route('**/api/instances/install', route =>
+      route.fulfill({ status: 502, json: { error: refusedReboot, output: 'Install disk 2' } }), { times: 1 });
+    await page.route(instPath, route => route.fulfill({ json: queued }), { times: 1 });
+    await page.locator('#machine-install').click();
+    await page.selectOption('#action-disk', '2');
+    await confirmOnce();
+    await dialog.getByText(refusedReboot).waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await page.locator('#s-next', { hasText: 'Wipe requested' }).getByText('Disk 2', { exact: true }).waitFor();
+    same(await page.locator('#wf-watch').isDisabled(), true, 'reading the queued install preserves the watch');
+
     // A completed watch can mean hold won while an install remains pending.
     await page.route(instPath, route => route.fulfill({ json: { ...holdingSnap, DISK2_INSTALL: true } }));
     mockCode3 = false;
@@ -455,6 +467,27 @@ async function waitForServer() {
     same(await page.locator('#machine-install').isDisabled(), true, 'failed workflow poll locks changes');
     await page.getByRole('button', { name: 'Read it again' }).click();
     await page.locator('#machine-install:enabled').waitFor();
+
+    // Navigation must neither hide a failed reboot nor offer to confirm on the wrong page.
+    for (const [button, path, status, json] of [
+      ['#wf-repair', 'workflows/' + id + '/repair', 502, { error: refusedReboot }],
+      ['#machine-install', 'instances/install', 409, { error: 'Confirm install', need_yes: true }],
+    ]) {
+      let release;
+      const post = new Promise(resolve => { release = resolve; });
+      await page.route('**/api/' + path, release, { times: 1 });
+      await page.locator(button).click();
+      await confirmOnce();
+      const request = await post;
+      await open('#/scripts', 'Scripts');
+      await request.fulfill({ status, json });
+      await dialog.getByText(json.error).waitFor();
+      await dialog.getByText(id, { exact: true }).waitFor();
+      same(await dialog.locator('button[value=ok]').count(), 0, 'late reply offers no retry');
+      if (json.need_yes) await dialog.getByText(/No changes were made/).waitFor();
+      await dialog.getByRole('button', { name: 'Close' }).click();
+      await open('#/machines/' + id, title);
+    }
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
     await page.screenshot({ path: '/shots/workflow-failure.png', fullPage: true }).catch(() => {});

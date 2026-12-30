@@ -622,6 +622,15 @@ function actionFailure(e) {
   return parts;
 }
 
+// After navigation report the outcome, but never ask for a retry on another page.
+async function reportLateFailure(title, id, e) {
+  const parts = [code(id), ...actionFailure(e)];
+  if (e.needYes) parts.push(h('p', {}, 'Another confirmation was required. No changes were made.'));
+  await ask({ title, parts });
+  if (listOpen && !e.needYes) route();
+  return null;
+}
+
 async function send(verb, m, opts, yes, confirmation) {
   if (!canSubmit()) return null;
   const who = label(m);
@@ -640,8 +649,8 @@ async function send(verb, m, opts, yes, confirmation) {
     return { done: true, reboot, beforeReboot: r.status_before_reboot };
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
+    if (mine !== generation) return reportLateFailure(`${v.title} ${who}`, m.INSTANCE_ID, e);
     if (e.status === 409 && e.needYes && !yes) {
-      if (mine !== generation) return null;
       const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: actionOkLabel(verb, opts), danger: actionDanger(verb, opts) });
       return go ? send(verb, m, opts, true, e.confirmation) : null;
     }
@@ -1062,15 +1071,19 @@ function readWorkflowFields(verb, disk2Available) {
 async function sendWorkflow(verb, id, opts, yes, who, mine, confirmation) {
   if (!canSubmit()) return null;
   try {
-    return await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes, confirmation });
+    const r = await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes, confirmation });
+    toast(r.output);
+    if (mine !== generation && listOpen) route();
+    return r;
   } catch (e) {
     if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
-    if (mine !== generation) return null;
+    const error = e instanceof UnreadableResponse ? new Error('Workflow outcome unknown. ' + e.message) : e;
+    if (mine !== generation) return reportLateFailure(`Workflow ${verb} ${who}`, id, error);
     if (e.status === 409 && e.needYes && !yes) {
       const go = await ask({ title: `Workflow ${verb} ${who}?`, parts: sentences(e), ok: workflowOkLabel(verb, opts), danger: verb !== 'repair' && verb !== 'resume' });
       return go ? sendWorkflow(verb, id, opts, true, who, mine, e.confirmation) : null;
     }
-    return { error: e instanceof UnreadableResponse ? new Error('Workflow outcome unknown. ' + e.message) : e };
+    return { error };
   }
 }
 
@@ -1166,7 +1179,6 @@ async function runWorkflow(page, m, verb) {
     supersedeMachineWatches();
     page.watchNote.replaceChildren();
     page.output.replaceChildren();
-    toast(r.output);
     delete page.beforeReboot;
     paintMachine(page, m, 'workflow');
     try {
@@ -1417,7 +1429,7 @@ function actThenWatch(page, verb, m) {
     if (verb === 'clear-hold' && !m.HOLD) return;
     const mine = generation;
     const r = await act(verb, m);
-    if (!r || mine !== generation || (!r.done && wfWatching)) return;
+    if (!r || mine !== generation) return;
     if (r.done) {
       supersedeMachineWatches();
       page.watchNote.replaceChildren();
