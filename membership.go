@@ -53,18 +53,38 @@ func poolRank(pool, role string) int {
 	return 4 - strings.Count(pool, "/")
 }
 
-// roleCatalog maps team/application/role to role ID. Only a complete, unambiguous
-// catalog is returned. Stage 1 checks the presence of definitions without reading them.
+// roleCatalog maps team/application/role to role ID. It holds only complete roles.
+// Stage 1 checks the presence of definitions without reading them.
 type roleCatalog map[string]string
 
+// hierarchy is everything that a listing of teams/ says. A role without its ID or its
+// definition is incomplete. It cannot be used, and it stops nobody who uses another role.
+type hierarchy struct {
+	roles      roleCatalog
+	incomplete map[string]string // the role, and its ID when only the definition is missing
+	markers    map[string]bool   // the team, or team/application, that has a .created_at
+}
+
+const createdAtName = ".created_at"
+
+// parentPattern matches a team or a team/application.
+var parentPattern = regexp.MustCompile(`^` + roleComponent + `(/` + roleComponent + `)?$`)
+
+func createdAtFile(parent string) string { return "teams/" + parent + "/" + createdAtName }
+
 func (b bucket) roleCatalog(ctx context.Context) (roleCatalog, error) {
+	h, err := b.hierarchy(ctx)
+	return h.roles, err
+}
+
+func (b bucket) hierarchy(ctx context.Context) (hierarchy, error) {
 	entries, err := b.listObjects(ctx, "teams/", true)
 	if err != nil {
-		return nil, err
+		return hierarchy{}, err
 	}
-	roles, err := catalogFromListing(entries)
+	h, err := hierarchyFromListing(entries)
 	if err != nil {
-		return nil, err
+		return hierarchy{}, err
 	}
 	// Some S3 fakes omit Size. Only read those IDs after validating all paths.
 	for _, e := range entries {
@@ -73,17 +93,17 @@ func (b bucket) roleCatalog(ctx context.Context) (roleCatalog, error) {
 		}
 		o, err := b.read(ctx, e.key)
 		if err != nil {
-			return nil, err
+			return hierarchy{}, err
 		}
 		if err := checkEmptyMarker(e.key, o); err != nil {
-			return nil, err
+			return hierarchy{}, err
 		}
 	}
-	return roles, nil
+	return h, nil
 }
 
-func catalogFromListing(entries []entry) (roleCatalog, error) {
-	roles := roleCatalog{}
+func hierarchyFromListing(entries []entry) (hierarchy, error) {
+	h := hierarchy{roles: roleCatalog{}, incomplete: map[string]string{}, markers: map[string]bool{}}
 	owners := map[string]string{}
 	definitions := map[string]bool{}
 	for _, e := range entries {
@@ -92,9 +112,13 @@ func catalogFromListing(entries []entry) (roleCatalog, error) {
 		if name == "" || strings.HasSuffix(name, "/") && validPool("unassigned/"+strings.TrimSuffix(name, "/")) {
 			continue
 		}
+		if parent, ok := strings.CutSuffix(name, "/"+createdAtName); ok && parentPattern.MatchString(parent) {
+			h.markers[parent] = true
+			continue
+		}
 		i := strings.LastIndexByte(name, '/')
 		if i < 0 || !validRolePath(name[:i]) {
-			return nil, mistakef("invalid role path in %q", e.key)
+			return hierarchy{}, mistakef("invalid role path in %q", e.key)
 		}
 		role, file := name[:i], name[i+1:]
 		if file == "definition.env" {
@@ -102,32 +126,41 @@ func catalogFromListing(entries []entry) (roleCatalog, error) {
 			continue
 		}
 		if !roleIDFilePattern.MatchString(file) {
-			return nil, mistakef("invalid role ID file %q", e.key)
+			return hierarchy{}, mistakef("invalid role ID file %q", e.key)
 		}
 		if e.size != nil && *e.size != 0 {
-			return nil, mistakef("%s must be empty", e.key)
+			return hierarchy{}, mistakef("%s must be empty", e.key)
 		}
 		id := strings.TrimSuffix(file, ".id")
-		if prior := roles[role]; prior != "" {
-			return nil, mistakef("multiple role IDs: teams/%s/%s.id and %s", role, prior, e.key)
+		if prior := h.roles[role]; prior != "" {
+			return hierarchy{}, mistakef("multiple role IDs: teams/%s/%s.id and %s", role, prior, e.key)
 		}
 		if prior := owners[id]; prior != "" {
-			return nil, mistakef("duplicate role ID: %s and %s", prior, e.key)
+			return hierarchy{}, mistakef("duplicate role ID: %s and %s", prior, e.key)
 		}
 		owners[id] = e.key
-		roles[role] = id
+		h.roles[role] = id
 	}
 	for role := range definitions {
-		if roles[role] == "" {
-			return nil, mistakef("%s has no role ID", roleFile(role))
+		if h.roles[role] == "" {
+			h.incomplete[role] = ""
 		}
 	}
-	for role, id := range roles {
+	for role, id := range h.roles {
 		if !definitions[role] {
-			return nil, mistakef("teams/%s/%s.id is missing %s", role, id, roleFile(role))
+			h.incomplete[role] = id
+			delete(h.roles, role)
 		}
 	}
-	return roles, nil
+	return h, nil
+}
+
+// incompleteProblem says what a role lacks.
+func incompleteProblem(role, id string) string {
+	if id == "" {
+		return fmt.Sprintf("incomplete role: %s has no role ID. Run role create again to finish it, or role delete", roleFile(role))
+	}
+	return fmt.Sprintf("incomplete role: teams/%s/%s.id is missing %s. Run role create again to finish it, or role delete", role, id, roleFile(role))
 }
 
 func (roles roleCatalog) resolve(id string) (string, error) {
@@ -141,7 +174,7 @@ func (roles roleCatalog) resolve(id string) (string, error) {
 
 func (roles roleCatalog) verifyRole(role string) (string, error) {
 	if !validRolePath(role) || roles[role] == "" {
-		return "", mistakef("unknown or invalid role %q in teams/", role)
+		return "", mistakef("unknown, incomplete or invalid role %q in teams/", role)
 	}
 	return roles[role], nil
 }

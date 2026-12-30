@@ -7,7 +7,7 @@ launch capacity early without giving an idle machine application settings or per
 * [First enrollment and later boots](#first-enrollment-and-later-boots)
 * [Permitted moves](#allowed-moves) and [replacement with the same IP](#replacement-and-fixed-addresses)
 * [Manual changes](#what-a-manual-edit-can-hide) and [quarantine](#errors-quarantine-and-replacement)
-* [First install](#first-install-and-explicit-boot) and [review findings](standby-membership-review.md)
+* [First install](#first-install) and [review findings](standby-membership-review.md)
 
 ## Decisions
 
@@ -54,6 +54,8 @@ a disk definition, `hold`, an SSM ping or the age of a status report.
 my-bucket/
 ├── scripts/
 ├── used/i-005
+├── teams/data/.created_at
+├── teams/data/clickhouse/.created_at
 ├── teams/data/clickhouse/server/
 │   ├── definition.env
 │   └── role-7b382c.id
@@ -141,10 +143,21 @@ A launch racing ahead of enrollment must remain in memory. A retry of a complete
 is a read only result. An interrupted enrollment stays blocked for inspection.
 No group tag or existing disk definition establishes ownership.
 
-### Roles and shared definitions
+### Teams, applications and roles
 
-`role create data/clickhouse/server --definition shared-name` creates a stable role ID
-and writes `DEFINITION=shared-name` in `teams/data/clickhouse/server/definition.env`.
+`team create data` writes `teams/data/.created_at`, and `application create data/clickhouse` writes
+`teams/data/clickhouse/.created_at`. The body is the creation time in Unix epoch seconds. It is written once
+and never changed. Each command creates one resource and refuses a missing parent. Delete refuses a team with
+applications and an application with roles. Nothing is deleted with its children.
+
+Any other file directly under a team or an application is a malformed role path and an error for the whole
+catalog. Machines of a role do not need the markers to boot. When roles use a path without a marker, the operator
+creates the team or the application explicitly before adding to it. Reads never write a marker.
+
+`role create data/clickhouse/server --definition shared-name` checks the definition, writes the role's
+`definition.env` first and the empty role ID last, and reads both back. A role without its ID or its definition is
+incomplete. Only that role is unusable, and `role create` with the same definition finishes it.
+`role delete` removes the ID first. The command creates a stable role ID and writes `DEFINITION=shared-name` in `teams/data/clickhouse/server/definition.env`.
 The role tag takes the ID such as `role-7b382c`, without the file suffix. The operator
 can inspect IDs with `role list`, change the template with `role set ROLE --definition NAME`
 and remove an unreferenced role with `role delete ROLE --yes`.
@@ -219,7 +232,7 @@ operations allowed within those states. It adds no boot state.
 `standby list` includes unregistered, invalid and assigned IDs alongside the pool.
 The Go utility reports why a machine cannot be used. Only a running EC2 instance in the
 intended bucket with one valid pool, no use marker and a standby hold can be ready.
-Under hold the request must be state 2 with no install, nextboot, preparation or local
+Under hold the request must be state 2 with no install, nextboot, `installed.json`, preparation or local
 definition overrides. Enrollment can precede the first report. Reservation and assignment
 from a pool must wait for the memory OS to report `stays` on `disk0` with both images blank.
 
@@ -283,23 +296,26 @@ writer must use the original ETag when removing a hold so a newer hold survives.
    assignment nor reservation installs or reboots. Inspect an interrupted change
    under hold. Never delete the use marker to retry.
 
-### First install and explicit boot
+### First install
 
-The temporary `prepare` request separates the first wipe from the decision to serve
-traffic. A pending boot, setup, deploy, simultaneous install of both disks or install
-with `--boot` cannot skip the first verification.
+The temporary `prepare` marker says that no install of the new owner is complete yet. One request
+installs one disk and boots it. Until then nothing else can boot, because an OS that is already on a disk
+belongs to nobody the Go utility knows.
 
-| Attached OS disks | First install | First boot |
+| Attached OS disks | First install and boot | First install that stays in memory |
 |---|---|---|
-| Disk 1 | `instance install ID --disk 1 --reboot` uses state 5. | `instance boot ID --disk 1 --reboot` selects state 3. |
-| Disks 1 and 2 | Choose one disk. For disk 2 use `instance install ID --disk 2 --reboot` in state 8. | After installing disk 2 use `instance boot ID --disk 2 --reboot` in state 4. |
+| Disk 1 | `workflow deploy ID --disk 1` uses state 6. | `instance install ID --disk 1 --reboot` uses state 5. |
+| Disks 1 and 2 | Choose one disk. For disk 2 `workflow deploy ID --disk 2` uses state 10. | For disk 2 `instance install ID --disk 2 --reboot` uses state 8. |
 
-The Go utility verifies the install request under hold before releasing the matching
-hold. The memory OS installs and stays in memory. Wait for all install and nextboot
-markers to clear and a current `stays` report showing the installed image on the
-selected disk. Only the verified explicit boot selection clears `prepare`. A failed
-install leaves the ID claimed. After preparation the ordinary 13 states apply, including
-deployment to the other attached disk and rollback to a verified installation.
+Under `prepare` an install of both disks, a `nextboot` of the other disk and a boot of a disk without
+`diskN/installed.json` are invalid. The Go utility refuses to write them, and both boot stages stop on them.
+
+The Go utility verifies the install request under hold before releasing the matching hold. The memory OS
+installs the disk, writes `diskN/installed.json` and selects the disk. The boot stages accept states 3 and 4
+under `prepare` only when that file is there. They have no right to change membership, so they leave
+`prepare` alone. The Go utility removes it with its next request for the machine. A failed install leaves the
+ID claimed and `prepare` in place. After preparation the ordinary 13 states apply, including deployment to the
+other attached disk and rollback to an installed OS.
 
 An image name alone cannot distinguish two roles using the same base image. The memory OS
 records the owner beside each installed image on disk 0 in `disk1/owner` or `disk2/owner`.

@@ -89,7 +89,7 @@ tasks:
 
   ui-browser:
     vars:
-      TESTS: '{{.TESTS | default "ui.test.js stories.test.js workflows.test.js standby.test.js"}}'
+      TESTS: '{{.TESTS | default "ui.test.js stories.test.js machine.test.js standby.test.js"}}'
     cmds:
       - docker rm -f ec2-install-boot-demo > /dev/null 2>&1; mkdir -p out/ui
       - >-

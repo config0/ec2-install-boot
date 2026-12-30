@@ -136,10 +136,11 @@ prepare_os_format() {
   format "$2" "$3"
 }
 
-install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage2_d>
-  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 data fs_type
+install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage2_d> <pull> <installation>
+  # pull is the same image by its digest. installation is the file with the identity of this install.
+  local image=$1 disk=$2 transition=$3 label=$4 disk_n=$5 stage2_d=$6 pull=$7 installation=$8 data fs_type
   say "installing $image on $disk (disk $disk_n)"
-  unpack "$image" "disk $disk_n ($disk)" "prepare_os_format $disk_n $disk $label" $root
+  unpack "$pull" "disk $disk_n ($disk)" "prepare_os_format $disk_n $disk $label" $root
   check_init "$image"
   if [ "$transition" = kexec ] && ! find_kernel > /dev/null; then
     die "$image cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
@@ -170,6 +171,9 @@ install_os() {  # install_os <image> <disk> <transition> <label> <disk_n> <stage
   rm -rf $root/etc/ec2-install-boot/stage2.d
   mkdir -p $root/etc/ec2-install-boot
   cp -r "$stage2_d" $root/etc/ec2-install-boot/stage2.d
+  # The running OS shows this identity to instance verify. An image can bring an old file or a link.
+  rm -rf $root/etc/ec2-install-boot.json
+  install -m 644 "$installation" $root/etc/ec2-install-boot.json || die "cannot write the identity of the install"
   sync -f $root
   # Stage 1 requires the installed image name on the selected OS volume.
   echo "$image" > $root/etc/ec2-install-boot.installed

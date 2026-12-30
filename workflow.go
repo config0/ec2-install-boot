@@ -306,6 +306,7 @@ func planWorkflowResume(ctx context.Context, m machine, yes bool, validate workf
 		return plan
 	}
 	req := operatorRequestFromFiles(preview.files)
+	req.keep = true
 	plan.Request = req
 	plan.ExpectedGoalDisk = req.goalDisk()
 	if reason := resumePendingInstallReason(req); reason != "" {

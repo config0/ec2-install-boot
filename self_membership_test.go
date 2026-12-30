@@ -64,7 +64,8 @@ func TestGuestMembershipBlocks(t *testing.T) {
 		{"pending boot", nil, []string{"prepare", "boot/disk1"}, "HOLD=no\nBOOT=disk0\nPROBLEM=instances/i-1/prepare"},
 		{"held pending boot", nil, []string{"hold", "prepare", "boot/disk1"}, "HOLD=yes\nBOOT=disk0\nPROBLEM=instances/i-1/prepare"},
 		{"both installs", nil, []string{"prepare", "disk1/install", "disk2/install"}, "prepare"},
-		{"nextboot", nil, []string{"prepare", "disk1/install", "disk1/nextboot"}, "prepare"},
+		{"nextboot of the other disk", nil, []string{"prepare", "disk1/install", "disk2/nextboot"}, "prepare"},
+		{"boot of the other disk", nil, []string{"prepare", "boot/disk2", "disk1/installed.json"}, "prepare"},
 		{"waiting", nil, []string{"prepare"}, "PROBLEM=\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

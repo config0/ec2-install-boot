@@ -58,14 +58,32 @@ func classifyRequest(names []string) (state int, errs, warns []string) {
 	return state, errs, warns
 }
 
+// While prepare is set, a machine waits for its first install, or installs one disk and may then
+// boot that disk. The record of a completed install is the only evidence that opens the boot.
 // Hold keeps the memory OS in control even when the files underneath it violate preparation.
 func prepareRequestProblem(key string, names []string) string {
 	state, _, _ := classifyUnderlyingRequest(names)
 	switch state {
-	case 2, 5, 8:
+	case 2, 5, 6, 8, 10:
 		return ""
+	case 3, 4:
+		if preparationDone(names) {
+			return ""
+		}
+		return fmt.Sprintf("%s permits boot/disk%d only after a completed install with %s", key, state-2, installedFile(state-2))
 	}
-	return key + " permits only memory or one install without nextboot"
+	return key + " permits only one install disk, and only that disk as nextboot"
+}
+
+// preparationDone says that the first install is complete and its disk is selected. The machine
+// cannot remove prepare. The Go utility does that with its next request.
+func preparationDone(names []string) bool {
+	state, _, _ := classifyUnderlyingRequest(names)
+	return (state == 3 || state == 4) && slices.Contains(names, installedFile(state-2))
+}
+
+func stillPreparing(names []string) bool {
+	return slices.Contains(names, "prepare") && !preparationDone(names)
 }
 
 func classifyUnderlyingRequest(names []string) (state int, errs, warns []string) {
@@ -88,7 +106,8 @@ func classifyUnderlyingRequest(names []string) (state int, errs, warns []string)
 			next1 = true
 		case "disk2/nextboot":
 			next2 = true
-		case "hold", "prepare", "status", "disk1/definition.env", "disk2/definition.env":
+		case "hold", "prepare", "status", "disk1/definition.env", "disk2/definition.env",
+			"disk1/installed.json", "disk2/installed.json":
 			// These files do not select a boot state.
 		default:
 			if strings.HasPrefix(name, "boot/") {

@@ -115,10 +115,29 @@ mock_self_status() {
   return 0
 }
 
+# The record of an install in S3. Both the calls and the state of the disk at that moment count.
+mock_record() {
+  local n
+  if [ "$*" = "${record_fail_at:-}" ] && [ "${record_fail_code:-0}" != 0 ]; then
+    n=$record_fail_code
+    [ "$n" != 75 ] || [ ! -e "$work/record-failed" ] || n=0
+    : >"$work/record-failed"
+    [ "$n" = 0 ] || return "$n"
+  fi
+  case $2 in
+    delete) echo "forget $3 image=$(cat "$disk0"/disk1/image 2>/dev/null || true)" >>"$work/record-log" ;;
+    installed) echo "record $3 $(cat "$4") image=$(cat "$disk0/$3/image")" >>"$work/record-log" ;;
+  esac
+}
+
 ec2-install-boot() {
   case "$1 $2" in
     "self show") cat "$work/show.state" ;;
     "self status") mock_self_status "$@" ;;
+    "self installed") mock_record "$@" ;;
+    "self delete")
+      [[ $3 = */installed.json ]] || die "unexpected ec2-install-boot: $*"
+      mock_record "$@" ;;
     *) die "unexpected ec2-install-boot: $*" ;;
   esac
 }
@@ -130,6 +149,7 @@ base_state() {
   state+=$'DISK1_STAGE1_IMAGE=s1-disk1\nDISK1_STAGE2_IMAGE=s2-disk1\nDISK1_TRANSITION=switchroot\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
   state+=$'DISK2_STAGE1_IMAGE=s1-disk2\nDISK2_STAGE2_IMAGE=s2-disk2\nDISK2_TRANSITION=switchroot\nDISK2_KERNEL_OPTIONS=\n'
+  state+=$'DISK1_INSTALL_ID=id-disk1\nDISK2_INSTALL_ID=id-disk2\n'
 }
 
 patch_state() {
@@ -149,6 +169,8 @@ reset_fixture() {
   boundary_status_fail_remaining=0
   s3_fail_at=
   s3_fail_once_done=
+  record_fail_at=
+  record_fail_code=0
   enable_completion_supersede=
   enable_completion_show_75_after_boundary=
   cancel_on_completion_retry=
@@ -192,7 +214,12 @@ enable_s3_stub() {
           commit_show
         fi
         cat "$work/show.state" ;;
+      "self installed") mock_record "$@" ;;
       "self delete")
+        if [[ $3 = */installed.json ]]; then
+          mock_record "$@"
+          return
+        fi
         case $3 in
           */disk1/install)
             show_state=$(sed 's/^DISK1_INSTALL=yes/DISK1_INSTALL=no/' < "$work/show.state")
@@ -224,6 +251,7 @@ set_requested() {
   show_state=$state
   install_device[$diskN]=$work/device-$n
   mkdir -p "$work/$diskN/stage0.d"
+  echo "identity-$diskN" > "$work/$diskN/installation.json"
 }
 
 write_script() {
@@ -257,6 +285,51 @@ else
   echo "s3: ${s3_calls[*]}"
   failures=$((failures + 1))
 fi
+
+# The old record is gone before the disk changes. The new one comes only after the disk is complete.
+reset_fixture
+set_requested disk1
+printf 'old-img\n' > "$disk0/disk1/image"
+run_installs
+expect_out record_order $'forget instances/i-test/disk1/installed.json image=old-img\nrecord disk1 identity-disk1 image=img-disk1' cat "$work/record-log"
+
+# S3 cannot be reached before the wipe: the boot loop tries again, and the old OS stays.
+for code in 75 1; do
+  reset_fixture
+  set_requested disk1
+  printf 'old-img\n' > "$disk0/disk1/image"
+  record_fail_at='self delete instances/i-test/disk1/installed.json'
+  record_fail_code=$code
+  expect_rc "forget_fails_$code" "$code" run_installs
+  expect_out "forget_fails_keeps_os_$code" old-img cat "$disk0/disk1/image"
+done
+
+# The record is written also when a newer request came in, because it says what is on the disk.
+reset_fixture
+set_requested disk1
+enable_s3_stub
+record_fail_at="self installed disk1 $work/disk1/installation.json"
+record_fail_code=75
+install_builtin_before=$(declare -f install_builtin)
+install_builtin() {
+  current_owner > "$disk0/$1/owner"
+  printf 'img-%s\n' "$1" > "$disk0/$1/image"
+  show_state=$(sed "s/^REQUEST_AT=.*/REQUEST_AT=$request_at_new/" < "$work/show.state")
+  commit_show
+}
+expect_rc record_superseded 0 run_installs
+eval "$install_builtin_before"
+expect_out record_after_retry 'record disk1 identity-disk1 image=img-disk1' sed -n '$p' "$work/record-log"
+expect_rc record_keeps_request 1 grep -q 'disk1/install$' "$work/s3-log"
+
+# A role without the right to write the record stops the machine with the request still in S3.
+reset_fixture
+set_requested disk1
+enable_s3_stub
+record_fail_at="self installed disk1 $work/disk1/installation.json"
+record_fail_code=1
+expect_die record_denied "cannot record the install" run_installs
+expect_rc record_denied_keeps_request 1 test -s "$work/s3-log"
 
 # first custom script fails: disk2 never starts
 reset_fixture
@@ -445,6 +518,23 @@ else
   echo "calls: $(cat "$work/calls-log" 2>/dev/null || true)"
   failures=$((failures + 1))
 fi
+
+# Another tool replaces only disk2/install while disk 1 installs. The files for disk 2 are of the old request, so
+# disk 2 is not touched.
+reset_fixture
+set_requested disk1
+set_requested disk2
+enable_s3_stub
+install_builtin() {
+  log_call "install_builtin $1"
+  current_owner > "$disk0/$1/owner"
+  printf 'img-%s\n' "$1" > "$disk0/$1/image"
+  show_state=$(sed 's/^DISK2_INSTALL_ID=.*/DISK2_INSTALL_ID=id-new/' < "$work/show.state")
+  commit_show
+}
+expect_rc replaced_disk2_install 0 run_installs
+expect_out replaced_disk2_untouched 'install_builtin disk1' grep install_builtin "$work/calls-log"
+expect_rc replaced_disk2_keeps_record 1 grep -q disk2 "$work/record-log"
 
 # Operator supersedes during a stage 0 script: parent recheck stops before sentinel or disk 2.
 reset_fixture

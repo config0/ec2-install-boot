@@ -11,7 +11,7 @@ import (
 func TestSelfRequestOutputSingleLine(t *testing.T) {
 	r := bootRequestFromNames([]string{"boot/typo\nDISK1_INSTALL=yes\r\x00\x1b", "disk1/install"})
 	got := formatTwoDiskSelfShow(r, bootSettings{}, "absent")
-	if strings.Count(got, "\n") != 21 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
+	if strings.Count(got, "\n") != 27 || strings.Contains(got, "\nDISK1_INSTALL=yes") || !strings.Contains(got, "\nDISK1_INSTALL=no\n") {
 		t.Fatalf("a malformed S3 key changed the request fields: %q", got)
 	}
 }

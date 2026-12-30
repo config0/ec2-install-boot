@@ -56,6 +56,11 @@ ec2-install-boot() {
       [ "$2" != "$fail_lookup" ] || return "$failure_code"
       ;;
     self)
+      if [ "$2" = installation ]; then
+        [ "$3 $4" != "$fail_installation" ] || return "$failure_code"
+        echo "identity $3 $4"
+        return
+      fi
       [ "$2" = get ] || die "unexpected self command $*"
       [ "$3" != "$fail_get" ] || return "$failure_code"
       printf '#!/bin/bash\n# stub %s\n' "$3"
@@ -75,6 +80,7 @@ disk0_unchanged() {
 reset_fixture() {
   fail_lookup=
   fail_get=
+  fail_installation=
   failure_code=1
   disk2_volume_attached=yes
   rm -rf "${disk0:?}"/* "${work:?}"/*
@@ -103,6 +109,8 @@ base_state() {
   state+=$'DISK1_STAGE1_IMAGE=\nDISK1_STAGE2_IMAGE=\nDISK1_TRANSITION=\nDISK1_KERNEL_OPTIONS=\n'
   state+=$'DISK2_INSTALL=no\nDISK2_BROKEN=\nDISK2_STAGE0_SCRIPTS=\nDISK2_STAGE2_SCRIPTS=\n'
   state+=$'DISK2_STAGE1_IMAGE=\nDISK2_STAGE2_IMAGE=\nDISK2_TRANSITION=\nDISK2_KERNEL_OPTIONS=\n'
+  state+=$'DISK1_INSTALL_ID=\nDISK1_STAGE1_PULL=\nDISK1_STAGE2_PULL=\n'
+  state+=$'DISK2_INSTALL_ID=\nDISK2_STAGE1_PULL=\nDISK2_STAGE2_PULL=\n'
 }
 
 patch_state() {
@@ -119,6 +127,9 @@ set_disk_install() {
   patch_state "DISK${n}_INSTALL" yes
   patch_state "DISK${n}_STAGE1_IMAGE" "s1-${diskN}"
   patch_state "DISK${n}_STAGE2_IMAGE" "s2-${diskN}"
+  patch_state "DISK${n}_INSTALL_ID" "id-${diskN}"
+  patch_state "DISK${n}_STAGE1_PULL" "s1-${diskN}@sha256:1"
+  patch_state "DISK${n}_STAGE2_PULL" "s2-${diskN}@sha256:2"
   patch_state "DISK${n}_STAGE0_SCRIPTS" fmt.sh
   patch_state "DISK${n}_STAGE2_SCRIPTS" post.sh
 }
@@ -160,6 +171,7 @@ patch_state NEXTBOOT disk2
 preflight_installs
 if [ "${install_device[disk1]}" = /dev/nvme1n1 ] &&
   [ "${install_device[disk2]}" = /dev/nvme2n1 ] &&
+  [ "$(cat "$work/disk1/installation.json" "$work/disk2/installation.json")" = $'identity disk1 id-disk1\nidentity disk2 id-disk2' ] &&
   [ -x "$work/disk2/stage2.d/post.sh" ]; then
   echo "PASS: preflight both disks devices and fetch"
   pass=$((pass + 1))
@@ -204,6 +216,21 @@ base_state
 set_disk_install disk1
 patch_state DISK1_STAGE2_IMAGE ""
 expect_die preflight_missing_image "no stage 1 or stage 2 image" preflight_installs
+
+# A request without an identity, and one that was replaced, stop before any disk changes.
+reset_fixture
+base_state
+set_disk_install disk1
+patch_state DISK1_INSTALL_ID ""
+expect_die preflight_missing_identity "no installation ID" preflight_installs
+patch_state DISK1_INSTALL_ID id-disk1
+fail_installation="disk1 id-disk1"
+fill_complete disk1 working-os
+snapshot_disk0
+expect_rc preflight_replaced_identity 1 preflight_installs
+failure_code=75
+expect_rc preflight_identity_retry 75 preflight_installs
+expect_rc preflight_identity_disk0 0 disk0_unchanged
 
 # missing nextboot OS
 reset_fixture
@@ -261,7 +288,7 @@ reset_fixture
 base_state
 set_disk_install disk1
 set_disk_install disk2
-fail_lookup=s1-disk2
+fail_lookup=s1-disk2@sha256:1
 fill_complete disk1 working-os
 snapshot_disk0
 expect_rc preflight_lookup_second_fails 1 preflight_installs
@@ -285,7 +312,7 @@ reset_fixture
 base_state
 set_disk_install disk1
 failure_code=75
-fail_lookup=s1-disk1
+fail_lookup=s1-disk1@sha256:1
 expect_rc preflight_network 75 preflight_installs
 
 # missing script fetch

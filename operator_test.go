@@ -81,7 +81,21 @@ func accountFromStore(store fakeS3) *account {
 		}
 		a.objects[k] = object{data: []byte(v), found: true}
 	}
+	for _, disk := range []int{1, 2} {
+		if key := instanceFile("i-1", installFile(disk)); !a.objects[key].found {
+			a.objects[key] = object{data: []byte(testInstall("one:1", "two:1")), found: true}
+		}
+	}
 	return a
+}
+
+// testPairs is what checkSelectedInstallDisks finds with the default images.
+func testPairs(w *world) [2]installation {
+	pair, err := parseInstallation("test", []byte(testInstall(w.one, w.two)))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return [2]installation{pair, pair}
 }
 
 func statusBody(word, boot, disk1, disk2 string) string {
@@ -527,7 +541,7 @@ func TestOperatorWriteRepairsAndOrders(t *testing.T) {
 	w.write("instances/i-1/disk2/nextboot", "")
 	w.write("instances/i-1/disk2/install", "")
 	ctx, a, m := operatorMachine(t, w)
-	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1, pairs: testPairs(w)}
 	if _, err := a.writeOperatorRequest(ctx, m, req); err != nil {
 		t.Fatal(err)
 	}
@@ -573,7 +587,7 @@ func TestOperatorWriteFailedPutPreservesBootMarker(t *testing.T) {
 		}
 		return 0, ""
 	}
-	req := operatorRequest{boot: 0, install: 1, nextboot: 1}
+	req := operatorRequest{boot: 0, install: 1, nextboot: 1, pairs: testPairs(w)}
 	_, err := a.writeOperatorRequest(ctx, m, req)
 	if err == nil || !strings.Contains(err.Error(), "do not reboot") {
 		t.Fatalf("want write failure, got %v", err)

@@ -20,6 +20,8 @@ if [ $# = 0 ]; then
   # Seed the shared bucket once before the fake starts serving parallel cases.
   mkdir -p $s3/definitions/default $s3/teams/test/app/{web,worker} $s3/used $switches/i-{1..30}
   echo TRANSITION=switchroot > "$s3/definitions/default/definition.env"
+  # Both boot stages read the names under teams/, so they must accept the markers of the team and the application.
+  date +%s | tee "$s3/teams/test/.created_at" > "$s3/teams/test/app/.created_at"
   echo DEFINITION=default > "$s3/teams/test/app/web/definition.env"
   touch "$s3/teams/test/app/web/role-web.id"
   n=0
@@ -150,6 +152,25 @@ boot_disk0_body() {
 write_boot_disk0_request() {
   mkdir -p "$s3/instances/$id/boot"
   printf '%s\n' "test-$name-$RANDOM-$(date +%s%N)" > "$s3/instances/$id/boot/disk0"
+}
+
+# write_install <disk> <image>: diskN/install by hand, for both stages, with a digest that no registry has.
+write_install() {
+  local digest
+  digest=sha256:$(printf '0%.0s' {1..64})
+  mkdir -p "$s3/instances/$id/disk$1"
+  printf '{"installation_id":"%s","stage1_image":"%s","stage1_digest":"%s","stage2_image":"%s","stage2_digest":"%s"}\n' \
+    "$(< /proc/sys/kernel/random/uuid)" "$2" "$digest" "$2" "$digest" > "$s3/instances/$id/disk$1/install"
+}
+
+# check_installation <disk>: the record in S3 names the image and is the same as the one in the installed OS.
+check_installation() {
+  local record="$s3/instances/$id/disk$1/installed.json" target=$dir/disk1
+  [ "$1" = 1 ] || target=$dir/os2
+  [ -s "$record" ] || fail "disk$1/installed.json is not in S3"
+  grep -Fq "\"stage2_image\":\"$stage2_image\"" "$record" || fail "disk$1/installed.json names another image: $(< "$record")"
+  cmp "$record" <(debugfs -R 'cat /etc/ec2-install-boot.json' "$target" 2> /dev/null) ||
+    fail "/etc/ec2-install-boot.json on disk $1 is not the record in S3"
 }
 
 predicts() {
@@ -390,6 +411,8 @@ check_dual_setup() {
   on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB did not select disk 1 alone after installing both disks"
   expect_os_on_disk0 1
   expect_os_on_disk0 2
+  check_installation 1
+  check_installation 2
   reports runs CURRENT_BOOT=disk0 REQUESTED_BOOT=disk1 DISK1_INSTALL=no DISK2_INSTALL=no NEXTBOOT= \
     "DISK1=$stage2_image" "DISK2=$stage2_image" STATE=3
 }
@@ -427,7 +450,8 @@ installs() {
     "writing the stage 1 files of $stage1_image to disk1 on disk 0" \
     "wrote the stage 1 files of $stage1_image to disk1 on disk 0" \
     "installing $stage2_image on /dev/nvme" "installed $stage2_image on /dev/nvme" \
-    "finished install on disk1: $stage2_image" "rebooting into stage 1 of disk1"
+    "finished install on disk1: $stage2_image" "recorded installation .* for disk1" "rebooting into stage 1 of disk1"
+  check_installation 1
   [ ! -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install is still in S3"
   [ -e "$s3/instances/$id/boot/disk1" ] || fail "boot/disk1 is not in S3"
   [ ! -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot is still in S3"
@@ -761,16 +785,19 @@ case $1 in
     keep_install_disks
     check_fields "$(show)" STATE=0 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes
     boot
-    stays "disk 1 cannot be installed: no STAGE1_IMAGE in $own_disk1"
+    stays "disk 1 cannot be installed: no STAGE1_IMAGE in $own_disk1.*disk1/install is empty"
     unchanged_install_disks "missing STAGE1_IMAGE"
     [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
-    echo "PASS: a missing STAGE1_IMAGE leaves the OS disk and boot files untouched"
+    echo "PASS: a missing STAGE1_IMAGE and an install without an identity leave the OS disk and boot files untouched"
 
+    # Remove the deliberately invalid request before testing a different registry failure.
+    rm "$s3/instances/$id/disk1/install"
     cli instance set "$id" --disk 1 --stage1-image "$registry/stage1-ubuntu" --stage2-image "$registry/gone"
     refuses "the registry does not give the image $registry/gone" instance install "$id" --disk 1 --boot 1
+    write_install 1 "$registry/gone"
     check_fields "$(show)" STATE=5 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes
     boot
-    stays "looking up $registry/stage1-ubuntu and $registry/gone for disk1" \
+    stays "looking up $registry/gone and $registry/gone for disk1" \
       "the registry does not give the image $registry/gone"
     unchanged_install_disks "missing image"
     [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
@@ -792,6 +819,7 @@ case $1 in
     qemu=
     refuse "wrote the stage 1 files"
     ! disk0_has disk1/image || fail "disk 0 still has the completion marker for disk 1"
+    [ ! -e "$s3/instances/$id/disk1/installed.json" ] || fail "S3 still has the record of the OS that is being replaced"
     ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "GRUB would boot an interrupted install"
     [ -e "$s3/instances/$id/disk1/nextboot" ] || fail "disk1/nextboot was deleted"
     [ -e "$s3/instances/$id/disk1/install" ] || fail "disk1/install was deleted"
@@ -862,9 +890,11 @@ case $1 in
     ;;
   12-free)
     pair local
-    # At first the registry answers as Docker Hub does when the pull limit is used up.
-    touch "$switches/$id/LIMIT"
+    # After the request the registry answers as Docker Hub does when the pull limit is used up.
     orders install
+    touch "$switches/$id/LIMIT"
+    refuses "429" instance install "$id" --disk 1 --boot 1 --yes
+    predicts install
     boot
     wait_log "status code 429"
     wait_log "$unreachable"
@@ -986,8 +1016,8 @@ $built_in"
     data_disk "$dir/disk1" -L DISK1
     keep_install_disks
     pair local
-    touch "$switches/$id/NO-DATA"
     orders install
+    touch "$switches/$id/NO-DATA"
     predicts install
     boot
     wait_log "wrote the stage 1 files of $stage1_image to disk1 on disk 0"
@@ -1018,6 +1048,7 @@ $built_in"
     failed_install_keeps_request
     echo "PASS: a stage 2 without an init: install stays in S3 with nextboot, disk 0 has no completion marker or GRUB OS choice, and status stays"
     pair local kexec
+    orders install --yes
     predicts install
     boot
     stays "nokernel cannot be booted by kexec: /boot has no vmlinuz-<version> with an initrd of the same version"
@@ -1093,11 +1124,18 @@ $built_in"
     rebooted "$stage0" "rebooting into stage 1 of disk1"
     refuse "FAILED"
     echo "PASS: S3 answers 503 in the memory OS for longer than the limit: it keeps trying, then boots stage 1 of disk 1 when S3 answers"
-    # The registry cannot be reached during an install. Nothing listens on port 9. The runs status is newer
-    # than boot/disk1, so the CLI cannot confirm an OS start and needs --yes before it wipes disk 1.
-    cli instance set "$id" --stage1-image 10.0.2.2:9/nothing --stage2-image 10.0.2.2:9/nothing
+    # The runs status is newer than boot/disk1, so the CLI cannot confirm an OS start and needs --yes before it wipes disk 1.
     refuses "disk 1 may run now, and the install wipes it" instance install "$id" --disk 1 --boot 1 --reboot
-    orders install --yes
+    # The registry cannot be reached during an install. Nothing listens on port 9. The CLI refuses such a request,
+    # because it cannot look up the digests, so it is written by hand.
+    cli instance set "$id" --stage1-image 10.0.2.2:9/nothing --stage2-image 10.0.2.2:9/nothing
+    refuses "10.0.2.2:9/nothing" instance install "$id" --disk 1 --boot 1 --yes
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "the refused install wrote disk1/install"
+    rm "$s3/instances/$id/boot/disk1"
+    write_boot_disk0_request
+    touch "$s3/instances/$id/disk1/nextboot"
+    write_install 1 10.0.2.2:9/nothing
+    predicts install
     keep_install_disks
     hands_over
     boot
@@ -1136,7 +1174,8 @@ $built_in"
     keep_install_disks
     rm -f "$s3/instances/$id/boot/disk1"
     write_boot_disk0_request
-    touch "$s3/instances/$id/disk1/install" "$s3/instances/$id/disk1/nextboot"
+    touch "$s3/instances/$id/disk1/nextboot"
+    write_install 1 "$stage2_image"
     hands_over
     boot
     stays "disk 1 cannot be installed: $broken"
@@ -1242,7 +1281,8 @@ $built_in"
     echo "PASS: workflow setup installs both OS disks in one memory OS boot, boots disk 1, switches to disk 2 without the memory OS, and repair hold leaves both OS disks and boot/disk2 unchanged"
     ;;
   23-partial-install)
-    # Workflow setup on both disks, disk 2 has an empty stage 2 image: disk 1 finishes, disk 2 fails, resume installs disk 2 only.
+    # Workflow setup on both disks, disk 2 has an empty stage 2 image: disk 1 finishes, disk 2 fails. A resume would install the
+    # same image again, so a deploy with another image finishes disk 2 only.
     s2_empty=$registry/empty
     no_init="$s2_empty has no init: /sbin/init is missing. Stage 2 needs /sbin/init and /usr/lib/systemd/systemd"
     request_dual_setup "$s2_empty"
@@ -1270,13 +1310,15 @@ $built_in"
     disk0_id_before=$(boot_disk0_body)
     cli instance set "$id" --disk 2 --stage2-image "$stage2_image"
     rm -f "$switches/$id/rebooted"
-    cli workflow resume "$id" --yes --no-wait
-    [ -e "$switches/$id/rebooted" ] || fail "workflow resume did not ask EC2 for a reboot"
-    [ -e "$s3/instances/$id/disk2/install" ] && [ -e "$s3/instances/$id/disk1/nextboot" ] && [ -e "$s3/instances/$id/boot/disk0" ] ||
-      fail "workflow resume did not keep the partial install request in S3"
+    request_before=$(< "$s3/instances/$id/disk2/install")
+    cli workflow deploy "$id" --disk 2 --boot 1 --yes --no-wait
+    [ -e "$switches/$id/rebooted" ] || fail "workflow deploy did not ask EC2 for a reboot"
+    [ -e "$s3/instances/$id/disk1/nextboot" ] && [ -e "$s3/instances/$id/boot/disk0" ] ||
+      fail "workflow deploy did not write the request for disk 2 alone"
+    [ "$(< "$s3/instances/$id/disk2/install")" != "$request_before" ] || fail "workflow deploy kept the old installation"
     disk0_id_after=$(boot_disk0_body)
-    [ "$disk0_id_after" != "$disk0_id_before" ] || fail "workflow resume did not write a new boot/disk0 request id"
-    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "workflow resume wrote disk1/install"
+    [ "$disk0_id_after" != "$disk0_id_before" ] || fail "workflow deploy did not write a new boot/disk0 request id"
+    [ ! -e "$s3/instances/$id/disk1/install" ] || fail "workflow deploy wrote disk1/install"
 
     boot
     rebooted "$stage0" "looking up $stage1_image and $stage2_image for disk2" \
@@ -1286,22 +1328,23 @@ $built_in"
       "finished install on disk2: $stage2_image" "rebooting into stage 1 of disk1"
     refuse "finished install on disk1:"
     check_dual_setup
-    [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during the resume install on disk 2"
+    [ "$(sha256sum < "$dir/disk1")" = "$sum_disk1" ] || fail "disk 1 changed during the second install on disk 2"
     to_stage2
-    echo "PASS: workflow setup with a bad disk 2 image stops after disk 1, state 9 keeps the request, and workflow resume finishes disk 2 without wiping disk 1"
+    echo "PASS: workflow setup with a bad disk 2 image stops after disk 1, state 9 keeps the request, and workflow deploy finishes disk 2 without wiping disk 1"
     ;;
   24-bad-second-image)
-    # Workflow setup on both disks, then disk 2 stage 2 is pointed at a missing image before the memory OS runs.
+    # Workflow setup on both disks, then the image of disk 2 is gone from the registry before the memory OS runs.
     request_dual_setup
     cli instance set "$id" --disk 2 --stage2-image "$registry/gone"
     refuses "disk 2: the registry does not give the image $registry/gone" instance install "$id" --disk 1,2 --boot 1 --yes
+    write_install 2 "$registry/gone"
     check_fields "$(show)" STATE=12 REQUESTED_BOOT=disk0 DISK1_INSTALL=yes DISK2_INSTALL=yes NEXTBOOT=disk1 \
       DISK1=unknown DISK2=unknown
     keep_install_disks
     sum_os2=$(sha256sum < "$dir/os2")
     boot
     stays "looking up $stage1_image and $stage2_image for disk1" \
-      "looking up $stage1_image and $registry/gone for disk2" \
+      "looking up $registry/gone and $registry/gone for disk2" \
       "the registry does not give the image $registry/gone"
     refuse "writing the stage 1 files"
     refuse "installing"
@@ -1372,32 +1415,26 @@ $built_in"
     claim=$(ownership) || fail "missing claim or assignment"
     [ ! -s "$s3/used/$id" ] && [ ! -s "$base/assigned/$role" ] || fail "membership markers must be empty"
     check_fields "$(show)" "ROLE=$role" PREPARING=yes
-    refuses 'prepar\|first install' workflow setup "$id" --yes --no-wait
-    refuses 'prepar\|first install\|--boot' instance install "$id" --disk 1 --boot 1 --yes
-    [ ! -e "$base/disk1/install" ] && [ ! -e "$base/disk1/nextboot" ] && [ ! -e "$switches/$id/rebooted" ] ||
-      fail "refused setup wrote an order or rebooted"
-    cli instance install "$id" --disk 1 --yes --reboot
+    refuses prepare instance reboot "$id" --yes
+    refuses prepare instance boot "$id" --disk 1 --yes
+    [ ! -e "$base/disk1/install" ] && [ ! -e "$base/boot/disk1" ] && [ ! -e "$switches/$id/rebooted" ] ||
+      fail "a refused request wrote an order or rebooted"
+    # One request installs the disk and boots it. The machine leaves prepare to the Go utility.
+    cli workflow deploy "$id" --disk 1 --yes --no-wait
     [ -e "$switches/$id/rebooted" ] || fail "first install did not ask EC2 to reboot"
-    check_fields "$(show)" STATE=5 NEXTBOOT= HOLD=no
-    refuses 'prepar\|install\|no OS' instance boot "$id" --disk 1 --yes
-    [ -f "$base/prepare" ] && [ -f "$base/disk1/install" ] && [ ! -e "$base/disk1/nextboot" ] ||
-      fail "early boot changed the first install"
+    check_fields "$(show)" STATE=6 NEXTBOOT=disk1 HOLD=no PREPARING=yes
+    [ -f "$base/prepare" ] || fail "the first install request removed prepare"
     boot
-    expect "$stage0" "finished install on disk1: $stage2_image" "the install is done: staying in the memory OS" "Reached target multi-user.target"
-    reports stays CURRENT_BOOT=disk0 "DISK1=$stage2_image" DISK1_INSTALL=no NEXTBOOT= PREPARING=yes "ROLE=$role"
-    expect_os_on_disk0
+    installs
     grep -Fq "eib.role=$role" <<< "$(disk0_cat disk1/options.cfg)" || fail "disk 0 lacks the role kernel option"
-    ! on_disk0 grub-disk1 && ! on_disk0 grub-disk2 || fail "first install selected an OS"
-    orders boot --disk 1 --yes
-    [ ! -e "$base/prepare" ] || fail "explicit boot left preparation pending"
-    boot
-    rebooted "$stage0" "rebooting into stage 1 of disk1"
+    [ -f "$base/prepare" ] || fail "the memory OS removed prepare"
     to_stage2
     [[ " $(probe cmdline) " = *" eib.role=$role "* ]] || fail "stage 2 did not receive the role option"
 
     # The launch pool tag remains visible throughout deployment and rollback.
     attach_disk2
     cli instance install "$id" --disk 2 --boot 2 --reboot --yes
+    [ ! -e "$base/prepare" ] || fail "the request after the first install left prepare"
     hands_over
     boot
     rebooted "$stage0" "finished install on disk2: $stage2_image" "rebooting into stage 1 of disk2"
@@ -1428,6 +1465,6 @@ $built_in"
     [ "$(sha256sum < "$dir/os2")" = "$sum2" ] || fail "disk 2 changed during recovery"
     [ "$(ownership)" = "$claim" ] && [ -f "$pool" ] && [ -f "$base/boot/disk1" ] &&
       [ ! -e "$base/disk1/install" ] || fail "recovery changed membership or the boot request"
-    echo "PASS: explicit enrollment, preparation and boot, rollback with the launch tag, and safe recovery under hold after a membership conflict"
+    echo "PASS: explicit enrollment, a first install that boots with one request, rollback with the launch tag, and safe recovery under hold after a membership conflict"
     ;;
 esac

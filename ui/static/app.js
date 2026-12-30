@@ -85,8 +85,8 @@ async function api(method, path, body, headers = {}) {
     if (!(e instanceof TypeError || e instanceof SyntaxError)) throw e;
     throw new UnreadableResponse(e.message, { cause: e });
   }
-  if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true, confirmation: data.confirmation });
-  if (method !== 'GET') loadCounts();
+  if (!r.ok) throw Object.assign(new ApiError(data.error), { status: r.status, output: data.output, needYes: data.need_yes === true, confirmation: data.confirmation, preview: data.preview });
+  if (method !== 'GET' && !path.endsWith('/verify')) loadCounts();
   return data;
 }
 
@@ -131,24 +131,19 @@ async function exclusive(fn) {
   }
 }
 
-/* ---------- the dialog. ask resolves when the person has chosen: {reboot} for the button, null for the rest. ok is the text of the button, or a function of the box. ---------- */
-function ask({ title, parts = [], ok, danger, reboot, choice }) {
-  if (ok && !canSubmit()) return null;
+/* ---------- the dialog. ask resolves to true for the button ok, and to false for the rest. ready says whether the form is complete. ---------- */
+function ask({ title, parts = [], ok, danger, ready }) {
+  if (ok && !canSubmit()) return false;
   const dlg = $('#dlg');
-  const text = typeof ok === 'function' ? ok : () => ok;
-  let okButton = null;
-  const box = reboot === undefined ? null : h('label', { class: 'box' }, h('input', { type: 'checkbox', checked: reboot, onchange: e => { okButton.textContent = text(e.target.checked); } }), 'Reboot now');
-  okButton = ok && h('button', { class: 'btn ' + (danger ? 'wipe' : 'pri'), value: 'ok' }, text(reboot === true));
-  if (choice && okButton) {
-    okButton.disabled = true;
-    choice.addEventListener('change', () => { okButton.disabled = !choice.value; });
-  }
-  const form = h('form', { method: 'dialog' }, h('h2', { id: 'dlg-t' }, title), parts, box,
-    h('div', { class: 'foot' }, h('button', { class: 'btn', value: 'cancel' }, ok ? 'Cancel' : 'Close'), okButton));
+  const okButton = ok && h('button', { class: 'btn ' + (danger ? 'wipe' : 'pri'), value: 'ok', disabled: !!ready && !ready() }, ok);
+  // The browser presses the first button for Enter, so Cancel is not a submit button.
+  const cancel = h('button', { class: 'btn', type: 'button', value: 'cancel', onclick: () => dlg.close('cancel') }, ok ? 'Cancel' : 'Close');
+  const form = h('form', { method: 'dialog', oninput: () => { if (ready) okButton.disabled = !ready(); } },
+    h('h2', { id: 'dlg-t' }, title), parts, h('div', { class: 'foot' }, cancel, okButton));
   dlg.replaceChildren(form);
   dlg.returnValue = '';
   return new Promise(resolve => {
-    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? { reboot: box ? $('input', box).checked : false } : null), { once: true });
+    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true });
     dlg.showModal();
   });
 }
@@ -162,11 +157,9 @@ const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
 const definitionProblems = doc => (doc.PROBLEM || '').split('; ').filter(Boolean);
 
 const definitionsOf = m => m.DEFINITION_NAMES || [];
-const allowed = (m, action) => m.ALLOWED_ACTIONS?.includes(action);
-const actionLimit = m => m.PREPARING && allowed(m, 'install') ? preparation : m.ACTION_LIMIT;
+const actionLimit = m => (m.PREPARING && m.INSTALL_CHOICES?.some(c => !c.refusal) ? preparation : m.ACTION_LIMIT);
 const IMAGE_KEYS = ['STAGE1_IMAGE', 'STAGE2_IMAGE'];
 const SETTING_KEYS = [...IMAGE_KEYS, 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCRIPTS', 'KERNEL_OPTIONS'];
-const diskSettingsFile = (m, disk) => `instances/${m.INSTANCE_ID}/disk${disk}/definition.env`;
 // Physical OS 2 volume on EC2 (section 4). The API sets DISK2_ATTACHED from DescribeInstances.
 const disk2PhysicallyAttached = m => !!m.DISK2_ATTACHED;
 // disk2Counts in the utility: attached volume or instances/<id>/disk2/definition.env in S3.
@@ -200,18 +193,18 @@ function afterInstall(m) {
 const bootUnconfirmed = m => m.STATUS === 'runs' && OS[m.REQUESTED_BOOT];
 
 // Only the latest report can light a slot. A request can outline a different one.
-function bootSummary(m, { waitingForReport = false, forms, detail = false } = {}) {
+function bootSummary(m) {
   const disks = disk2PhysicallyAttached(m) ? ['disk0', 'disk1', 'disk2'] : ['disk0', 'disk1'];
   const reported = m.STATUS && m.CURRENT_BOOT;
   const target = m.REQUESTED_BOOT;
   const same = reported === target;
-  const last = m.EC2_STATE !== 'running' || waitingForReport || bootUnconfirmed(m);
+  const last = m.EC2_STATE !== 'running' || bootUnconfirmed(m);
   const slot = (disk, n) => {
     const state = disk === reported ? (last ? 'last' : 'now') : disk === target ? 'next' : '';
     const prefix = state === 'next' ? 'Next ' : state ? 'Last ' : '';
     const text = prefix + (n === 0 && state ? memoryBoot : n);
     const cls = state === 'last' ? state : state + ' ' + disk;
-    return diskButton(m, n, text, cls, forms?.[n - 1]);
+    return diskSlot(m, n, text, cls);
   };
   const notes = [];
   if (!reported || reported === 'unknown') notes.push('Boot unknown');
@@ -220,11 +213,11 @@ function bootSummary(m, { waitingForReport = false, forms, detail = false } = {}
     else if (target === 'disk2') notes.push('Requested 2 · detached');
     else if (disk2OnPage(m)) notes.push('Disk 2 detached');
   }
-  if (!detail && (m.DISK1_INSTALL || m.DISK2_INSTALL)) notes.push(h('span', { class: 'after' }, !m.HOLD && 'After install · ', afterInstall(m)));
-  else if (!detail && m.HOLD) notes.push('Hold in S3');
-  if (!detail && m.SYNC === 'needs a reboot') {
+  if (m.DISK1_INSTALL || m.DISK2_INSTALL) notes.push(h('span', { class: 'after' }, !m.HOLD && 'After install · ', afterInstall(m)));
+  else if (m.HOLD) notes.push('Hold in S3');
+  if (m.SYNC === 'needs a reboot') {
     notes.push(h('span', { class: 'reboot' }, same && !notes.length ? 'Same disk · ' : '', m.SYNC));
-  } else if (!detail && same && !notes.length) {
+  } else if (same && !notes.length) {
     if (last) notes.push('Same boot requested');
     else if (m.SYNC !== 'in sync') notes.push('Sync unknown');
   }
@@ -233,83 +226,41 @@ function bootSummary(m, { waitingForReport = false, forms, detail = false } = {}
     notes.map(note => h('span', { class: 'sub' }, note)));
 }
 
-function diskButton(m, n, text, cls, editor) {
+function diskSlot(m, n, text, cls) {
   const img = m['DISK' + n];
   const def = m['DISK' + n + '_DEFINITION'];
   const os = imageOS(img);
   const title = n ? ['Disk ' + n + ' · ' + (def || 'No definition'), os && os.textContent,
     img ? 'Reported image: ' + img : 'No image reported'].filter(Boolean).join('\n') : 'Disk 0 · Memory OS';
-  const id = 'slot-' + m.INSTANCE_ID + '-' + n;
-  const open = () => {
-    if (!editor) return exclusive(() => inspectDisk(m, n, id));
-    // Reuse the open machine's form so any unsaved edits stay intact.
-    for (let panel = editor; panel; panel = panel.parentElement.closest('details')) panel.open = true;
-    const field = $('#own-' + n + '-DEFINITION', editor);
-    field.focus();
-    field.scrollIntoView({ block: 'center' });
-  };
-  return h('button', { type: 'button', id, class: cls, title, onclick: open,
-    'aria-haspopup': editor ? null : 'dialog', 'aria-controls': editor?.id,
-    'aria-label': [label(m), text === String(n) ? (n ? 'Disk ' + n : 'Disk 0 · Memory OS') : text, def].filter(Boolean).join(' · ') },
-    h('span', {}, text), n ? [os, h('span', { class: 'disk-def' }, def || 'No definition')] : icon('ram'),
-    icon('down'));
+  return h('span', { class: cls, title },
+    h('span', {}, text), n ? [os, h('span', { class: 'disk-def' }, def || 'No definition')] : icon('ram'));
 }
 
-function definitionOptions(current, definitions) {
-  return [h('option', { value: '' }, noChangeDefLabel(current)),
-    h('option', { value: '-' }, 'Remove definition override'),
-    ...definitions.map(n => h('option', { value: n }, n))];
-}
-
-const noChangeDefLabel = cur => (cur ? 'no change (now ' + cur + ')' : 'no change');
-
-// Show what will be written. The Go utility resolves inheritance and overrides.
-async function confirmChange({ machine, disk, role, creating, definition, keys }) {
+// Show which machines a shared change reaches. The Go utility resolves inheritance and overrides.
+async function confirmChange({ role, creating, definition, keys }) {
   const mine = generation;
   const parts = [];
-  let title;
+  const title = role ? 'Change role ' + role + '?' : (creating ? 'Create' : 'Change') + ' shared definition ' + definition + '?';
   try {
-    if (machine) {
-      // Only instance detail includes the sources of disk settings.
-      if (listOpen) machine = await api('GET', 'instances/' + machine.INSTANCE_ID);
-      title = 'Change disk ' + disk + ' on ' + label(machine) + '?';
-      parts.push(machineIdentity(machine));
-      const current = machine['DISK' + disk + '_DEFINITION'];
-      if (current) parts.push(h('p', {}, 'Current definition ', code(current)));
-      if (machine['DISK' + disk + '_INSTALL']) {
-        parts.push(note('warn', 'warn', 'An install is already queued for this disk. It may use the new settings.'));
-      }
-    } else if (creating && role) {
-      title = 'Create role ' + role + '?';
-      parts.push(h('p', {}, 'Machines assigned to this role will inherit its shared definition.'));
-    } else {
-      title = role ? 'Change role ' + role + '?' : (creating ? 'Create' : 'Change') + ' shared definition ' + definition + '?';
-      const rows = await api('GET', 'instances');
-      const fallback = definition === 'default';
-      const matches = m => role ? m.ROLE === role : fallback || definitionsOf(m).includes(definition);
-      const users = rows.filter(matches);
-      const unresolved = rows.filter(m => !matches(m) && errorsOf(m).length);
-      parts.push(h('div', {}, h('h3', {}, plural(users.length, 'machine') + ' in scope'),
-        fallback && h('p', {}, 'The default supplies missing settings across the fleet.'),
-        h('div', { class: 'scope-list' }, users.map(machineIdentity))),
-        unresolved.length > 0 && note('warn', 'warn', 'Other machines have errors. The list above may be incomplete.',
-          h('div', { class: 'scope-list' }, unresolved.map(m => [machineIdentity(m), h('p', { class: 'lines' }, errorsOf(m).join('\n'))]))),
-        note('warn', 'warn', 'Shared settings can affect pending and future installs. Disk overrides still apply.'));
-    }
+    const rows = await api('GET', 'instances');
+    const fallback = definition === 'default';
+    const matches = m => role ? m.ROLE === role : fallback || definitionsOf(m).includes(definition);
+    const users = rows.filter(matches);
+    const unresolved = rows.filter(m => !matches(m) && errorsOf(m).length);
+    parts.push(h('div', {}, h('h3', {}, plural(users.length, 'machine') + ' in scope'),
+      fallback && h('p', {}, 'The default supplies missing settings across the fleet.'),
+      h('div', { class: 'scope-list' }, users.map(machineIdentity))),
+      unresolved.length > 0 && note('warn', 'warn', 'Other machines have errors. The list above may be incomplete.',
+        h('div', { class: 'scope-list' }, unresolved.map(m => [machineIdentity(m), h('p', { class: 'lines' }, errorsOf(m).join('\n'))]))),
+      note('warn', 'warn', 'Shared settings affect future installs. An install that already waits in S3 keeps its images. Disk overrides still apply.'));
     const labels = { DEFINITION: 'New definition', STAGE1_IMAGE: 'Stage 1 image', STAGE2_IMAGE: 'Stage 2 image' };
     parts.push(h('div', {}, Object.entries(keys).map(([key, value]) =>
-      h('p', {}, labels[key] || key, ' ', value ? code(value) : faint(key === 'DEFINITION' ? 'Use the role default' : 'Remove override')))));
+      h('p', {}, labels[key] || key, ' ', value ? code(value) : faint('Remove override')))));
     if (keys.DEFINITION) {
       const doc = await api('GET', 'definitions/' + keys.DEFINITION);
       const file = definitionPrefix(keys.DEFINITION) + 'definition.env';
       parts.push(h('div', { class: 'image-ref' }, h('h3', {}, 'Images in ', code(keys.DEFINITION)),
         IMAGE_KEYS.map(k => h('p', {}, labels[k], ' ', doc[k + '_FROM'] === file ? code(doc[k]) : faint('Inherited on the machine')))));
-    }
-    if (machine && 'DEFINITION' in keys) {
-      const prefix = 'DISK' + disk + '_';
-      const kept = IMAGE_KEYS.filter(k => !(k in keys) && machine[prefix + k + '_FROM'] === diskSettingsFile(machine, disk));
-      if (kept.length) parts.push(note('warn', 'warn', 'Disk overrides still apply.',
-        kept.map(k => h('p', {}, labels[k], ' ', code(machine[prefix + k])))));
     }
   } catch (e) {
     if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
@@ -318,70 +269,8 @@ async function confirmChange({ machine, disk, role, creating, definition, keys }
   }
   if (mine !== generation) return false;
   parts.push(h('p', {}, 'Saving does not start an install or reboot.'));
-  const go = await ask({ title, parts, ok: machine ? 'Confirm disk change' : 'Confirm shared change' });
+  const go = await ask({ title, parts, ok: 'Confirm shared change' });
   return go && mine === generation;
-}
-
-// exclusive allows only one disk write. Navigation can still open the same machine.
-let diskWrite = null;
-
-async function setDisk(machine, disk, keys) {
-  if (['DEFINITION', ...IMAGE_KEYS].some(k => k in keys)) {
-    if (!await confirmChange({ machine, disk, keys })) return;
-  }
-  if (!canSubmit()) return;
-  const id = machine.INSTANCE_ID;
-  const write = api('PUT', 'instances', { ids: [id], disk: String(disk), keys });
-  diskWrite = { id, write };
-  return write.finally(() => { diskWrite = null; });
-}
-
-async function inspectDisk(m, n, slotID) {
-  const mine = generation;
-  const title = label(m) + ' · Disk ' + n;
-  if (!n) return ask({ title, parts: [
-    h('h3', { class: 'disk0' }, icon('ram'), ' Memory OS'),
-    h('p', {}, 'Disk 0 starts the memory OS in RAM. Only installed OS disks use definitions.')] });
-
-  const img = m['DISK' + n];
-  const def = m['DISK' + n + '_DEFINITION'];
-  const parts = [
-    h('div', {}, h('h3', {}, 'Last reported image'), imageOS(img),
-      h('div', { class: 'image-ref' }, img ? code(img) : faint('None'))),
-    h('p', {}, 'Definition · ', def ? link('#/definitions/' + def, def) : faint('None'))];
-  if (!allowed(m, 'set')) return ask({ title, parts: [...parts, faint(actionLimit(m) || 'Read only')] });
-
-  let names;
-  try {
-    names = await api('GET', 'definitions');
-  } catch (e) {
-    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
-    if (mine === generation) return ask({ title, parts: [...parts, note('bad', 'warn', 'Cannot load definitions. ', e.message)] });
-    return;
-  }
-  if (mine !== generation) return;
-  const choice = h('select', {}, definitionOptions(def, names));
-  parts.push(h('label', { class: 'field' }, 'Change definition', choice),
-    h('p', { class: 'soft' }, 'Choose a definition for this disk or remove its override to follow the role. Other disk settings stay in place.'),
-    m['DISK' + n + '_INSTALL']
-      ? note('warn', 'warn', 'Disk ' + n + ' already has an install request. Saving may change the image or scripts used by that install.')
-      : h('p', {}, 'Saving does not install an image or reboot the machine.'));
-  const go = await ask({ title, parts, choice, ok: 'Review change' });
-  if (!go || !choice.value || mine !== generation) return;
-  try {
-    const saved = await setDisk(m, n, { DEFINITION: choice.value === '-' ? '' : choice.value });
-    if (!saved) return;
-    toast(saved.output);
-  } catch (e) {
-    if (!(e instanceof ApiError)) throw e;
-    await ask({ title, parts: actionFailure(e) });
-  }
-  if (!listOpen) return;
-  const y = window.scrollY;
-  await route();
-  if (generation !== mine + 1) return;
-  window.scrollTo(0, y);
-  document.getElementById(slotID)?.focus({ preventScroll: true });
 }
 
 // Requested boot is a target. In particular, disk0 does not prove a boot/disk0 key exists.
@@ -473,147 +362,26 @@ function bar(count, disksOnly = false) {
     parts.map(g => h('span', { class: g, style: 'flex:' + count[g], title: describe(g) })));
 }
 
-/* ---------- the actions on machines ---------- */
-// box: the dialog asks first, with a reboot checkbox when the machine runs. reboots: the action is always a reboot.
-// confirm: the dialog asks even when the action does not reboot. pickDisk / pickBoot: labelled selects in the dialog.
-const TAKES_REBOOT = new Set(['install', 'boot', 'hold', 'clear-hold']);
-const VERBS = {
-  install: { title: 'Install', pickDisk: 'install', pickBoot: true, box: true, danger: true },
-  boot: { title: 'Boot', pickDisk: 'boot', box: true, danger: opts => opts.disk === '0' },
-  reboot: { title: 'Reboot', ok: 'Reboot', reboots: true },
-  hold: { title: 'Hold', ok: 'Hold', box: true, text: 'The next boot stays in the memory OS, with SSM, and touches no OS disk.' },
-  'clear-hold': { title: 'Clear hold on', ok: 'Clear hold', box: true, text: 'The next boot goes on as the other files say.' },
-  forget: { title: 'Forget', ok: 'Delete the folder', danger: true, confirm: true,
-    text: 'This deletes the folder of the machine in S3. It does not terminate the instance in EC2.' },
-};
+/* ---------- Install and Boot, the two actions on one machine. Go says which disks they may use, and why not. ---------- */
+const COLORS = ['', 'Blue', 'Green'];
+// The OS of an image in words, for a sentence or a button.
+const osText = image => imageOS(image)?.textContent || shortImage(image.split('@')[0]);
 
-const BOOT_DISK_OPTS = [
-  { value: '0', text: 'Memory OS (cancels hold and any queued install)' },
-  { value: '1', text: 'Disk 1 (installed OS 1)' },
-  { value: '2', text: 'Disk 2 (installed OS 2)' },
-];
-const INSTALL_DISK_OPTS = [
-  { value: '1', text: 'Disk 1' },
-  { value: '2', text: 'Disk 2' },
-  { value: '1,2', text: 'Disk 1 and disk 2' },
-];
-const INSTALL_BOOT_OPTS = [
-  { value: '', text: 'Stay in the memory OS after install' },
-  { value: '1', text: 'Boot disk 1 after install' },
-  { value: '2', text: 'Boot disk 2 after install' },
-];
-
-const disksWiped = disk => (disk === '1,2' ? 'disks 1 and 2' : 'disk ' + disk);
-const replaceNote = () => h('p', { class: 'soft' }, 'This replaces any hold, install, or nextboot already set for this machine, including a queued install on another disk.');
-
-function installExplain(disk, boot) {
-  const kids = [h('p', {}, `The memory OS wipes ${disksWiped(disk)} and installs stage 1 and stage 2 on each selected disk. What is on ${disksWiped(disk)} is lost.`)];
-  if (boot === '1') kids.push(h('p', {}, 'After the install it boots disk 1.'));
-  else if (boot === '2') kids.push(h('p', {}, 'After the install it boots disk 2.'));
-  else kids.push(h('p', {}, 'After the install it stays in the memory OS.'));
-  return kids;
+// What the last completed install put on a disk. A disk that was installed without an identity has
+// only the image that the memory OS reported. A wipe that has started leaves the disk unknown.
+function installedOn(m, n) {
+  if (m[`DISK${n}_INSTALLED_ID`]) return m[`DISK${n}_INSTALLED_STAGE2`];
+  if (m[`DISK${n}_INSTALL`] || !m.STATUS) return 'unknown';
+  return m['DISK' + n] || '';
 }
 
-function bootExplain(disk) {
-  if (disk === '0') return h('p', {}, 'The next boot stays in the memory OS and cancels any hold and any queued install on either disk.');
-  return h('p', {}, `The next boot starts disk ${disk}. Any hold and any queued install on either disk are removed first.`);
-}
+const imageOnDisk = (image, n) => (!n ? 'Memory OS' : !image ? 'Nothing installed' : image === 'unknown' ? 'Unknown' : osText(image));
+const diskOS = (m, n) => imageOnDisk(installedOn(m, n), n);
 
-function installOkLabel(opts) {
-  let s = 'Wipe ' + disksWiped(opts.disk) + ' and install';
-  if (opts.boot === '1') s += ', then boot disk 1';
-  else if (opts.boot === '2') s += ', then boot disk 2';
-  if (opts.reboot) s += ' and reboot';
-  return s;
-}
-
-function bootOkLabel(opts) {
-  const base = opts.disk === '0' ? 'Boot the memory OS' : 'Boot disk ' + opts.disk;
-  return opts.reboot ? base + ' and reboot' : base;
-}
-
-function actionDanger(verb, opts) {
-  const d = VERBS[verb].danger;
-  if (typeof d === 'function') return d(opts);
-  return !!d;
-}
-
-function actionOkLabel(verb, opts) {
-  if (verb === 'install') return installOkLabel(opts);
-  if (verb === 'boot') return bootOkLabel(opts);
-  const ok = VERBS[verb].ok;
-  if (typeof ok === 'function') return ok(opts.reboot);
-  return verb === 'reboot' || !opts.reboot ? ok : ok + ' and reboot';
-}
+const sentence = text => text[0].toUpperCase() + text.slice(1) + '.';
 
 function machineIdentity(m) {
   return h('p', { class: 'who' }, m.NAME && [m.NAME, ' '], code(m.INSTANCE_ID));
-}
-
-// Ask for disk and boot before install or boot. Cancel resolves null.
-function askActionChoices(verb, m) {
-  const v = VERBS[verb];
-  const available = o => disk2PhysicallyAttached(m) || (o.value !== '2' && o.value !== '1,2');
-  const diskOpts = v.pickDisk === 'boot'
-    ? BOOT_DISK_OPTS.filter(o => available(o) && m.BOOT_TARGETS.includes(o.value))
-    : INSTALL_DISK_OPTS.filter(o => available(o) && (o.value !== '1,2' || allowed(m, 'install-both')));
-  const diskSel = h('select', { id: 'action-disk', 'aria-label': 'Disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
-  const bootSel = v.pickBoot ? h('select', { id: 'action-boot', 'aria-label': 'After install' },
-    INSTALL_BOOT_OPTS.filter(o => available(o) && (!o.value || allowed(m, 'install-boot'))).map(o => h('option', { value: o.value }, o.text))) : null;
-  let okButton = null;
-  const explain = h('div', {});
-  const rebootInput = m.EC2_STATE === 'running' ? h('input', { type: 'checkbox', checked: true }) : null;
-  const read = () => ({
-    disk: diskSel.value,
-    boot: bootSel ? bootSel.value : '',
-    reboot: rebootInput ? rebootInput.checked : false,
-  });
-  const paint = () => {
-    const opts = read();
-    okButton.textContent = actionOkLabel(verb, opts);
-    okButton.className = 'btn ' + (actionDanger(verb, opts) ? 'wipe' : 'pri');
-    explain.replaceChildren(...(verb === 'install' ? installExplain(opts.disk, opts.boot) : [bootExplain(opts.disk)]));
-  };
-  diskSel.addEventListener('change', paint);
-  if (bootSel) bootSel.addEventListener('change', paint);
-  if (rebootInput) rebootInput.addEventListener('change', paint);
-  const rebootBox = rebootInput ? h('label', { class: 'box' }, rebootInput, 'Reboot now') : null;
-  const form = h('form', { method: 'dialog' },
-    h('h2', { id: 'dlg-t' }, `${v.title} ${label(m)}?`),
-    replaceNote(), explain, machineIdentity(m),
-    h('label', { class: 'field' }, h('span', {}, verb === 'install' ? 'Wipe and install on' : 'Boot target'), diskSel),
-    bootSel ? h('label', { class: 'field' }, h('span', {}, 'After install'), bootSel) : null,
-    rebootBox,
-    h('div', { class: 'foot' }, h('button', { class: 'btn', value: 'cancel' }, 'Cancel'), okButton = h('button', { class: 'btn pri', value: 'ok' }, '')));
-  paint();
-  const dlg = $('#dlg');
-  dlg.replaceChildren(form);
-  dlg.returnValue = '';
-  return new Promise(resolve => {
-    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? read() : null), { once: true });
-    dlg.showModal();
-  });
-}
-
-// Ask the operator first. The Go utility can then request a second confirmation.
-async function act(verb, m) {
-  const v = VERBS[verb];
-  const who = label(m);
-  let opts = { reboot: !!v.reboots };
-  if (v.pickDisk) {
-    const go = await askActionChoices(verb, m);
-    if (!go) return null;
-    opts = go;
-  } else if (v.confirm || v.box || v.reboots) {
-    const parts = [];
-    if (v.text) parts.push(h('p', {}, v.text));
-    if (verb === 'clear-hold') parts.push(pendingWipe(m));
-    parts.push(machineIdentity(m));
-    const go = await ask({ title: `${v.title} ${who}?`, parts, ok: v.ok, danger: v.danger, reboot: v.box && m.EC2_STATE === 'running' ? true : undefined });
-    if (!go) return null;
-    if (v.box) ({ reboot: opts.reboot } = go);
-  }
-  return send(verb, m, opts, false);
 }
 
 function actionFailure(e) {
@@ -622,42 +390,97 @@ function actionFailure(e) {
   return parts;
 }
 
-// After navigation report the outcome, but never ask for a retry on another page.
-async function reportLateFailure(title, id, e) {
-  const parts = [code(id), ...actionFailure(e)];
-  if (e.needYes) parts.push(h('p', {}, 'Another confirmation was required. No changes were made.'));
-  await ask({ title, parts });
-  if (listOpen && !e.needYes) route();
-  return null;
+// Nothing is selected when the dialog opens, also when only one disk is possible.
+async function askTarget(m, action, definitions) {
+  const choices = m[action === 'install' ? 'INSTALL_CHOICES' : 'BOOT_CHOICES'];
+  const disks = choices.map(c => h('input', { type: 'radio', name: 'disk', value: c.disk, disabled: !!c.refusal }));
+  const picked = () => disks.find(d => d.checked)?.value;
+  const os = action === 'install' && h('select', { id: 'install-definition' },
+    h('option', { value: '' }, 'Choose…'),
+    definitions.map(d => h('option', { value: d.name }, d.name + (d.os === d.name ? '' : ' · ' + d.os))));
+  const hold = action === 'boot' && h('label', { class: 'box', id: 'boot-hold', hidden: true },
+    h('input', { type: 'checkbox', checked: true, disabled: true }), 'Hold. The machine stays in the memory OS until you boot an installed OS.');
+  const parts = [machineIdentity(m),
+    h('fieldset', { class: 'radio', onchange: () => { if (hold) hold.hidden = picked() !== '0'; } },
+      h('legend', {}, action === 'install' ? 'Erase and install' : 'Boot'),
+      choices.map((c, i) => h('label', {}, disks[i],
+        h('span', {}, diskLabel(c.disk), ' · ', diskOS(m, c.disk), m.ACTIVE === 'disk' + c.disk && ' · Active',
+          (c.refusal || c.warning) && h('span', { class: 'sub' }, c.refusal || c.warning))))),
+    hold, os && h('label', { class: 'field' }, 'Operating system', os)];
+  const go = await ask({ title: (action === 'install' ? 'Install on ' : 'Boot ') + label(m), parts,
+    ok: 'Continue', ready: () => !!picked() && (!os || !!os.value) });
+  return go ? { disk: picked(), ...(os && { definition: os.value }) } : null;
 }
 
-async function send(verb, m, opts, yes, confirmation) {
-  if (!canSubmit()) return null;
-  const who = label(m);
-  const mine = generation;
-  const v = VERBS[verb];
-  const reboot = !!opts.reboot;
-  const body = { ids: [m.INSTANCE_ID], yes: !!yes, confirmation };
-  if (TAKES_REBOOT.has(verb)) body.reboot = reboot;
-  if (opts.disk != null && opts.disk !== '') body.disk = String(opts.disk);
-  if (opts.boot) body.boot = String(opts.boot);
-  try {
-    const r = await api('POST', 'instances/' + verb, body);
-    toast(r.output);
-    // The operator may have opened a different part of the same fleet mid-write.
-    if (mine !== generation && listOpen) route();
-    return { done: true, reboot, beforeReboot: r.status_before_reboot };
-  } catch (e) {
-    if (!(e instanceof ApiError)) throw e;
-    if (mine !== generation) return reportLateFailure(`${v.title} ${who}`, m.INSTANCE_ID, e);
-    if (e.status === 409 && e.needYes && !yes) {
-      const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: actionOkLabel(verb, opts), danger: actionDanger(verb, opts) });
-      return go ? send(verb, m, opts, true, e.confirmation) : null;
-    }
-    await ask({ title: `${v.title} ${who}`, parts: actionFailure(e) });
-    if (listOpen && e.output) route();
-    return { done: false, reboot: false };
+// What the operator agrees to. Every fact comes from the preview of Go, never from the page behind the dialog, because the
+// machine or the definition can have changed since the page read them. The confirmation holds only for these facts.
+function askConfirm(answer) {
+  const p = answer.preview;
+  const n = p.disk;
+  const m = { INSTANCE_ID: p.instance_id, NAME: p.name };
+  const change = to => h('p', { class: 'change' }, diskLabel(n), ' ', imageOnDisk(p.installed, n), to && [' → ', h('strong', {}, to)]);
+  if (p.replacement) {
+    const os = osText(p.replacement);
+    return ask({ title: `Erase disk ${n} on ${label(m)}?`, danger: true, ok: `Erase disk ${n}, install ${os} and reboot`,
+      parts: [machineIdentity(m), change(os),
+        note('bad', 'warn', p.active && h('p', {}, h('strong', {}, `Disk ${n} is the running OS.`)),
+          h('p', {}, `All data on disk ${n} will be permanently erased.`),
+          h('p', {}, `After installation the machine will boot disk ${n}.`),
+          h('p', {}, 'You cannot cancel after confirmation.')),
+        sentences(answer)] });
   }
+  return ask({ title: `Boot ${label(m)} from disk ${n}?`, ok: n ? `Reboot into disk ${n}` : 'Hold and reboot into the memory OS',
+    parts: [machineIdentity(m), change(), p.warning && note('bad', 'warn', h('span', { class: 'lines' }, sentence(p.warning))), sentences(answer)] });
+}
+
+async function readDefinitions() {
+  const names = await api('GET', 'definitions');
+  return Promise.all(names.map(async name => {
+    const doc = await api('GET', 'definitions/' + name);
+    // An image that the definition inherits can differ on this machine.
+    const own = doc.STAGE2_IMAGE_FROM === definitionPrefix(name) + 'definition.env';
+    return { name, os: own ? osText(doc.STAGE2_IMAGE) : name };
+  }));
+}
+
+function startAction(page, action) {
+  return exclusive(async () => {
+    const mine = generation;
+    const m = page.machine;
+    const title = (action === 'install' ? 'Install on ' : 'Boot ') + label(m);
+    const path = 'machines/' + m.INSTANCE_ID + '/' + action;
+    const definitions = action === 'install' ? await readDefinitions() : [];
+    if (mine !== generation) return;
+    const target = await askTarget(m, action, definitions);
+    if (!target || !canSubmit()) return;
+    // The first request writes nothing. Go always answers it with the preview and its confirmation.
+    const preview = await api('POST', path, target).catch(e => e);
+    if (!(preview instanceof ApiError)) throw preview;
+    if (mine !== generation) return;
+    if (!preview.needYes) {
+      await ask({ title, parts: actionFailure(preview) });
+      return readMachine(page);
+    }
+    if (!await askConfirm(preview) || !canSubmit()) return;
+    try {
+      toast((await api('POST', path, { ...target, yes: true, confirmation: preview.confirmation })).output);
+      page.problem = null;
+    } catch (e) {
+      if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+      if (mine !== generation) {
+        await ask({ title, parts: [code(m.INSTANCE_ID), ...actionFailure(e)] });
+        if (listOpen) route();
+        return;
+      }
+      // The request can be in S3 already, so the page keeps the answer next to what S3 says.
+      const failure = e instanceof ApiError ? e : new Error('The answer was lost. The request may be in S3. ' + e.message);
+      page.problem = e.status < 500 ? null : failure;
+      await Promise.all([readMachine(page), ask({ title, parts: actionFailure(failure) })]);
+      return;
+    }
+    if (mine === generation) await readMachine(page);
+    else if (listOpen) route();
+  });
 }
 
 // confirmThen asks, then runs the call. An error shows its sentences, and the dialog has no button that goes on.
@@ -683,8 +506,18 @@ let firstFleetRead;
 
 // Teams can be opened before the initial machine list has arrived.
 function readFleet() {
-  if (fleet) return api('GET', 'instances');
-  return firstFleetRead ??= api('GET', 'instances').finally(() => { firstFleetRead = null; });
+  if (fleet) return fetchFleet();
+  return firstFleetRead ??= fetchFleet().finally(() => { firstFleetRead = null; });
+}
+
+// The machines are shown also when the teams cannot be read. Then nobody can change the teams.
+async function fetchFleet() {
+  const catalog = ['teams', 'applications', 'roles'].map(path => api('GET', path));
+  const [rows, parents] = await Promise.all([api('GET', 'instances'), Promise.all(catalog).catch(e => {
+    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+    return e;
+  })]);
+  return { rows, parents };
 }
 
 // Only a missing scope means the whole fleet. A broken link must never select it.
@@ -693,21 +526,22 @@ const scopeHref = scope => '#/machines?' + new URLSearchParams({ scope });
 
 // The list and the menu share one read. Each path owns its machines and its
 // immediate children, so siblings with similar names never share a selection.
-function setFleet(rows) {
-  const scopes = new Map([['teams', { rows: [], children: [] }]]);
-  for (const m of rows) {
-    let parent;
-    for (const path of machineScopes(m)) {
-      if (!scopes.has(path)) {
-        scopes.set(path, { rows: [], children: [] });
-        parent.children.push(path);
-      }
-      parent = scopes.get(path);
-      parent.rows.push(m);
+function setFleet({ rows, parents }) {
+  const scopes = new Map();
+  const place = path => {
+    if (!scopes.has(path)) {
+      scopes.set(path, { rows: [], children: [] });
+      if (path !== 'teams') place(path.slice(0, path.lastIndexOf('/'))).children.push(path);
     }
-  }
+    return scopes.get(path);
+  };
+  place('teams');
+  const problem = parents instanceof Error ? parents : null;
+  // An empty team or application is in the menu too.
+  if (!problem) for (const r of parents.flat()) place('teams/' + (r.TEAM || r.APPLICATION || r.ROLE)).record = r;
+  for (const m of rows) for (const path of machineScopes(m)) place(path).rows.push(m);
   for (const node of scopes.values()) node.children.sort();
-  fleet = { rows, scopes };
+  fleet = { rows, scopes, problem };
   setCount('machines', rows.length);
 }
 
@@ -785,6 +619,81 @@ function sectionMenu(items) {
     e.currentTarget.setAttribute('aria-current', 'true');
   } }, text));
   return h('nav', { class: 'menu2', 'aria-label': 'Sections of this page' }, h('ul', {}, links.map(a => h('li', {}, a))));
+}
+
+/* ---------- Teams, applications and roles. The page of the parent adds one child at a time. ---------- */
+const KINDS = ['team', 'application', 'role'];
+
+// writeParent sends one change and goes to the page that shows its result.
+async function writeParent(path, body, scope) {
+  try {
+    toast((await api('POST', path, body)).output);
+  } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    await ask({ title: 'Not done', parts: sentences(e) });
+    return;
+  }
+  setFleet(await readFleet());
+  if (location.hash === scopeHref(scope)) await route();
+  else location.hash = scopeHref(scope);
+}
+
+async function definitionSelect(current) {
+  const names = await api('GET', 'definitions');
+  return h('select', {}, h('option', { value: '' }, 'Choose…'), names.map(n => h('option', { value: n, selected: n === current }, n)));
+}
+
+// Without name this adds a child to parent. With name it finishes a role that an interrupted write left incomplete.
+async function addChild(parent, kind, name = '') {
+  const input = h('input', { autocomplete: 'off', pattern: '[a-z0-9][a-z0-9._\\-]*', required: true, value: name, readOnly: !!name });
+  const definition = kind === 'role' && await definitionSelect();
+  const go = await ask({ title: `Add ${kind}${parent && ' to ' + parent}`, ok: `Create the ${kind}`,
+    ready: () => input.validity.valid && (!definition || !!definition.value),
+    parts: [h('label', { class: 'field' }, 'Name', input, h('span', { class: 'sub' }, 'Lowercase letters, digits, dot, dash and underscore.')),
+      definition && h('label', { class: 'field' }, 'Shared definition', definition),
+      definition && h('p', { class: 'soft' }, 'Machines with this role get this definition at an install, unless the operator chooses another one.')] });
+  if (!go) return;
+  const path = (parent && parent + '/') + input.value;
+  await writeParent(kind + 's/create', { [kind]: path, ...(definition && { definition: definition.value }) }, 'teams/' + path);
+}
+
+async function changeRole(role, current) {
+  const definition = await definitionSelect(current);
+  const go = await ask({ title: 'Default definition of ' + role, ok: 'Review the change',
+    ready: () => !!definition.value && definition.value !== current,
+    parts: h('label', { class: 'field' }, 'Shared definition', definition) });
+  if (!go || !await confirmChange({ role, keys: { DEFINITION: definition.value } })) return;
+  await writeParent('roles/set', { role, definition: definition.value }, 'teams/' + role);
+}
+
+// teamAdmin is the part of a team, application or role page that changes the teams.
+function teamAdmin(scope) {
+  if (fleet.problem) return note('bad', 'error', 'The teams cannot be read, so nobody can change them here.', sentences(fleet.problem));
+  const node = fleet.scopes.get(scope);
+  if (!node) return null;
+  const path = scope.slice('teams/'.length);
+  const depth = path ? path.split('/').length : 0;
+  const [kind, child] = [KINDS[depth - 1], KINDS[depth]];
+  const r = node.record || {};
+  const button = (text, run, cls = '') => actionButton({ class: 'btn sm ' + cls, onclick: () => exclusive(run) }, text);
+  const remove = () => confirmThen(`Delete ${kind} ${path}?`,
+    [h('p', {}, kind === 'role' ? 'This deletes the role ID and its settings.' : `This deletes the empty ${kind}.`)], `Delete ${kind}`,
+    () => writeParent(kind + 's/delete', { [kind]: path, yes: true }, scope.slice(0, scope.lastIndexOf('/'))));
+  const parent = kind === 'team' || kind === 'application';
+  const unfinished = r.PROBLEM?.startsWith('incomplete role');
+  return h('section', { id: 'team-admin', class: 'admin', 'aria-label': kind ? `${kind} ${path}` : 'Teams' },
+    kind === 'role' && h('p', {}, 'Default definition ', r.DEFINITION ? link('#/definitions/' + r.DEFINITION, r.DEFINITION) : faint('none'),
+      ' · Role ID ', code(r.ROLE_ID || 'none')),
+    parent && r.EXISTS && h('p', {}, 'Created ', age(r.CREATED_AT) || faint('at an unknown time')),
+    parent && !r.EXISTS && note('warn', 'warn', `Roles use this path, but the ${kind} was never created. Create it before you add to it.`),
+    r.PROBLEM && note('bad', 'error', h('span', { class: 'lines' }, r.PROBLEM)),
+    h('div', { class: 'btns' },
+      parent && !r.EXISTS && button(`Create ${kind} ${path.split('/').at(-1)}`, () => writeParent(kind + 's/create', { [kind]: path }, scope), 'pri'),
+      child && (!parent || r.EXISTS) && button('Add ' + child, () => addChild(path, child), 'pri'),
+      kind === 'role' && !unfinished && button('Change the default definition', () => changeRole(path, r.DEFINITION)),
+      kind === 'role' && !unfinished && link('#/standby', 'Assign a machine', 'btn sm'),
+      unfinished && button('Finish creating the role', () => addChild(path.slice(0, path.lastIndexOf('/')), 'role', path.split('/').at(-1)), 'pri'),
+      kind && (kind === 'role' || r.EXISTS) && button('Delete ' + kind, remove, 'bad')));
 }
 
 /* ---------- Machines ---------- */
@@ -890,10 +799,11 @@ async function machinesPage(params, reuse) {
   const rows = scope === null ? fleet.rows : fleet.scopes.get(scope)?.rows || [];
   const crumbs = machineCrumbs(params);
   const title = scope === null ? 'Machines' : crumbs.at(-1)[0] + ' · Machines';
+  const admin = scope !== null && teamAdmin(scope);
   if (!rows.length) {
     const message = scope === null ? 'No machines' : scope === 'teams' ? 'No machines are assigned to a team.'
       : ['No machines are assigned to this path. ', link(scopeHref('teams'), 'Choose another team')];
-    const node = h('div', { class: 'machines' }, h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines')), h('p', { class: 'none' }, message));
+    const node = h('div', { class: 'machines' }, h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines')), admin, h('p', { class: 'none' }, message));
     return { title, crumbs, node };
   }
   const view = {
@@ -909,7 +819,7 @@ async function machinesPage(params, reuse) {
   const results = h('div');
   const table = h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines'),
     h('thead', {}, h('tr', {},
-      ['Machine', 'State', 'Disks · select for details', 'Hold / install'].map(t => h('th', { scope: 'col' }, t)), h('td'),
+      ['Machine', 'State', 'Disks', 'Hold / install'].map(t => h('th', { scope: 'col' }, t)), h('td'),
       h('th', { class: 'sr', scope: 'col' }, 'Problems'))), tbody);
   const layouts = h('div', { class: 'layouts', role: 'group', 'aria-label': 'Machines view' });
   for (const [value, title] of [['list', 'List'], ['map', 'S3 map']]) {
@@ -985,297 +895,16 @@ async function machinesPage(params, reuse) {
   }
   const node = h('div', { class: 'machines' },
     h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines'), layouts),
-    chips, tools, results);
+    admin, chips, tools, results);
   return { title, crumbs, node, after: () => draw() };
 }
 
-/* ---------- workflows on one machine. Advice and watch read S3 through the API; actions reboot once then watch. ---------- */
-let wfWatching = null;
-
-const WORKFLOW_BOOT_OPTS = [
-  { value: '', text: 'Boot the newly installed OS' },
-  { value: '1', text: 'Boot disk 1 after install' },
-  { value: '2', text: 'Boot disk 2 after install' },
-];
-
-function stopWorkflowWatch() {
-  if (wfWatching) clearTimeout(wfWatching.timer);
-  wfWatching = null;
-}
-
-function wfWatchAlive(w) {
-  return wfWatching === w && generation === w.gen;
-}
-
-function supersedeMachineWatches() {
-  stopWorkflowWatch();
-  stopWatch();
-}
-
-function setWorkflowWatchNote(kind, ...kids) {
-  const el = $('#workflow-watch-note');
-  if (!el) return;
-  el.replaceChildren(note(kind, kind === 'bad' ? 'error' : kind === 'ok' ? 'check' : kind === 'warn' ? 'warn' : 'info', ...kids));
-}
-
-function workflowExplain(verb, opts) {
-  const kids = [];
-  if (verb === 'setup') kids.push(h('p', {}, 'The memory OS wipes every attached OS disk and installs stage 1 and stage 2 on each. What is on those disks is lost. It boots disk 1 when the install finishes.'));
-  else if (verb === 'deploy') kids.push(h('p', {}, `The memory OS wipes disk ${opts.disk} and installs stage 1 and stage 2 there. What is on disk ${opts.disk} is lost.`));
-  else if (verb === 'boot') {
-    if (opts.disk === '0') kids.push(h('p', {}, 'Boot the memory OS and install nothing. Any hold and any queued install on either disk are removed first.'));
-    else kids.push(h('p', {}, `Boot disk ${opts.disk} and install nothing. Any hold and any queued install on either disk are removed first.`));
-  } else if (verb === 'repair') kids.push(h('p', {}, 'Write hold and reboot once. Neither OS disk is wiped.'));
-  else if (verb === 'resume') kids.push(h('p', {}, 'Remove hold when it is set and do what the other files in S3 say.'));
-  if (opts.definition) {
-    kids.push(replaceNote());
-    kids.push(h('p', { class: 'soft' }, `Each disk it installs gets definition ${opts.definition} and nothing else in its own definition file.`));
-  }
-  if (verb === 'deploy' && opts.boot) kids.push(h('p', {}, `After the install it boots disk ${opts.boot}.`));
-  return kids;
-}
-
-function workflowOkLabel(verb, opts) {
-  if (verb === 'setup') return 'Set up and reboot';
-  if (verb === 'deploy') {
-    let s = 'Wipe disk ' + opts.disk + ' and deploy';
-    if (opts.boot) s += ', then boot disk ' + opts.boot;
-    return s + ' and reboot';
-  }
-  if (verb === 'boot') return (opts.disk === '0' ? 'Boot the memory OS' : 'Boot disk ' + opts.disk) + ' and reboot';
-  if (verb === 'repair') return 'Repair and reboot';
-  if (verb === 'resume') return 'Resume and reboot';
-  return verb;
-}
-
-function readWorkflowFields(verb, disk2Available) {
-  const opts = {};
-  if (verb === 'deploy' || verb === 'boot') {
-    const disk = $('#workflow-disk')?.value ?? '';
-    if (verb === 'deploy' && disk !== '1' && disk !== '2') return { err: 'Choose disk 1 or disk 2 first.' };
-    if (verb === 'boot' && !disk) return { err: 'Choose a boot target first.' };
-    if (disk === '2' && !disk2Available) return { err: 'Disk 2 is not attached on this machine.' };
-    opts.disk = disk;
-  }
-  if (verb === 'setup' || verb === 'deploy') {
-    const definition = $('#workflow-definition')?.value ?? '';
-    if (definition) opts.definition = definition;
-  }
-  if (verb === 'deploy') {
-    const boot = $('#workflow-boot')?.value ?? '';
-    if (boot) opts.boot = boot;
-  }
-  return { opts };
-}
-
-async function sendWorkflow(verb, id, opts, yes, who, mine, confirmation) {
-  if (!canSubmit()) return null;
-  try {
-    const r = await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes, confirmation });
-    toast(r.output);
-    if (mine !== generation && listOpen) route();
-    return r;
-  } catch (e) {
-    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
-    const error = e instanceof UnreadableResponse ? new Error('Workflow outcome unknown. ' + e.message) : e;
-    if (mine !== generation) return reportLateFailure(`Workflow ${verb} ${who}`, id, error);
-    if (e.status === 409 && e.needYes && !yes) {
-      const go = await ask({ title: `Workflow ${verb} ${who}?`, parts: sentences(e), ok: workflowOkLabel(verb, opts), danger: verb !== 'repair' && verb !== 'resume' });
-      return go ? sendWorkflow(verb, id, opts, true, who, mine, e.confirmation) : null;
-    }
-    return { error };
-  }
-}
-
-function paintWorkflowWatch(data, fresh, following = false) {
-  if (data.code === 0 && fresh && (fresh.DISK1_INSTALL || fresh.DISK2_INSTALL)) {
-    setWorkflowWatchNote('warn', holdActive(fresh) ? 'The memory OS reported a hold. An install is still pending.' : 'An install is still pending.');
-    return;
-  }
-  const [kind, message] = [
-    ['ok', 'Watch goal matched.'],
-    ['bad', 'Workflow failed.'],
-    ['warn', 'Could not read the machine for workflow watch.'],
-    ['info', following ? 'Not finished yet. Checking the workflow every 3 seconds. Refresh for a newer machine snapshot.' : 'Not finished yet. Checked once.'],
-  ][data.code];
-  setWorkflowWatchNote(kind, h('strong', {}, message), data.output && h('span', { class: 'lines' }, data.output));
-}
-
-function startWorkflowWatch(page, id) {
-  supersedeMachineWatches();
-  const w = { id, gen: generation };
-  wfWatching = w;
-  setWorkflowWatchNote('info', 'Following the workflow. One read every 3 seconds until it is done, failed, or cannot be read.');
-  const tick = async () => {
-    if (!wfWatchAlive(w)) return;
-    let data;
-    try {
-      data = await api('GET', 'workflows/' + id + '/watch');
-    } catch (e) {
-      if (!wfWatchAlive(w)) return;
-      machineReadFailed(page, e, 'Workflow watch stopped. Could not read progress. ');
-      return;
-    }
-    if (!wfWatchAlive(w)) return;
-    if (data.code === 2) {
-      machineReadFailed(page, new Error(data.output), 'Workflow watch stopped. Could not read progress. ');
-      return;
-    }
-    if (data.code === 0 || data.code === 1) {
-      let fresh;
-      try {
-        fresh = await refreshMachinePage(page, id, { still: () => wfWatchAlive(w) });
-      } catch (e) {
-        if (!wfWatchAlive(w)) return;
-        machineReadFailed(page, e);
-        if (data.code !== 0) paintWorkflowWatch(data);
-        return;
-      }
-      if (!wfWatchAlive(w)) return;
-      paintWorkflowWatch(data, fresh);
-      stopWorkflowWatch();
-      return;
-    }
-    paintWorkflowWatch(data, null, true);
-    w.timer = setTimeout(tick, 3000);
-  };
-  tick();
-}
-
-async function runWorkflow(page, m, verb) {
-  return exclusive(async () => {
-    const fields = readWorkflowFields(verb, disk2PhysicallyAttached(m));
-    if (fields.err) {
-      toast(fields.err);
-      return;
-    }
-    const opts = fields.opts;
-    const who = label(m);
-    const id = m.INSTANCE_ID;
-    const running = m.EC2_STATE === 'running';
-    const parts = [...workflowExplain(verb, opts), machineIdentity(m)];
-    if (verb === 'resume') parts.push(pendingWipe(m));
-    if (running) parts.push(h('p', {}, 'EC2 reboots ', code(id), ' once. Nothing else reboots it from here.'));
-    const go = await ask({
-      title: `${verb === 'boot' ? 'Boot now' : verb[0].toUpperCase() + verb.slice(1)} ${who}?`,
-      parts,
-      ok: running ? workflowOkLabel(verb, opts) : workflowOkLabel(verb, opts).replace(' and reboot', ''),
-      danger: verb === 'setup' || verb === 'deploy' || (verb === 'boot' && opts.disk !== '0'),
-    });
-    if (!go) return;
-    const mine = generation;
-    const r = await sendWorkflow(verb, id, opts, false, who, mine);
-    if (!r || mine !== generation) return;
-    if (r.error) {
-      // Reread S3 even if EC2 refused the reboot. A running workflow watch
-      // already follows the request in S3, including after a rejected action.
-      stopWatch();
-      if (!wfWatching) page.watchNote.replaceChildren();
-      const e = r.error;
-      page.output.replaceChildren(h('pre', { class: 'lines' }, [e.message, e.output].filter(Boolean).join('\n')));
-      await Promise.all([readAgain(page), ask({ title: `Workflow ${verb} ${who}`, parts: actionFailure(e) })]);
-      return;
-    }
-    supersedeMachineWatches();
-    page.watchNote.replaceChildren();
-    page.output.replaceChildren();
-    delete page.beforeReboot;
-    paintMachine(page, m, 'workflow');
-    try {
-      await refreshMachinePage(page, id, { watchState: 'workflow' });
-    } catch (e) {
-      if (mine !== generation) return;
-      machineReadFailed(page, e, 'The workflow was sent, but reading the machine again failed. ');
-      return;
-    }
-    if (mine === generation) startWorkflowWatch(page, id);
-  });
-}
-
-async function runWorkflowAdvice(page, m) {
-  return exclusive(async () => {
-    // A changed report or request retires the displayed and pending advice together.
-    const advice = page.advice ??= h('pre', { class: 'lines' });
-    try {
-      const r = await api('GET', 'workflows/' + m.INSTANCE_ID);
-      advice.textContent = r.output;
-    } catch (e) {
-      if (!(e instanceof ApiError)) throw e;
-      advice.textContent = [e.message, e.output].filter(Boolean).join('\n');
-    }
-    if (page.advice === advice) page.output.replaceChildren(advice);
-  });
-}
-
-async function runWorkflowWatchManual(page, m) {
-  return exclusive(async () => {
-    const mine = generation;
-    let data;
-    try {
-      data = await api('GET', 'workflows/' + m.INSTANCE_ID + '/watch');
-    } catch (e) {
-      if (mine !== generation) return;
-      setWorkflowWatchNote('warn', h('span', { class: 'lines' }, 'Reading workflow watch failed: ' + e.message + '\n', e.output || ''));
-      return;
-    }
-    if (mine !== generation) return;
-    let fresh;
-    if (data.code === 0) {
-      try {
-        fresh = await refreshMachinePage(page, m.INSTANCE_ID, { watchState: watching?.state });
-      } catch (e) {
-        if (mine === generation) machineReadFailed(page, e);
-        return;
-      }
-    }
-    if (mine === generation) paintWorkflowWatch(data, fresh);
-  });
-}
-
-function workflowSection(m, definitions, page, diskOpts) {
-  const wf = (verb, text, cls = '') => allowed(m, verb === 'boot' ? 'workflow-boot' : verb) &&
-    actionButton({ id: 'wf-' + verb, class: 'btn sm ' + cls, disabled: !running, onclick: () => runWorkflow(page, m, verb) }, text);
-  const running = m.EC2_STATE === 'running';
-  const diskSel = h('select', { id: 'workflow-disk', 'aria-label': 'Workflow disk' }, diskOpts.map(o => h('option', { value: o.value }, o.text)));
-  const defSel = h('select', { id: 'workflow-definition', 'aria-label': 'Workflow definition' },
-    h('option', { value: '' }, 'Use each disk lookup'), definitions.map(n => h('option', { value: n }, n)));
-  const bootOpts = WORKFLOW_BOOT_OPTS.filter(o => o.value !== '2' || disk2PhysicallyAttached(m));
-  const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, bootOpts.map(o => h('option', { value: o.value }, o.text)));
-  return h('section', { id: 's-workflows' },
-    h('div', { class: 'btns' }, h('h2', {}, 'Inspect and recover'),
-      actionButton({ id: 'wf-advice', class: 'btn sm', onclick: () => runWorkflowAdvice(page, m) }, 'Advice'),
-      link('#/check', 'Check', 'btn sm'),
-      actionButton({ id: 'wf-watch', class: 'btn sm', disabled: page.following || page.beforeReboot != null, onclick: () => runWorkflowWatchManual(page, m) }, 'Watch'),
-      wf('repair', 'Repair'), wf('resume', 'Resume')),
-    page.output,
-    allowed(m, 'setup') && h('details', { id: 's-deploy', class: 'fold' },
-      h('summary', {}, 'Workflows', faint('Setup, deploy or boot now')),
-      h('p', { class: 'soft' }, 'Setup wipes every attached OS disk. Deploy and Boot now use the selected disk. The definition applies to Setup and Deploy. EC2 reboots once, then the UI follows the workflow.'),
-      h('div', { class: 'stack' },
-        h('label', { class: 'field' }, h('span', {}, 'Disk'), diskSel),
-        h('label', { class: 'field' }, h('span', {}, 'Definition'), defSel),
-        h('label', { class: 'field' }, h('span', {}, 'After deploy'), bootSel)),
-      h('div', { class: 'btns' }, wf('setup', 'Setup', 'bad'), wf('deploy', 'Deploy', 'bad'), wf('boot', 'Boot now'))));
-}
-
 /* ---------- Machine ---------- */
-let watching = null;
-const moving = m => stateOf(m).group === 'moving';
+let following = null;
 function statusLogLines(m) {
   const log = m.STATUS_LOG;
   if (!log) return [];
   return Array.isArray(log) ? log.map(String) : [];
-}
-
-function statusWatchKey(m) {
-  return [m.STATUS, m.STATUS_SINCE, m.STATUS_COMMIT, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT, m.HOLD, m.HOLD_SINCE,
-    m.DISK1_INSTALL, m.DISK1_INSTALL_SINCE, m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, m.NEXTBOOT].join('\n');
-}
-
-function pendingWipe(m) {
-  const disks = [1, 2].filter(n => m['DISK' + n + '_INSTALL']);
-  if (!disks.length) return null;
-  return note('warn', 'warn', 'Continuing the install wipes ', disksWiped(disks.join(',')), '. Cancelling cannot restore erased data.');
 }
 
 function nextBootFacts(m) {
@@ -1293,71 +922,90 @@ function nextBootFacts(m) {
 function forgetMachine(m) {
   return exclusive(async () => {
     const mine = generation;
-    const r = await act('forget', m);
-    if (r?.done && mine === generation) route();
+    await confirmThen(`Forget ${label(m)}?`,
+      [h('p', {}, 'This deletes the folder of the machine in S3. It does not terminate the instance in EC2.'), machineIdentity(m)],
+      'Delete the folder', async () => {
+        toast((await api('POST', 'instances/forget', { ids: [m.INSTANCE_ID] })).output);
+        if (mine === generation || listOpen) route();
+      });
   });
 }
 
-function stopWatch() {
-  if (watching) {
-    clearTimeout(watching.timer);
-    clearTimeout(watching.deadline);
-  }
-  watching = null;
+function stopFollowing() {
+  clearTimeout(following);
+  following = null;
 }
 
-// After a reboot, changes to request markers alone cannot prove a fresh boot.
-function startWatch(page, m) {
-  stopWatch();
-  const hasReport = () => page.beforeReboot == null || (m.STATUS && Date.parse(m.STATUS_SINCE) > (Date.parse(page.beforeReboot) || 0));
-  const w = { key: statusWatchKey(m), same: 0, state: hasReport() ? 'reading' : 'reboot' };
-  watching = w;
-  const tick = async () => {
-    if (w.reading) return;
-    clearTimeout(w.timer);
-    w.reading = true;
-    let fresh;
-    try {
-      fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
-    } catch (e) {
-      if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
-      if (watching !== w) return;
-      machineReadFailed(page, e);
-      return;
-    }
-    if (watching !== w) return;
-    w.reading = false;
-    m = fresh;
-    read();
-    const key = statusWatchKey(m);
-    const updated = hasReport();
-    if (updated) w.state = 'reading';
-    w.same = updated && key === w.key ? w.same + 1 : 0;
-    w.key = key;
-    if (!moving(m) && w.same >= 2) {
-      delete page.beforeReboot;
-      stopWatch();
-    } else w.timer = setTimeout(tick, 3000);
-    paintMachine(page, m, watching ? w.state : null);
-  };
-  w.tick = tick;
-  w.timer = setTimeout(tick, 3000);
-  w.deadline = setTimeout(() => {
-    stopWatch();
-    paintMachine(page, page.machine, 'gave up');
-  }, 5 * 60 * 1000);
-  return w;
+// The page reads the machine again by itself, so there is no button for it. Go says when the last request is complete.
+function follow(page) {
+  stopFollowing();
+  following = setTimeout(() => readMachine(page), stale || page.machine.PROGRESS === 'pending' ? 3000 : 30000);
+}
+
+// readMachine reads S3, EC2 and SSM and paints the page. When two reads overlap, only the later one counts.
+async function readMachine(page) {
+  stopFollowing();
+  const mine = generation;
+  const turn = page.turn = {};
+  let fresh;
+  try {
+    fresh = await api('GET', 'instances/' + page.machine.INSTANCE_ID);
+  } catch (e) {
+    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+    if (mine !== generation || page.turn !== turn) return;
+    machineReadFailed(page, e);
+    follow(page);
+    return;
+  }
+  if (mine !== generation || page.turn !== turn) return;
+  read();
+  stale = false;
+  paintMachine(page, fresh);
+  lockActions();
+  follow(page);
+  verifyMachine(page);
+}
+
+// verifyKey names one boot of one installation. It is empty when no installed OS is known to run.
+const verifyKey = m => (!m.PROGRESS && OS[m.ACTIVE] ? [m.ACTIVE, m.STATUS_SINCE, m[m.ACTIVE.toUpperCase() + '_INSTALLED_ID']].join(' ') : '');
+
+// The Go utility runs one read-only command in the OS over SSM. The page asks once for each boot, never on a timer.
+async function verifyMachine(page) {
+  const key = verifyKey(page.machine);
+  if (!key || page.verification?.key === key) return;
+  const disk = page.machine.ACTIVE;
+  const id = page.machine[disk.toUpperCase() + '_INSTALLED_ID'];
+  const mine = page.verification = { key };
+  paintMachine(page, page.machine);
+  try {
+    Object.assign(mine, await api('POST', 'machines/' + page.machine.INSTANCE_ID + '/verify', {}));
+  } catch (e) {
+    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+    Object.assign(mine, { VERIFICATION: 'unverified', REASON: e.message });
+  }
+  // The machine can boot another disk before Go asks it. That answer says nothing about the disk on the page.
+  if (mine.VERIFICATION !== 'unverified' && (mine.DISK !== disk || !id || mine.INSTALLED_ID !== id
+    || (mine.VERIFICATION === 'verified' && mine.RUNNING_ID !== id))) {
+    Object.assign(mine, { VERIFICATION: 'unverified', REASON: 'The answer is about another disk or installation than this page shows.' });
+  }
+  if (page.verification === mine && page.node.isConnected) paintMachine(page, page.machine);
+}
+
+function verificationNote(page) {
+  const v = page.verification;
+  if (!v || v.key !== verifyKey(page.machine)) return null;
+  const n = page.machine.ACTIVE.slice(-1);
+  if (!v.VERIFICATION) return note('info', 'clock', h('strong', {}, 'Verifying. '), 'The Go utility asks the running OS over SSM which installation it is.');
+  if (v.VERIFICATION === 'verified') {
+    return note('ok', 'check', h('strong', {}, 'Verified. '), `The running OS is the installation on disk ${n}: `, code(v.RUNNING_ID),
+      h('p', { class: 'soft' }, 'The health of the services on it needs its own check.'));
+  }
+  const mismatch = v.VERIFICATION === 'mismatch';
+  return note(mismatch ? 'bad' : 'warn', mismatch ? 'error' : 'warn', h('strong', {}, mismatch ? 'Mismatch. ' : 'Unverified. '),
+    h('span', { class: 'lines' }, v.REASON));
 }
 
 async function machinePage(id, params) {
-  stopWatch();
-  stopWorkflowWatch();
-  if (diskWrite?.id === id) {
-    // The writer reports any error. Read the actual settings after either outcome.
-    const mine = generation;
-    await Promise.allSettled([diskWrite.write]);
-    if (mine !== generation) return;
-  }
   const crumbs = machineCrumbs(params);
   let m;
   try {
@@ -1371,107 +1019,78 @@ async function machinePage(id, params) {
     if (!(e instanceof ApiError) || !e.message.startsWith('EC2 does not know')) throw e;
     return { title: id, crumbs: [...crumbs, [id]], node: h('div', {}, h('h1', {}, id), errorNote(e)) };
   }
-  const page = { node: h('div', { id: 'machine' }), watchNote: h('div', { id: 'workflow-watch-note' }),
-    output: h('div', { id: 'workflow-out' }) };
-  page.definitions = await api('GET', 'definitions');
-  page.forms = valuesForms(m, page.definitions, page);
+  const page = { node: h('div', { id: 'machine' }), machine: m };
   return { title: label(m), crumbs: [...crumbs, [label(m)]], node: page.node, after: () => {
-    paintMachine(page, m, moving(m) && !wfWatching ? startWatch(page, m).state : null);
+    paintMachine(page, m);
+    follow(page);
+    verifyMachine(page);
   } };
 }
 
-async function refreshMachinePage(page, id, { still, watchState }) {
-  const mine = generation;
-  const fresh = await api('GET', 'instances/' + id);
-  if (mine !== generation || (still && !still())) return;
-  read();
-  stale = false;
-  paintMachine(page, fresh, watchState);
-  return fresh;
-}
-
-function machineReadFailed(page, e, message = 'Reading the machine failed. ') {
-  supersedeMachineWatches();
+// An answer of an earlier read is no ground for a new action, so the buttons stay off until a read succeeds.
+function machineReadFailed(page, e) {
   stale = true;
   if (activeAction) activeAction.cancelled = true;
   if ($('#dlg[open] button[value=ok]')) $('#dlg').close('cancel');
-  page.watchNote.replaceChildren();
-  paintMachine(page, page.machine, 'failed');
+  paintMachine(page, page.machine);
   lockActions();
-  page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, message, e.message, '\nThis page is old. Automatic reads stopped.'),
-    h('button', { class: 'btn sm', type: 'button', onclick: event => {
-      event.currentTarget.disabled = true;
-      readAgain(page);
-    } }, 'Read it again')));
+  page.node.prepend(note('warn', 'warn', h('span', { class: 'lines' }, 'Reading the machine failed. ', e.message,
+    '\nThis page is old. The next read follows in 3 seconds.')));
 }
 
-async function readAgain(page, failureMessage) {
-  if (watching) return watching.tick();
-  const mine = generation;
-  const workflow = wfWatching;
-  try {
-    const fresh = await api('GET', 'instances/' + page.machine.INSTANCE_ID);
-    if (mine !== generation || workflow !== wfWatching) return;
-    read();
-    stale = false;
-    const follow = page.beforeReboot != null || moving(fresh);
-    paintMachine(page, fresh, workflow ? 'workflow' : follow ? startWatch(page, fresh).state : null);
-    lockActions();
-  } catch (e) {
-    if (mine === generation && workflow === wfWatching) machineReadFailed(page, e, failureMessage);
-  }
+// The progress of the last request, from S3 and SSM. It is the same after the page was closed and opened again.
+function progressNote(m) {
+  const known = m.PROGRESS_GOAL !== 'unknown';
+  const goal = m.PROGRESS_GOAL === 'disk0' ? 'the memory OS' : 'disk ' + (m.PROGRESS_GOAL || '').slice(-1);
+  const request = known ? 'The request to boot ' + goal : 'The last request';
+  const [kind, glyph, title, more] = {
+    pending: ['info', 'clock', known ? 'In progress, to boot ' + goal : 'In progress', 'It cannot be cancelled here. The page follows it by itself.'],
+    failed: ['bad', 'error', request + ' failed'],
+    timeout: ['warn', 'warn', request + ' took too long'],
+  }[m.PROGRESS] || [];
+  return kind && h('div', { id: 's-progress' }, note(kind, glyph, h('strong', {}, title + '. '), h('span', { class: 'lines' }, m.PROGRESS_REASON + '.'),
+    !known && h('p', {}, 'S3 no longer says which disk was requested. The boot destination is unknown.'),
+    more && h('p', { class: 'soft' }, more)));
 }
 
-// actThenWatch does an action on the machine and reads it again. An answer that comes after the operator has gone to
-// another page draws nothing there and starts no watch.
-function actThenWatch(page, verb, m) {
-  return exclusive(async () => {
-    if (verb === 'clear-hold' && !m.HOLD) return;
-    const mine = generation;
-    const r = await act(verb, m);
-    if (!r || mine !== generation) return;
-    if (r.done) {
-      supersedeMachineWatches();
-      page.watchNote.replaceChildren();
-      page.output.replaceChildren();
-      if (r.reboot) page.beforeReboot = r.beforeReboot || '';
-    }
-    await readAgain(page, r.done ? 'The action was done, but reading the machine again failed. ' : undefined);
-  });
+// The disks as they are. Nothing here can be changed, and a waiting request is a line of its own.
+function diskRows(m) {
+  const row = (n, facts) => {
+    const active = m.ACTIVE === 'disk' + n;
+    const image = n ? installedOn(m, n) : '';
+    const state = active ? 'Active' : !n ? '' : image === 'unknown' ? 'Unknown' : image ? 'Installed' : 'Empty';
+    return h('li', { id: 'disk-' + n, class: 'disk' + n + (active ? ' active' : '') },
+      h('span', { class: 'which' }, h('strong', {}, 'Disk ' + n), COLORS[n] && h('span', { class: 'sub' }, COLORS[n])),
+      h('div', { class: 'what' }, h('div', { class: 'os' }, n ? (image && image !== 'unknown' && imageOS(image)) || diskOS(m, n) : [icon('ram'), ' Memory OS']), facts),
+      h('span', { class: 'state' }, state));
+  };
+  const facts = n => {
+    const id = m[`DISK${n}_INSTALLED_ID`];
+    const image = installedOn(m, n);
+    const next = m[`DISK${n}_REQUESTED_STAGE2`];
+    return [
+      image && image !== 'unknown' && h('span', { class: 'sub mono' }, image),
+      id ? h('span', { class: 'sub' }, 'Installation ', code(id)) : image && image !== 'unknown' && h('span', { class: 'sub' }, 'No installation identity. This is what the memory OS last reported.'),
+      m[`DISK${n}_INSTALL`] && h('span', { class: 'request phase-install' }, 'Install requested', next && [' · ', osText(next)], ' ', age(m[`DISK${n}_INSTALL_SINCE`])),
+      n === 2 && !disk2PhysicallyAttached(m) && h('span', { class: 'sub' }, 'Not attached')];
+  };
+  return h('section', { id: 's-disks', 'aria-label': 'Disks' },
+    h('ul', {}, row(0), row(1, facts(1)), disk2OnPage(m) && row(2, facts(2))),
+    m.ACTIVE === 'unknown' && !m.PROGRESS && h('p', { class: 'soft' }, 'Nobody can tell which OS runs: ' + m.ACTIVE_UNKNOWN + '.'));
 }
 
-function paintMachine(page, m, watchState) {
-  // Follow the latest report until the operator chooses a stage. Keep the
-  // editor nodes and restore the other controls by their stable IDs.
+function paintMachine(page, m) {
+  // Follow the latest report until the operator chooses a stage. Restore the focus and the open sections by their IDs.
   const y = window.scrollY;
   const panels = new Map([...page.node.querySelectorAll('details')].map(d => [d.id, d.open]));
-  const choices = [...page.node.querySelectorAll('#s-workflows select')].map(s => [s.id, s.value]);
   const focused = $(':focus', page.node);
   const linkIndex = focused?.matches('a') && [...page.node.querySelectorAll('a')].indexOf(focused);
-  const selection = focused?.selectionStart != null && [focused.selectionStart, focused.selectionEnd, focused.selectionDirection];
-  // A finished watch describes one request and the evidence available at that read.
-  const previous = page.machine;
-  const changed = previous && statusWatchKey(previous) !== statusWatchKey(m);
-  if (changed || stale) {
-    page.advice?.remove();
-    delete page.advice;
-  }
-  if (previous && !wfWatching && (changed ||
-      previous.SSM !== m.SSM || previous.SSM_LAST_PING !== m.SSM_LAST_PING)) {
-    page.watchNote.replaceChildren();
-  }
   page.machine = m;
-  page.following = watchState === 'workflow';
   const id = m.INSTANCE_ID;
-  if (disk2SettingsActive(m) && !page.forms[1]) page.forms[1] = valuesForm(m, page.definitions, 2, page);
-  for (const sync of page.formSync) sync(m);
-  const button = (verb, text, cls = '') => allowed(m, verb) && actionButton({ id: 'machine-' + verb, class: 'btn ' + cls, onclick: () => actThenWatch(page, verb, m) }, text);
+  const button = (action, text, cls = '') => actionButton({ id: 'machine-' + action, class: 'btn ' + cls, disabled: m.PROGRESS === 'pending',
+    onclick: () => startAction(page, action) }, text);
   const running = m.EC2_STATE === 'running';
-  const banner = watchState === 'reboot' ? note('info', 'boot', h('strong', {}, 'Reboot requested. '), 'Waiting for a new boot report. Reading again every 3 seconds.')
-    : watchState === 'reading' ? note('info', 'clock', 'Reading again every 3 seconds until the report is stable or 5 minutes pass.')
-    : watchState === 'gave up' ? note('warn', 'warn', 'The UI stopped following after 5 minutes. Refresh to check for a newer report.') : null;
   const state = stateOf(m);
-  const holdAction = m.HOLD && allowed(m, 'clear-hold') ? 'clear-hold' : 'hold';
 
   const settingRow = (disk, key) => {
     const p = `DISK${disk}_`;
@@ -1495,28 +1114,16 @@ function paintMachine(page, m, watchState) {
     h('td', { 'data-l': 'Now' }, set ? [h('span', { class: 'tag' }, 'set'), ' ', age(since)] : faint('not set')),
     h('td', { class: 'wide full', 'data-l': 'What it does' }, about));
 
-  const defMeta = n => {
-    const def = m['DISK' + n + '_DEFINITION'];
-    return h('span', {}, diskLabel(n, 'disk'), ' ', def ? link('#/definitions/' + def, def) : faint('no definition'));
-  };
-
-  const waiting = running && ['reboot', 'workflow', 'gave up', 'failed'].includes(watchState);
-  const waitLabel = page.following ? 'Workflow in progress'
-    : watchState === 'reboot' ? 'Waiting for report' : 'Boot unconfirmed';
-  const phase = waiting ? h('span', { class: 'pill moving phase-boot' }, icon('boot'), waitLabel)
-    : state.glyph === 'warn' ? h('span', { class: 'pill needs' }, icon('warn'), 'Check the report')
+  const waiting = running && (stale || m.PROGRESS === 'pending' || m.PROGRESS === 'timeout');
+  const phase = running && m.PROGRESS === 'pending' ? h('span', { class: 'pill moving phase-boot' }, icon('boot'), 'In progress')
+    : m.PROGRESS || state.glyph === 'warn' ? h('span', { class: 'pill needs' }, icon('warn'), 'Check the report')
     : state.group !== 'up' && state.group !== 'off' && state.glyph !== 'ram' && pill(m);
   const top = [
     h('div', { class: 'head' }, h('div', {},
       h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), phase),
-      h('div', { class: 'meta' }, m.NAME && code(id), 'EC2 ' + (m.EC2_STATE || 'unknown'), ssm(m),
-        !stale && actionButton({ id: 'refresh', class: 'btn sm', onclick: () => exclusive(() => readAgain(page)) }, 'Refresh')),
-      h('div', { class: 'meta' }, bootSummary(m, { waitingForReport: waiting, forms: allowed(m, 'set') && page.forms, detail: true }),
-        defMeta(1), disk2SettingsActive(m) && defMeta(2))),
-      h('div', { class: 'btns' },
-        button(holdAction, holdAction === 'hold' ? 'Hold' : 'Clear hold'),
-        button('boot', 'Boot'), button('reboot', 'Reboot'), button('install', 'Install', 'bad'))),
-    nextBootFacts(m), banner, page.watchNote,
+      h('div', { class: 'meta' }, m.NAME && code(id), 'EC2 ' + (m.EC2_STATE || 'unknown'), ssm(m))),
+      !isGone(m) && h('div', { class: 'btns' }, button('install', 'Install', 'bad'), button('boot', 'Boot'))),
+    diskRows(m), nextBootFacts(m), progressNote(m), page.problem && errorNote(page.problem), verificationNote(page),
     m.ACTION_LIMIT && !errorsOf(m).includes(m.ACTION_LIMIT) && note('warn', 'info', actionLimit(m)),
     errorsOf(m).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
     warningsOf(m).map(w => note('warn', 'warn', h('span', { class: 'lines' }, w))),
@@ -1524,12 +1131,6 @@ function paintMachine(page, m, watchState) {
 
   const sections = [
     report(page, m, !waiting && state.group === 'up'),
-    !isGone(m) ? workflowSection(m, page.definitions || [], page, [
-      { value: '', text: 'Choose disk' },
-      { value: '0', text: 'Memory OS' },
-      { value: '1', text: 'Disk 1' },
-      ...(disk2PhysicallyAttached(m) ? [{ value: '2', text: 'Disk 2' }] : []),
-    ]) : null,
     h('details', { class: 'fold', id: 's-request' }, h('summary', {}, 'Request files and membership'),
       h('p', {}, code(`instances/${id}/`), ' Hold wins. Boot and install files must match one of the valid states.'),
       h('dl', { class: 'kv' },
@@ -1547,24 +1148,20 @@ function paintMachine(page, m, watchState) {
           m.NEXTBOOT ? requestRow(m.NEXTBOOT === 'disk2' ? 'disk2/nextboot' : 'disk1/nextboot', true, null,
             m.HOLD ? 'Hold blocks the install and the boot request.' : 'Boot this disk after every selected install finishes.') : null))),
     h('details', { class: 'fold', id: 's-values' }, h('summary', {}, 'Disk settings and sources'),
-      h('p', {}, 'For an assigned machine, disk settings and the definition the disk names override role settings. The role overrides its named definition. Common defaults come from ', code('default'), '.'),
-      h('h3', {}, diskLabel(1)), diskSettingsTable(1), allowed(m, 'set') && page.forms[0],
-      disk2SettingsActive(m) ? h('div', {}, h('h3', {}, diskLabel(2)), diskSettingsTable(2), allowed(m, 'set') && page.forms[1]) : null),
+      h('p', {}, 'For an assigned machine, disk settings and the definition the disk names override role settings. The role overrides its named definition. Common defaults come from ', code('default'), '. These settings apply at the next install and say nothing about the OS that is installed now. ',
+        code('ec2-install-boot instance set'), ' changes them.'),
+      h('h3', {}, diskLabel(1)), diskSettingsTable(1),
+      disk2SettingsActive(m) ? h('div', {}, h('h3', {}, diskLabel(2)), diskSettingsTable(2)) : null),
   ];
   page.node.replaceChildren(...[top, sections].flat(Infinity).filter(Boolean));
   for (const panel of page.node.querySelectorAll('details')) {
     if (panel.classList.contains('stage') && !page.choseStage) continue;
     if (panels.has(panel.id)) panel.open = panels.get(panel.id);
   }
-  for (const [id, value] of choices) {
-    const select = document.getElementById(id);
-    if (select && [...select.options].some(o => o.value === value)) select.value = value;
-  }
   if (focused) {
-    const field = focused.isConnected ? focused : focused.matches('summary') ? $('#' + focused.parentElement.id + ' > summary')
+    const field = focused.matches('summary') ? $('#' + focused.parentElement.id + ' > summary')
       : focused.matches('a') ? page.node.querySelectorAll('a')[linkIndex] : document.getElementById(focused.id);
     field?.focus({ preventScroll: true });
-    if (selection) field?.setSelectionRange(...selection);
   }
   window.scrollTo(0, y);
 }
@@ -1607,14 +1204,14 @@ function report(page, m, matched) {
       icon('boot'), ' Tried to start ' + attemptedOS(m)) : 'Start an OS disk',
       h('p', { class: 'soft' }, 'The memory OS can also answer SSM. Verify the OS and services separately.'),
       diskFacts(n => [['Configured', configured(n, 'STAGE1_IMAGE')], ['Transition', configured(n, 'TRANSITION')], ['Kernel options', configured(n, 'KERNEL_OPTIONS')]])),
-    stage(2, 'Installed OS · Boot unverified',
-      h('p', { class: 'soft' }, 'Stage 2 sends no boot report. The configured scripts are copied at install. Their execution is unverified.'),
+    stage(2, 'Installed OS · ' + (page.verification?.key === verifyKey(m) && page.verification.VERIFICATION === 'verified' ? 'Verified' : 'Boot unverified'),
+      h('p', { class: 'soft' }, 'Stage 2 sends no boot report. The Go utility asks it over SSM which installation it is. The configured scripts are copied at install, and nothing here says how they ended.'),
       m.HOLD && h('p', { class: 'parked' }, 'Under hold the memory OS carries forward previous images without checking the disks.'),
       diskFacts(n => [['Last reported', installedImageLabel(m['DISK' + n])], ['Configured', installedImageLabel(m['DISK' + n + '_STAGE2_IMAGE'] ?? 'unknown')], ['Boot scripts', scripts(n, 2)]])));
 }
 
 // Only the PUT decides whether Go acknowledged a save. Never repeat it on a failed read.
-async function saveAndRead(result, write, path, onSaved) {
+async function saveAndRead(result, write, path) {
   const mine = generation;
   result.replaceChildren();
   let saved;
@@ -1631,7 +1228,6 @@ async function saveAndRead(result, write, path, onSaved) {
     return;
   }
   if (!saved) return;
-  onSaved?.(saved.output);
   if (mine !== generation) return;
   let fresh;
   try {
@@ -1645,97 +1241,14 @@ async function saveAndRead(result, write, path, onSaved) {
   if (mine === generation) return { fresh, output: saved.output };
 }
 
-// valuesForms builds one editable form per OS disk. PUT sends only keys that changed for that disk.
-function valuesForms(m, definitions, page) {
-  page.formSync = [];
-  return [1, 2].filter(d => d === 1 || disk2SettingsActive(m)).map(d => valuesForm(m, definitions, d, page));
-}
-
-function valuesForm(m, definitions, disk, page) {
-  const own = diskSettingsFile(m, disk);
-  const prefix = `DISK${disk}_`;
-  const keys = SETTING_KEYS;
-  const first = {};
-  const inputs = {};
-  const idOf = k => `own-${disk}-${k}`;
-  const resolved = k => m[prefix + k];
-  const field = k => {
-    first[k] = m[prefix + k + '_FROM'] === own ? (m[prefix + k] || '') : '';
-    const input = k === 'TRANSITION'
-      ? h('select', { id: idOf(k) }, ['', 'switchroot', 'kexec'].map(v => h('option', { value: v, selected: v === first[k] }, v || 'as the definition says')))
-      : h('input', { id: idOf(k), class: 'mono', value: first[k], placeholder: resolved(k) || 'not set', autocomplete: 'off' });
-    inputs[k] = input;
-    return h('div', { class: 'field' }, h('label', { for: idOf(k) }, k), input);
-  };
-  const def = h('select', { id: idOf('DEFINITION') });
-  const paintDefOpts = fresh => {
-    def.replaceChildren(...definitionOptions(fresh[prefix + 'DEFINITION'], definitions));
-    def.value = '';
-  };
-  paintDefOpts(m);
-  const result = h('div');
-  const syncFromMachine = (fresh, saved) => {
-    m = fresh;
-    for (const k of keys) {
-      const resolved = fresh[prefix + k] || '';
-      const baseline = fresh[prefix + k + '_FROM'] === own ? (fresh[prefix + k] || '') : '';
-      const dirty = !saved && inputs[k].value !== first[k];
-      if (saved || !dirty) {
-        first[k] = baseline;
-        inputs[k].value = baseline;
-      }
-      inputs[k].placeholder = resolved || 'not set';
-    }
-    if (saved) paintDefOpts(fresh);
-    else {
-      const opt = def.options[0];
-      if (opt && opt.value === '') opt.textContent = noChangeDefLabel(fresh[prefix + 'DEFINITION']);
-    }
-  };
-  page.formSync.push(syncFromMachine);
-  const save = async () => {
-    const changed = {};
-    for (const k of keys) if (inputs[k].value.trim() !== first[k]) changed[k] = inputs[k].value.trim();
-    const defVal = def.value;
-    if (defVal) changed.DEFINITION = defVal === '-' ? '' : defVal;
-    if (!Object.keys(changed).length) return result.replaceChildren(note('info', 'info', 'Nothing changed.'));
-    const form = result.closest('form');
-    if (form.inert) return;
-    form.inert = true;
-    try {
-      const saved = await saveAndRead(result,
-        () => setDisk(m, disk, changed), 'instances/' + m.INSTANCE_ID, output => {
-          toast(output);
-          if (listOpen) route();
-        });
-      if (!saved) return;
-      syncFromMachine(saved.fresh, true);
-      if (stale) return;
-      read();
-      paintMachine(page, saved.fresh, wfWatching ? 'workflow' : watching?.state);
-    } finally {
-      form.inert = false;
-    }
-  };
-  return h('details', { id: 's-own-' + disk }, h('summary', { class: 'btn' }, 'Change disk ' + disk + ' settings'),
-    h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); exclusive(save); } },
-      h('p', { class: 'soft' }, 'Values here override the looked-up definition. Leave a field empty to drop your override. Images and TRANSITION apply at the next install. The memory OS writes stage 1 to disk 0 then and refreshes KERNEL_OPTIONS on disk 0 when it selects that disk. File: ', code(own), '.'),
-      h('div', { class: 'field' }, h('label', { for: idOf('DEFINITION') }, 'DEFINITION'), def), keys.map(field),
-      h('div', { class: 'btns' }, actionButton({ class: 'btn pri', type: 'submit' }, 'Save disk ' + disk + ' settings')), result));
-}
-
 /* ---------- Standby ---------- */
 
-const preparation = 'Preparing for first boot. Install one disk and choose “Stay in the memory OS after install”. Verify the installed image and wait for pending requests to clear. Then use Boot to select the installed disk.';
+const preparation = 'Preparing for the first boot. The machine stays in the memory OS until its first install. Open the machine and choose Install.';
 
 // Only the utility decides whether the launch, reservation or assignment is valid.
 // Keep the same instance and destination when the operator confirms.
 async function standbyAction(path, body, action) {
-  const target = body.id || body.role;
-  if (path === 'roles/set' || path === 'roles/create') {
-    if (!body.role.trim() || !body.definition) return toast('Enter a role path and choose a shared definition.');
-    if (!await confirmChange({ role: body.role, creating: path === 'roles/create', keys: { DEFINITION: body.definition } })) return;
-  }
+  const target = body.id;
   for (;;) {
     try {
       const result = await api('POST', path, body);
@@ -1745,7 +1258,7 @@ async function standbyAction(path, body, action) {
       return;
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
-      if (e.status === 412 && path.startsWith('standby/')) {
+      if (e.status === 412) {
         await ask({ title: 'Standby preview expired', parts: actionFailure(e) });
         return;
       }
@@ -1763,49 +1276,26 @@ async function standbyAction(path, body, action) {
 }
 
 async function standbyPage() {
-  const errors = [];
-  const catalog = async (path, name) => {
-    try {
-      return await api('GET', path);
-    } catch (e) {
-      errors.push(note('bad', 'error', name + ' unavailable. Standby changes are disabled.', sentences(e)));
-      return [];
-    }
-  };
-  const [machines, roles, definitions] = await Promise.all([
-    api('GET', 'standby'), catalog('roles', 'Role catalog'), catalog('definitions', 'Definitions'),
-  ]);
-  const canChange = errors.length === 0;
+  let unavailable = null;
+  const [machines, roles] = await Promise.all([api('GET', 'standby'), api('GET', 'roles').catch(e => {
+    unavailable = note('bad', 'error', 'Role catalog unavailable. Standby changes are disabled.', sentences(e));
+    return [];
+  })]);
+  const canChange = !unavailable;
   const field = (name, control) => h('label', { class: 'field' }, name, control);
-  const choose = (items, current) => h('select', {},
-    h('option', { value: '' }, 'Choose…'),
-    items.map(value => h('option', { value, selected: value === current }, value)));
+  const choose = items => h('select', {},
+    h('option', { value: '' }, 'Choose…'), items.map(value => h('option', { value }, value)));
   const button = (text, path, values, cls = 'btn sm') => actionButton({
     class: cls, onclick: () => exclusive(() => standbyAction(path, values(), text)),
   }, text);
   const problem = text => text && note('bad', 'error', h('span', { class: 'lines' }, text));
-  const roleCard = r => {
-    const name = r ? null : h('input', { placeholder: 'team/application/role' });
-    const definition = choose(definitions, r?.DEFINITION);
-    return h('li', { class: 'card', id: r && 'standby-' + r.ROLE, tabindex: -1 },
-      h('h3', {}, r ? r.ROLE : 'New role'),
-      r ? h('p', {}, 'Role ID ', code(r.ROLE_ID || 'missing')) : field('Role path', name),
-      r && problem(r.PROBLEM),
-      r && h('p', {}, 'Current definition ', code(r.DEFINITION || 'missing')),
-      field('Shared definition', definition),
-      h('div', { class: 'btns' },
-        r ? button('Set definition', 'roles/set', () => ({ role: r.ROLE, definition: definition.value }))
-          : button('Create role', 'roles/create', () => ({ role: name.value, definition: definition.value }), 'btn sm pri'),
-        r && button('Delete role', 'roles/delete', () => ({ role: r.ROLE, yes: false }), 'btn sm bad')));
-  };
-
   const machineCard = m => {
     const id = m.INSTANCE_ID;
     const member = membership(m);
     const status = m.PROBLEM ? 'Blocked' : m.PREPARING ? 'Assigned · Preparing' : m.READY ? 'Unassigned · Ready'
       : m.ROLE ? 'Assigned' : member === 'Unregistered' ? member : 'Unavailable';
     const pool = h('input', { value: m.MEMBERSHIP, placeholder: 'unassigned/team/application' });
-    const role = choose(roles.map(r => r.ROLE));
+    const role = choose(roles.filter(r => !r.PROBLEM).map(r => r.ROLE));
     const fact = (title, value) => value && [h('dt', {}, title), h('dd', {}, code(value))];
     return h('li', { class: 'card', id: 'standby-' + id, tabindex: -1 },
       h('h3', {}, link('#/machines/' + encodeURIComponent(id), label(m))),
@@ -1829,13 +1319,9 @@ async function standbyPage() {
   const node = h('div', { class: 'stack standby' },
     h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Standby'),
       h('p', {}, 'Enroll new machines from their EC2 launch tags. You can move an available machine to another pool. Assigning a role permanently claims the instance ID.')),
-      h('button', { type: 'button', class: 'btn', onclick: () => $('#roles').focus() }, 'Application roles')),
-    errors,
-    h('h2', {}, 'Machines'),
-    machines.length ? h('ul', { class: 'cards' }, machines.map(machineCard)) : h('p', {}, 'No machines in the bucket.'),
-    h('h2', { id: 'roles', tabindex: -1 }, 'Application roles'),
-    canChange && h('p', { class: 'soft' }, 'Use lowercase team/application/role names. Select a shared definition from ', link('#/definitions', 'Definitions'), '.'),
-    canChange && h('ul', { class: 'cards' }, roleCard(null), roles.map(roleCard)));
+      link(scopeHref('teams'), 'Teams and roles', 'btn')),
+    unavailable,
+    machines.length ? h('ul', { class: 'cards' }, machines.map(machineCard)) : h('p', {}, 'No machines in the bucket.'));
   return { title: 'Standby', crumbs: [['Standby']], node };
 }
 
@@ -2130,8 +1616,7 @@ let generation = 0;
 async function route(event) {
   // Back cancels any dialog belonging to the previous page.
   if ($('#dlg').open) $('#dlg').close('cancel');
-  stopWatch();
-  stopWorkflowWatch();
+  stopFollowing();
   const main = $('#main');
   if (stale) main.replaceChildren();
   stale = false;

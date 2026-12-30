@@ -15,6 +15,7 @@ STAGE 1 OF DISK 1 OR 2          reads S3. Starts its own OS, or points GRUB else
 MEMORY OS                       reads S3. Installs. Removes install and nextboot, changes boot/, points GRUB, reboots, writes status
 ```
 
+- For each disk that it installs, the memory OS deletes `diskN/installed.json` before the wipe and writes it again when the disk is complete, before it removes `diskN/install`. The steps below do not repeat it.
 - The Go utility writes `install` last. If it stops halfway, it does not reboot the machine.
 - A command that boots or installs writes one complete state. It removes a `hold`, `install` or `nextboot` that an earlier command left.
 - It writes its file in `boot/` again also when that is there already. The time of that file is the time of the request.

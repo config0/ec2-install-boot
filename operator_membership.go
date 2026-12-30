@@ -21,12 +21,14 @@ func assignmentProblem(m machine) string {
 	return ""
 }
 
-func workflowMembershipProblem(m machine) string {
-	if why := assignmentProblem(m); why != "" {
-		return why
-	}
-	if filePresent(m.files, "prepare") {
-		return "prepare requires instance install on one disk without --boot, then explicit instance boot after the memory OS stays"
+func (m machine) stillPreparing() bool {
+	return stillPreparing(slices.Collect(maps.Keys(m.files)))
+}
+
+// Before its first install a machine has no request to continue.
+func prepareIdleProblem(m machine) string {
+	if m.stillPreparing() && !operatorInstallPending(m) {
+		return "prepare waits for the first install. Use instance install or workflow deploy on one disk"
 	}
 	return ""
 }
@@ -71,29 +73,8 @@ func (a *account) recheckAssignment(ctx context.Context, before machine) (machin
 	return m, nil
 }
 
-func preparationProblem(m machine, req operatorRequest) string {
-	if !filePresent(m.files, "prepare") {
-		return ""
-	}
-	if req.nextboot != 0 || req.install == 3 {
-		return "prepare permits only one install disk without --boot"
-	}
-	if req.boot == 0 {
-		return ""
-	}
-	// Held reports can repeat image names from a previous boot. Require a
-	// report newer than the disk 0 request made during this assignment.
-	state, _, _ := classifyRequest(slices.Sorted(maps.Keys(m.files)))
-	start, request := m.files["prepare"], m.files[bootDisk0]
-	if state != 2 || start.IsZero() || request.Before(start) || !m.files["status"].After(request) ||
-		m.status.word != stays || m.status.boot != "disk0" || !diskHasInstalledOS(m, req.boot) {
-		return fmt.Sprintf("prepare needs a fresh stays report with an installed OS on disk %d and no hold, install or nextboot", req.boot)
-	}
-	return ""
-}
-
-// The first explicit OS selection ends preparation while disk 0 is still
-// selected. If the delete fails, no OS boot request has been published.
+// The first request after a completed install ends preparation, and so does the
+// first explicit OS selection. If the delete fails, no new request has been published.
 func (a *account) finishPreparation(ctx context.Context, m machine) (machine, error) {
 	key := instanceFile(m.id, "prepare")
 	o, err := a.bucket.read(ctx, key)

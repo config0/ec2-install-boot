@@ -75,7 +75,7 @@ func (c *call) executeWorkflowPlan(ctx context.Context, m machine, plan workflow
 		return zero, errors.New(why)
 	}
 	if !plan.Repair {
-		if why := workflowMembershipProblem(m); why != "" {
+		if why := assignmentProblem(m); why != "" {
 			return zero, fmt.Errorf("%s: %s", m.id, why)
 		}
 	}

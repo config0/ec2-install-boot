@@ -25,10 +25,11 @@ type apiWrite struct {
 
 // For a NeedYes response, repeat with yes and echo Confirmation when present.
 type apiErr struct {
-	Error        string `json:"error"`
-	Output       string `json:"output,omitempty"`
-	Confirmation string `json:"confirmation,omitempty"`
-	NeedYes      bool   `json:"need_yes,omitempty"`
+	Error        string          `json:"error"`
+	Output       string          `json:"output,omitempty"`
+	Confirmation string          `json:"confirmation,omitempty"`
+	NeedYes      bool            `json:"need_yes,omitempty"`
+	Preview      *machinePreview `json:"preview,omitempty"`
 }
 
 // fresh is the account for one request. It has its own picture of the bucket: the requests of the UI do
@@ -92,7 +93,7 @@ func writeAPIFail(w http.ResponseWriter, err error, out string) {
 	if a := advice(err); a != "" && status == http.StatusBadGateway {
 		msg += "\n" + a
 	}
-	writeAPIJSON(w, status, apiErr{Error: msg, Output: out, NeedYes: refused.yes, Confirmation: refused.confirmation})
+	writeAPIJSON(w, status, apiErr{Error: msg, Output: out, NeedYes: refused.yes, Confirmation: refused.confirmation, Preview: refused.preview})
 }
 
 func writeAPIStatus(w http.ResponseWriter, status int, err error) {

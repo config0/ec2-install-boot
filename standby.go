@@ -41,7 +41,7 @@ func cleanStandby(id string, names []string, statusFile object) string {
 	for _, name := range names {
 		switch name {
 		case "hold":
-		case "definition.env", "disk1/definition.env", "disk2/definition.env", "prepare":
+		case "definition.env", "disk1/definition.env", "disk2/definition.env", "disk1/installed.json", "disk2/installed.json", "prepare":
 			return instanceFile(id, name) + " is present"
 		default:
 			request = append(request, name)
@@ -94,7 +94,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 		used = object{}
 	}
 	s.membership = classifyMembership(id, names, used, roles)
-	s.preparing = slices.Contains(names, "prepare")
+	s.preparing = stillPreparing(names)
 	s.unregistered = !used.found && !slices.ContainsFunc(names, membershipName)
 	if s.unregistered {
 		s.Problem = "" // only the explicit enrollment command accepts this
@@ -128,7 +128,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 	}
 	s.hold = string(hold.data)
 	if s.Role != "" {
-		if s.preparing {
+		if slices.Contains(names, "prepare") {
 			key := instanceFile(id, "prepare")
 			o, err := a.bucket.read(ctx, key)
 			if err != nil {

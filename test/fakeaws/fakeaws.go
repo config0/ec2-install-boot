@@ -39,6 +39,10 @@ type Instance struct {
 	Volumes    []string
 	// Ping is the last ping of its SSM agent. Zero: SSM does not know the instance.
 	Ping time.Time
+	// Record is /etc/ec2-install-boot.json in the OS that runs. Empty: there is no such file.
+	Record string
+	// Silent lets the SSM agent take a command and never answer it.
+	Silent bool
 }
 
 // New returns an instance of this bucket with a group, and with its SSM agent online.
@@ -86,11 +90,12 @@ func (s *Server) Edit(change func(instances map[string]*Instance)) {
 // refused says if the caller may not do this, or if the test makes it fail. It answers then.
 func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bool {
 	action, object, _ := strings.Cut(call, " ")
-	if !slices.Contains([]string{"s3:GetObject", "s3:ListBucket", "ec2:DescribeInstances", "ssm:DescribeInstanceInformation"}, action) {
+	if !slices.Contains([]string{"s3:GetObject", "s3:ListBucket", "ec2:DescribeInstances", "ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation"}, action) {
 		s.calls = append(s.calls, call)
 	}
 	auth := r.Header.Get("Authorization")
 	team := match(object, "teams/*/*/*/definition.env", "teams/*/*/*/role-?*.id")
+	parent := match(object, "teams/*/.created_at", "teams/*/*/.created_at")
 	allowed := false
 	switch {
 	case strings.Contains(auth, "Credential="+RoleKey+"/"):
@@ -101,12 +106,12 @@ func (s *Server) refused(w http.ResponseWriter, r *http.Request, call string) bo
 		own = own && known
 		allowed = action == "s3:ListBucket" ||
 			action == "s3:GetObject" && (match(object, "definitions/*/*", "scripts/*") || own || known && (team || object == "used/"+id)) ||
-			own && action == "s3:PutObject" && match(rel, "status", "boot/disk1", "boot/disk2") ||
+			own && action == "s3:PutObject" && match(rel, "status", "boot/disk1", "boot/disk2", "disk1/installed.json", "disk2/installed.json") ||
 			own && action == "s3:DeleteObject" && (strings.HasPrefix(rel, "boot/") ||
-				match(rel, "disk1/install", "disk1/nextboot", "disk2/install", "disk2/nextboot"))
+				match(rel, "disk1/install", "disk1/nextboot", "disk1/installed.json", "disk2/install", "disk2/nextboot", "disk2/installed.json"))
 	case strings.Contains(auth, "Credential="+OperatorKey+"/"):
 		allowed = !strings.HasPrefix(action, "s3:") || action == "s3:ListBucket" ||
-			team || match(object, "instances/*/assigned/*/*/*", "instances/*/unassigned/*", "instances/*/unassigned/*/*", "instances/*/unassigned/*/*/*") ||
+			team || parent || match(object, "instances/*/assigned/*/*/*", "instances/*/unassigned/*", "instances/*/unassigned/*/*", "instances/*/unassigned/*/*/*") ||
 			match(object, "used/*") && (action == "s3:GetObject" || action == "s3:PutObject") ||
 			object == "membership.lock" && (action == "s3:GetObject" || action == "s3:DeleteObject" ||
 				action == "s3:PutObject" && r.Header.Get("If-None-Match") == "*") ||
@@ -149,6 +154,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.s3(w, r, strings.TrimPrefix(key, "/"))
 	} else if r.Header.Get("X-Amz-Target") == "AmazonSSM.DescribeInstanceInformation" {
 		s.ssm(w, r)
+	} else if target, ok := strings.CutPrefix(r.Header.Get("X-Amz-Target"), "AmazonSSM."); ok {
+		s.runCommand(w, r, target)
 	} else if r.Method == http.MethodPost && r.URL.Path == "/" {
 		s.ec2(w, r)
 	} else {
@@ -414,6 +421,42 @@ func (s *Server) ssm(w http.ResponseWriter, r *http.Request) {
 	part, next := page(all, in.NextToken, s.pageSize(in.MaxResults))
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	json.NewEncoder(w).Encode(map[string]any{"InstanceInformationList": part, "NextToken": next})
+}
+
+// runCommand knows one command, which reads the identity in the OS that runs, on one instance.
+func (s *Server) runCommand(w http.ResponseWriter, r *http.Request, target string) {
+	var in struct {
+		DocumentName, InstanceId string
+		InstanceIds              []string
+		Parameters               map[string][]string
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	id := in.InstanceId
+	if len(in.InstanceIds) == 1 {
+		id = in.InstanceIds[0]
+	}
+	if s.refused(w, r, "ssm:"+target+" "+id) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	i := s.Instances[id]
+	switch {
+	case i == nil || i.Ping.IsZero():
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"__type":"InvalidInstanceId"}`)
+	case target == "SendCommand" && in.DocumentName == "AWS-RunShellScript" && len(in.InstanceIds) == 1 &&
+		slices.Equal(in.Parameters["commands"], []string{"cat /etc/ec2-install-boot.json"}):
+		fmt.Fprint(w, `{"Command":{"CommandId":"command-1"}}`)
+	case target == "GetCommandInvocation" && i.Silent:
+		fmt.Fprint(w, `{"Status":"InProgress"}`)
+	case target == "GetCommandInvocation" && i.Record == "":
+		fmt.Fprint(w, `{"Status":"Failed","StandardErrorContent":"cat: /etc/ec2-install-boot.json: No such file or directory"}`)
+	case target == "GetCommandInvocation":
+		json.NewEncoder(w).Encode(map[string]string{"Status": "Success", "StandardOutputContent": i.Record})
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"__type":"ValidationException"}`)
+	}
 }
 
 // Metadata is the metadata service of one instance. It answers IMDSv2 only: a request without the

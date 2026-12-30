@@ -24,8 +24,9 @@ type bootRequest struct {
 
 // diskBootSettings is the settings for one OS disk that section 9 prints. A broken definition can leave found empty.
 type diskBootSettings struct {
-	found  map[string]setting
-	broken string // install mistakes, or why kernel options could not be read
+	found   map[string]setting
+	broken  string       // install mistakes, or why kernel options could not be read
+	install installation // the body of diskN/install, for a disk that is installed
 }
 
 // bootSettings is the per-disk outcome of reading S3 for one bootRequest (section 9).
@@ -151,7 +152,14 @@ func diskSelfShowLines(n int, install bool, d diskBootSettings) string {
 	for _, key := range keys[1:] { // DEFINITION is only for lookup
 		s += prefix + key + "=" + d.found[key].value + "\n"
 	}
-	return s
+	// The scripts record the images above and pull the images below.
+	var one, two string
+	if d.install.ID != "" {
+		one, two = pinnedImage(d.install.Stage1Image, d.install.Stage1Digest), pinnedImage(d.install.Stage2Image, d.install.Stage2Digest)
+	}
+	return s + prefix + "INSTALL_ID=" + d.install.ID + "\n" +
+		prefix + "STAGE1_PULL=" + one + "\n" +
+		prefix + "STAGE2_PULL=" + two + "\n"
 }
 
 // formatTwoDiskSelfShow is the section 9 self show output, without INSTANCE_ID and ROLE_ID. Tests and the boot
@@ -192,6 +200,7 @@ type guestRequest struct {
 	bootRequest
 	member    membership
 	preparing bool
+	installed [2]bool // the listing has diskN/installed.json
 	requestAt string
 }
 
@@ -208,6 +217,7 @@ func (t thisInstance) guestRequest(ctx context.Context, entries []entry) (guestR
 	r := guestRequest{
 		bootRequest: bootRequestFromNames(names),
 		preparing:   slices.Contains(names, "prepare"),
+		installed:   [2]bool{slices.Contains(names, installedFile(1)), slices.Contains(names, installedFile(2))},
 		requestAt:   bootDisk0RequestAt(t.id, entries),
 	}
 	m, err := t.guestMembership(ctx, names)

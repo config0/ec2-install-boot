@@ -9,8 +9,10 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/config0/ec2-install-boot/test/fakeaws"
 )
@@ -228,45 +230,132 @@ func TestRoleDeleteDeniedClaimRead(t *testing.T) {
 	}
 }
 
+// A failed write leaves a role that nobody can use and that blocks no other machine.
+// The same command again finishes the work.
 func TestRolePartialWrite(t *testing.T) {
-	for _, op := range []string{"s3:PutObject", "s3:DeleteObject"} {
-		t.Run(op, func(t *testing.T) {
+	for _, tc := range []struct{ op, suffix string }{
+		{"s3:PutObject", ".id"}, {"s3:DeleteObject", "definition.env"},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
 			w, c := roleTestCall(t)
 			ctx := t.Context()
+			w.write(definitionFile("base"), "TRANSITION=kexec")
+			c.definition = "base"
 			write := roleCreate
-			if op == "s3:DeleteObject" {
+			if tc.op == "s3:DeleteObject" {
 				if err := roleCreate(ctx, c); err != nil {
 					t.Fatal(err)
 				}
 				c.yes = true
 				write = roleDelete
 			}
-			var marker string
 			w.Fail = func(call string) (int, string) {
-				if strings.HasPrefix(call, op+" teams/") && strings.HasSuffix(call, ".id") {
-					marker = strings.TrimPrefix(call, op+" ")
+				if strings.HasPrefix(call, tc.op+" teams/") && strings.HasSuffix(call, tc.suffix) {
 					return http.StatusForbidden, "AccessDenied"
 				}
 				return 0, ""
 			}
 			err := write(ctx, c)
-			for _, want := range []string{roleFile(c.args[0]), marker, "AccessDenied"} {
-				if err == nil || want == "" || !strings.Contains(err.Error(), want) {
+			for _, want := range []string{roleFile(c.args[0]), ".id", "AccessDenied"} {
+				if err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("partial write: missing %q in %v", want, err)
 				}
-			}
-			if op == "s3:PutObject" {
-				id := strings.TrimSuffix(strings.TrimPrefix(marker, "teams/"+c.args[0]+"/"), ".id")
-				if !strings.Contains(err.Error(), "with ID "+id) {
-					t.Fatalf("missing intended ID: %v", err)
-				}
-			}
-			if _, err := c.roleCatalog(ctx); err == nil {
-				t.Fatal("accepted incomplete role")
 			}
 			if _, locked := w.bucket()["membership.lock"]; locked {
 				t.Fatal("kept verified lock after failed write")
 			}
+			roles, err := c.roleCatalog(ctx)
+			if err != nil || roles[c.args[0]] != "" || roles[webRole] == "" {
+				t.Fatalf("incomplete role: %v, %v", roles, err)
+			}
+			if out := w.ok("role list"); !strings.Contains(out, "incomplete role") {
+				t.Errorf("role list hides the incomplete role:\n%s", out)
+			}
+			w.fails("check", "incomplete role")
+			w.ok("instance install i-1 --disk 1 --yes")
+			w.Fail = nil
+			w.refused("definition delete base", roleFile(c.args[0]))
+			if err := write(ctx, c); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			roles, err = c.roleCatalog(ctx)
+			if err != nil || (roles[c.args[0]] != "") != (tc.op == "s3:PutObject") {
+				t.Fatalf("after retry: %v, %v", roles, err)
+			}
+			w.has(roleFile(c.args[0]), tc.op == "s3:PutObject")
 		})
 	}
+}
+
+// A role that lost its definition keeps its ID when create finishes it.
+func TestRoleCreateKeepsExistingID(t *testing.T) {
+	w := newWorld(t)
+	w.write("teams/data/db/server/role-abc.id", "")
+	w.write("instances/i-2/assigned/data/db/server", "")
+	w.write("used/i-2", "")
+	w.ok("role create data/db/server --definition default")
+	if out := w.ok("role list --json"); !strings.Contains(out, `"role-abc"`) {
+		t.Fatalf("lost the role ID: %s", out)
+	}
+}
+
+func TestHierarchyCommands(t *testing.T) {
+	w := newWorld(t)
+	const team, app, role = "ops", "ops/web", "ops/web/server"
+	w.refused("application create "+app, "team ops has no teams/ops/.created_at")
+	w.refused("role create "+role+" --definition default", "application ops/web has no teams/ops/web/.created_at")
+	for _, bad := range []string{"team create Ops", "team create ops/web", "application create ops", "application create ops/web/x", "team create .created_at"} {
+		w.refused(bad, "not a valid")
+	}
+	w.ok("team create " + team)
+	created := w.bucket()[createdAtFile(team)]
+	if seconds, err := strconv.ParseInt(strings.TrimSpace(created), 10, 64); err != nil || time.Since(time.Unix(seconds, 0)).Abs() > time.Minute {
+		t.Fatalf("%s is %q", createdAtFile(team), created)
+	}
+	w.refused("team create "+team, "already exists")
+	w.ok("application create " + app)
+	w.ok("role create " + role + " --definition default")
+	w.refused("team delete ops --yes", app)
+	w.refused("application delete ops/web --yes", role)
+	w.ok("role delete " + role + " --yes")
+	w.has(createdAtFile(app), true)
+	w.refused("application delete ops/web", "--yes")
+	w.ok("application delete ops/web --yes")
+	if got := w.bucket()[createdAtFile(team)]; got != created {
+		t.Fatalf("the creation time changed from %q to %q", created, got)
+	}
+	w.ok("team delete ops --yes")
+
+	// Existing roles work without markers. A read adds none, and only an explicit create does.
+	before := w.bucket()
+	for _, kind := range []string{"team", "application"} {
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(w.ok(kind+" list --json")), &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 2 || rows[1]["EXISTS"] != false || rows[1]["CREATED_AT"] != "" || rows[0]["EXISTS"] != true {
+			t.Fatalf("%s list: %v", kind, rows)
+		}
+	}
+	if !maps.Equal(before, w.bucket()) {
+		t.Fatal("a list changed the bucket")
+	}
+	w.ok("team create test")
+	w.ok("application create test/app")
+	w.refused("team delete test --yes", "test/app")
+	w.refused("application delete test/app --yes", webRole)
+}
+
+func TestHierarchyAPI(t *testing.T) {
+	u := newUI(t)
+	u.refuses("/api/applications/create", `{"application":"ops/web"}`, "teams/ops/.created_at")
+	u.want(u.call("POST", "/api/teams/create", `{"team":"ops"}`), http.StatusOK)
+	u.want(u.call("POST", "/api/applications/create", `{"application":"ops/web"}`), http.StatusOK)
+	u.refuses("/api/teams/delete", `{"team":"ops","yes":true}`, "ops/web")
+	u.needsYes("/api/applications/delete", `{"application":"ops/web"}`)
+	u.want(u.call("POST", "/api/applications/delete", `{"application":"ops/web","yes":true}`), http.StatusOK)
+	if rows := u.jsonList("/api/teams"); len(rows) != 3 || rows[1]["TEAM"] != "ops" || rows[1]["EXISTS"] != true {
+		t.Fatalf("teams: %v", rows)
+	}
+	u.badRequestNoSideEffects("POST", "/api/teams/create", `{"team":"ops/web"}`, "not a valid team")
 }

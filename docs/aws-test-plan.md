@@ -78,6 +78,8 @@ Require the correct region and zero keys. Create the Ubuntu definition and appli
 
 ```bash
 "$eib" definition create ubuntu --stage1-image "$ubuntu-stage1" --stage2-image "$ubuntu-stage2"
+"$eib" team create ops
+"$eib" application create ops/web
 "$eib" role create ops/web/server --definition ubuntu
 "$eib" role list
 ```
@@ -165,32 +167,28 @@ Require the assigned role, USED and PREPARING true, READY false, hold and Ubuntu
 
 The `unassigned/ops/web` key must be gone. After every reboot, verify the assignment and claim are still present even though the EC2 pool tag remains unchanged.
 
-Check the [first boot safeguard](standby-membership-design.md#first-install-and-explicit-boot) without requesting a reboot.
+Check the [first boot safeguard](standby-membership-design.md#first-install) without requesting a reboot.
 
 ```bash
 "$eib" instance boot "$id" --disk 1
 ```
 
-Expect nonzero exit because prepare lacks a verified install. Repeat only `standby list` and `instance show` and require unchanged hold, prepare and requests. If the command succeeds or fails for an unrelated reason, stop without rebooting.
+Expect nonzero exit because disk 1 has no completed install. Repeat only `standby list` and `instance show` and require unchanged hold, prepare and requests. If the command succeeds or fails for an unrelated reason, stop without rebooting.
 
 ## Install and verify Ubuntu
 
-Only after the expected refusal, wipe disk 1. Omit `--boot`.
+Only after the expected refusal, wipe disk 1 and boot it with one request.
 
 ```bash
-"$eib" instance install "$id" --disk 1 --reboot
-```
-
-Repeat `"$eib" instance show "$id"` and the S3 listing from enrollment. The instance is now assigned and will no longer be READY. Allow transient `runs`. Require a fresh `stays` on disk0 with the pinned Ubuntu stage 2 image on disk 1, prepare still present, hold gone and no install or nextboot markers. Check the log for success. Only now select disk 1.
-
-```bash
-"$eib" instance boot "$id" --disk 1 --reboot
-"$eib" workflow watch "$id"
+"$eib" workflow deploy "$id" --disk 1
 "$eib" instance show "$id"
+"$eib" instance verify "$id"
 aws ssm start-session --target "$id"
 ```
 
-Require prepare gone, fresh `starts`, current and requested disk1, in sync and no pending work. Stage 1 reports before handoff. An SSM ping alone cannot prove stage 2 started. Repeat only the three read commands (`cat`, `findmnt` and `lsblk`) in a new session after every boot. Require Ubuntu 26.04 and root on the volume labelled DISK1. Record the filesystem UUID with `lsblk -f`. Create proof once on Ubuntu.
+Repeat the S3 listing from enrollment. The instance is now assigned and will no longer be READY. Require `disk1/installed.json` with the pinned Ubuntu images, hold gone and no install or nextboot markers. `instance verify` must say `verified` with the same installation ID. `prepare` stays until the next request of the Go utility.
+
+Require a fresh `starts`, current and requested disk1, in sync and no pending work. Stage 1 reports before handoff. An SSM ping alone cannot prove stage 2 started. Repeat only the three read commands (`cat`, `findmnt` and `lsblk`) in a new session after every boot. Require Ubuntu 26.04 and root on the volume labelled DISK1. Record the filesystem UUID with `lsblk -f`. Create proof once on Ubuntu.
 
 ```bash
 date -u | sudo tee /var/tmp/eib-ubuntu-proof
@@ -260,7 +258,7 @@ Run the experimental UI locally with the operator identity. Keep the unauthentic
 "$eib" ui --bucket "$bucket"
 ```
 
-Open http://127.0.0.1:8484 and inspect the machine without submitting changes. In another local terminal compare the bucket, region, role, images, current disk and sync with the CLI.
+Open http://127.0.0.1:8484 and inspect the machine without submitting changes. Its page sends one read-only SSM command per boot to verify the install. In another local terminal compare the bucket, region, role, images, current disk and sync with the CLI.
 
 ```bash
 curl -fsS http://127.0.0.1:8484/api/bucket

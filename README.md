@@ -22,9 +22,8 @@ You need no checkout, build tools or AWS account for the local checks.
 ## Deploy and roll back
 
 For example, keep Rocky Linux on disk 1 and deploy Ubuntu to disk 2. Each disk uses its own
-definition. In the UI, open the machine, expand **Workflows**, choose disk **2** and the Ubuntu
-definition, then use **Deploy**. Verify the target before confirming the wipe. **Setup** wipes
-both attached OS disks. To return to Rocky, choose disk **1** and **Boot now**. Rollback is manual.
+definition. In the UI, open the machine, press **Install**, choose disk **2** and the Ubuntu
+definition, and confirm. To return to Rocky, press **Boot** and choose disk **1**. Rollback is manual.
 The memory OS lives on disk 0. The optional shared data volume uses the label `PERSISTENT` and
 mounts at `/data`. It has no boot number.
 
@@ -37,10 +36,13 @@ Attach a second clean OS volume at `/dev/sdc` or `/dev/xvdc`. Both installations
 filesystem labelled `PERSISTENT` at `/data`. Rollback leaves changes to shared data in place.
 
 The example uses two existing [definitions](#the-bucket), `web-v41` and `web-v42`, each with a matching
-stage 1 and stage 2 image. Create the application role before launch.
+stage 1 and stage 2 image. Create the team, the application and the role before launch, one at a time.
+The Go utility never creates a missing parent.
 
 ```sh
 export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
+ec2-install-boot team create ops
+ec2-install-boot application create ops/web
 ec2-install-boot role create ops/web/server --definition web-v41
 ```
 
@@ -56,31 +58,24 @@ ec2-install-boot standby assign ops/web/server --id i-0abc123 --yes
 ec2-install-boot instance show i-0abc123
 ```
 
-**The first install wipes one disk and stays in memory.** Check the role, target and images first.
-While `PREPARING` is true, omit `--boot`. Setup, deploy and a pending boot are blocked.
+**The first install wipes one disk and boots it.** Check the role, target and images first.
+While `PREPARING` is true, install one disk and boot the same disk. The Go utility refuses `workflow setup`
+and the boot of a disk without a completed install. It removes `prepare` with its next request after the install.
 
 ```sh
-ec2-install-boot instance install i-0abc123 --disk 1 --reboot
-ec2-install-boot instance show i-0abc123
-```
-
-Wait for a new `stays` report with the installed image on disk 1 and no waiting requests.
-Select the verified disk explicitly. The Go utility clears `prepare` when it requests the first boot.
-
-```sh
-ec2-install-boot instance boot i-0abc123 --disk 1 --reboot
-ec2-install-boot workflow watch i-0abc123
+ec2-install-boot workflow deploy i-0abc123 --disk 1
+ec2-install-boot instance verify i-0abc123
 aws ssm start-session --target i-0abc123
 ```
 
-Before deploying to disk 2, verify stage 2 in the new session. Check the OS with `cat /etc/os-release`
-and confirm `findmnt -no SOURCE,LABEL /` shows the root filesystem on `DISK1`. Send a request to the
-application on the instance and check the expected response from `web-v41`. Stop if any check fails.
-Exit the session and deploy from the operator shell. Repeat the checks for `DISK2` and `web-v42`.
+`instance verify` asks the running OS over SSM which installation it is, and compares the answer with S3.
+The health of the application needs its own check. In the session, send a request to the application
+and check the expected response from `web-v41`. Stop if any check fails. Exit the session and deploy
+from the operator shell. Repeat the checks for disk 2 and `web-v42`.
 
 ```sh
 ec2-install-boot workflow deploy i-0abc123 --disk 2 --definition web-v42
-ec2-install-boot instance show i-0abc123
+ec2-install-boot instance verify i-0abc123
 ```
 
 To roll back without reinstalling, boot disk 1. This cancels any pending installation.
@@ -129,14 +124,18 @@ membership object. The tree shows possible keys. Only some appear together.
 my-bucket/
 ├─ membership.lock                        temporary lock for membership writers
 ├─ used/<instance id>                     permanent empty claim
-├─ teams/ops/web/server/
-│  ├─ role-7b382c.id                      empty marker for the unique application role ID
-│  └─ definition.env                      DEFINITION=web-v41 and optional settings
+├─ teams/ops/
+│  ├─ .created_at                         creation time in epoch seconds. Written once
+│  └─ web/
+│     ├─ .created_at                      the same for the application
+│     └─ server/
+│        ├─ role-7b382c.id                empty marker for the unique application role ID
+│        └─ definition.env                DEFINITION=web-v41 and optional settings
 ├─ definitions/<name>/definition.env      shared settings
 ├─ scripts/<name>                         names in STAGE0_SCRIPTS and STAGE2_SCRIPTS
 └─ instances/<instance id>/
    ├─ assigned/ops/web/server              replaces the pool marker on assignment
-   ├─ prepare                              temporary empty marker until first boot selection
+   ├─ prepare                              temporary empty marker until the first install is done
    ├─ hold                                 fresh token. Wins over every other request
    ├─ status                               the memory OS and stage 1 report here
    ├─ boot/                                at most one boot marker
@@ -145,17 +144,36 @@ my-bucket/
    │  └─ disk2                             boot OS 2
    ├─ disk1/
    │  ├─ definition.env                   settings for disk 1 only
-   │  ├─ install                           empty. Wipe and install disk 1
-   │  └─ nextboot                          empty. After install, boot disk 1
+   │  ├─ install                           wipe disk 1 and install the images named in its JSON body
+   │  ├─ nextboot                          empty. After install, boot disk 1
+   │  └─ installed.json                    the last completed install. Written by the memory OS
    └─ disk2/                               the same layout for disk 2
 ```
 
 Write a fresh unique ID in the body of `boot/disk0` every time, even for a repeat or cancellation.
 The Go utility generates random text. Other tools can use a new UUID for each request.
 Write `hold` for repair or `standby` for a pool in the `hold` body, then one space and fresh random
-text. Never reuse a token. Leave `boot/disk1`, `boot/disk2`, `install` and `nextboot` empty.
+text. Never reuse a token. Leave `boot/disk1`, `boot/disk2` and `nextboot` empty.
+
+**Each install has an identity.** The Go utility writes it as the body of `diskN/install`. An empty body is invalid.
+
+```json
+{"installation_id":"3f0c7a52-6d0e-4a43-9d6e-0b8a4f1f2c11",
+ "stage1_image":"docker.io/org/app:v1-stage1","stage1_digest":"sha256:<64 hex digits>",
+ "stage2_image":"docker.io/org/app:v1-stage2","stage2_digest":"sha256:<64 hex digits>"}
+```
+
+`installation_id` is a new UUID for every install, also when the same image is installed again. The Go utility
+looks up both digests in the registry when it writes the request, and refuses the request when it cannot.
+The memory OS installs these digests, so a tag that moves or a definition that names another image later has no
+effect on a waiting install. The definition may even stop naming images. Scripts and the other settings still come from
+the definition at install time, and a mistake in them stops the install.
+When the install is complete, the same JSON is in `/etc/ec2-install-boot.json` of the new OS and in
+`diskN/installed.json`. `instance verify` compares these two.
 
 Membership and preparation are separate checks. The same 13 request states apply after preparation.
+During preparation only one install with an optional `nextboot` of the same disk is valid, or a boot of a disk
+that has `installed.json`.
 
 | Request | What happens at the next boot |
 |---|---|
@@ -258,10 +276,14 @@ lsblk -o NAME,SIZE,LABEL
 - The built-in installer writes the stage 1 files, formats and fills the target OS volume, then writes
   `/diskN/image` last. If the scripts leave no complete installation, the memory OS stays and keeps
   `diskN/install` in S3.
+- A script that does not call the built-in installer must copy `/run/ec2-install-boot/diskN/installation.json`
+  to `/etc/ec2-install-boot.json` in the new OS. Without that file `instance verify` says `unverified`.
+- Before a disk changes, the memory OS deletes its `installed.json`. An interrupted install therefore leaves
+  no claim about what is on the disk. The request stays in S3 and the next boot starts it again.
 - A failing script stops the pass. The memory OS leaves later disks alone. If metadata, S3 or the registry
   is unreachable (exit 75), the memory OS retries every ten seconds. Make scripts safe to run again.
   Stage 1 hands over to the memory OS after five minutes of connectivity failures.
-- The memory OS clears each completed disk's install request. On the last disk, it removes `nextboot`
+- The memory OS writes `installed.json` and then clears each completed disk's install request. On the last disk, it removes `nextboot`
   first, then the last `install`, then selects the requested OS in S3 and GRUB and reboots.
   Without `nextboot` it stays in memory.
 - The status file includes recent boot journal output. Never print secrets.
@@ -288,12 +310,15 @@ A role is a lowercase `team/application/role` path. `role list` shows the unique
 without the `.id` suffix. `role set` changes the shared definition. Keep referenced roles in place.
 An application role grants no IAM permissions.
 
-If role creation stops after writing the definition, an incomplete role can block other assignments and boots.
-Stop competing writers. Inspect both keys named in the error. Verify the definition, the intended ID across
-all of `teams/`, and any assignments and claims. If the definition is correct and the ID is unclaimed,
-restore only the missing empty marker with the exact ID from the error, using `If-None-Match: *`.
-If both files already match, leave them alone. Stop on any conflict. Never invent an ID or remove a claim.
-Verify the pair with `role list` before restarting writers.
+Teams, applications and roles are created and deleted one at a time. Each needs its parent first. A team or an
+application without children stays until you delete it. The Go utility deletes only empty ones and never deletes
+children. When roles use a path that has no `.created_at`, `team list` or `application list` shows `EXISTS` as no.
+Create the team or the application once before you add to it. Machines of these roles boot either way.
+
+`role create` writes the definition first and the role ID last, and reads the role back before it reports success.
+If it stops in between, the role has no ID and nobody can use it. Other roles and machines are not affected.
+Run the same `role create` again to finish it, or `role delete` to remove it. A second `role create` with another
+definition is refused.
 
 Supply exactly one EC2 placement tag at launch. Use `ec2-install-boot-pool` for a reservation or
 `ec2-install-boot-role-id` with the ID from `role list` for direct assignment under hold.
@@ -354,6 +379,18 @@ and install matching images with the checks in stage 1. The memory OS records th
 in `/diskN/owner` on disk 0 for each install. Both boot stages require a match, including for rollback.
 Existing installations without proof of ownership cannot be adopted by changing tags or settings.
 
+**Upgrade a fleet in this order.** The boot stages must read the new files before the Go utility writes them.
+
+1. Add the [instance rights](#iam-permissions) for `diskN/installed.json`. Without the delete right the memory OS
+   stops before it wipes a disk.
+2. Publish the AMI and the stage 1 images. A memory OS or a stage 1 without this reader fails on `.created_at`,
+   on a filled `install` and on the first install with `nextboot`. Replace the machines that run it, or finish their
+   pending installs first. The memory OS on disk 0 changes only with a new instance.
+3. Use the new Go utility for requests, and only then create teams and applications.
+
+A disk that was installed without an identity still boots. Its `instance verify` says `unverified` until the next
+install of that disk.
+
 ## Use your own tool
 
 To inspect a request and the latest status with the AWS CLI, set `B` to the bucket name and `ID`
@@ -363,6 +400,8 @@ to the instance ID. The status object appears after memory OS or stage 1 first r
 aws s3api list-objects-v2 --bucket "$B" --prefix "instances/$ID/"
 aws s3api get-object --bucket "$B" --key "instances/$ID/status" status.txt
 ```
+
+Never write `diskN/installed.json`. It says what the memory OS has installed.
 
 For a verified assignment after preparation, the table shows all boot request objects after
 removing `hold`. Preserve membership, settings and status.
@@ -386,8 +425,8 @@ to delete `boot/disk0`. A fresh ID for every request protects against delayed de
 Cancellation cannot undo formatting already in progress.
 
 1. Set one boot marker. For `boot/disk0`, write a new ID. Replace or remove `nextboot` on both disks, then
-   do the same for `install`. Use empty objects for `install` and `nextboot`. A `nextboot` without
-   an install is invalid.
+   do the same for `install`. Write [the JSON identity](#the-bucket) with a new UUID and both digests as the body
+   of each `install`. Use an empty object for `nextboot`. A `nextboot` without an install is invalid.
 2. List the prefix again. Check the requested disks, images and any errors under hold with
    `ec2-install-boot instance show "$ID"` using the same bucket and region.
 3. Delete only your own `hold` last with `If-Match` on the saved ETag. A newer hold must survive.
@@ -461,6 +500,24 @@ or when `hold`, a `boot/` file or a `diskN/install` is newer than the status. Ot
 Without valid status, `SYNC` is blank.
 When `STATUS` is `starts` and `CURRENT_BOOT` is `disk1` or `disk2`, that OS is the one that was starting.
 The utility uses that to see which disk a deploy would wipe.
+
+`instance show` adds what the machine page of the UI uses. `ACTIVE` is the disk of the OS that runs, `disk0` for the
+memory OS. It needs a report newer than every request and an SSM ping after that report from the last 10 minutes.
+Otherwise it is `unknown` and `ACTIVE_UNKNOWN` says why. `PROGRESS` is `pending`, `failed` or `timeout` for a request
+that is not complete, and empty otherwise. `PROGRESS_GOAL` is the disk that it boots. It is `unknown` while the memory OS
+replaces the boot files after an install, and after a failure there, because S3 then no longer says it. `DISKn_INSTALLED_*` comes from `installed.json` and
+`DISKn_REQUESTED_*` from a waiting `install`.
+
+`instance verify ID` runs `cat /etc/ec2-install-boot.json` in the running OS through SSM Run Command. It asks only
+after the last request has reached an installed OS. Listing and showing machines never runs a command.
+
+| Result | Meaning |
+|---|---|
+| `verified` | The running OS has the UUID, images and digests of the last completed install on its disk. |
+| `mismatch` | The running OS has another identity. |
+| `unverified` | SSM did not answer, a record is missing, or the last request is not complete. |
+
+None of the results says whether the services of the OS are healthy. The Go utility stores no result.
 
 `instance list` and `instance show` report `SSM` and `SSM_LAST_PING` in the CLI and API. For AWS
 `Online`, the Go utility shows `Stale` if the last ping is more than 10 minutes old and `Unknown`
@@ -551,10 +608,11 @@ Scope instance paths to this machine only. The example uses `i-0abc123`.
 |---|---|
 | `s3:ListBucket` | The bucket. Allow listing `teams/`, `instances/i-0abc123/` and its `boot/` prefix. |
 | `s3:GetObject` | Exactly `used/i-0abc123`, plus `teams/*/role-*.id`, `teams/*/definition.env`, `definitions/*/definition.env`, `scripts/*` and `instances/i-0abc123/*` |
-| `s3:PutObject` | `instances/i-0abc123/status`, `instances/i-0abc123/boot/disk1` and `instances/i-0abc123/boot/disk2` |
-| `s3:DeleteObject` | Under `instances/i-0abc123/` only, allow `boot/*`, `disk1/install`, `disk1/nextboot`, `disk2/install` and `disk2/nextboot`. |
+| `s3:PutObject` | `instances/i-0abc123/status`, and under `instances/i-0abc123/` `boot/disk1`, `boot/disk2`, `disk1/installed.json` and `disk2/installed.json` |
+| `s3:DeleteObject` | Under `instances/i-0abc123/` only, allow `boot/*`, and `install`, `nextboot` and `installed.json` under `disk1/` and `disk2/`. |
 
-Stage 1 only writes status. The memory OS also clears completed requests and selects the next OS.
+Stage 1 only writes status. The memory OS also clears completed requests, records completed installs and selects the next OS.
+An OS that runs on the machine shares this role, so `installed.json` is a record and no protection against that OS.
 Never grant guests write access to membership, `used/`, `teams/`, `membership.lock`, `prepare`,
 `hold`, scripts or definitions. Protect the bucket tag and bind access to the intended bucket and ID.
 
@@ -578,8 +636,9 @@ Treat access to change scripts and definitions as root access on the machines th
 - `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` on `definitions/<name>/definition.env`, `scripts/<name>`, and under
   `instances/<id>/` on `hold`, `status`, `boot/*`, `disk1/definition.env`, `disk1/install`, `disk1/nextboot`,
   `disk2/definition.env`, `disk2/install`, and `disk2/nextboot`, plus `s3:ListBucket` on the bucket.
+  `disk1/installed.json` and `disk2/installed.json` need `s3:GetObject` only.
   `instance forget` also needs delete access to any other objects under the retired instance prefix.
-- For membership, grant read, write and delete access to `membership.lock`, role ID files and definitions under
+- For membership, grant read, write and delete access to `membership.lock`, `.created_at`, role ID files and definitions under
   `teams/`, and on `prepare`, `unassigned`, `unassigned/*` and `assigned/*` under authorized instance prefixes.
   Allow reads across the scopes needed to check references and select candidates.
 - Allow `s3:GetObject` on `used/*`. Allow `s3:PutObject` only for conditional creation with
@@ -588,8 +647,12 @@ Treat access to change scripts and definitions as root access on the machines th
 - `ec2:RebootInstances` for `--reboot`, `instance reboot`, and workflow commands that reboot
 - `ssm:DescribeInstanceInformation`, optional for `instance list` and `instance show`. Without it `SSM` is
   `not read`. Workflows also use it to see that SSM pinged after a new status. That wait is not an SSM session.
-- For `check` and installs that pull a private ECR image, the same `ecr` rights as the instance role. Without them
-  the image is `not checked`.
+- `ssm:SendCommand` on the document `AWS-RunShellScript` and the authorized instances, and `ssm:GetCommandInvocation`,
+  for `instance verify` and the machine page of the UI. The Go utility only reads one file with it. The AWS right itself
+  is not that narrow: whoever holds it can run any command as root on these instances. Without it, installs and boots
+  still work and stay unverified.
+- For `check` and every install from a private ECR image, the same `ecr` rights as the instance role. Without them
+  `check` says `not checked`, and an install is refused because its digests are unknown.
 
 Enable bucket versioning to retain prior object versions. Restoring request files cannot undo a disk wipe.
 
@@ -620,7 +683,8 @@ lists `workflow boot`, `workflow deploy`, or `workflow resume` as next steps.
 than the request and SSM recorded a ping after the upload. Watch uses the S3 modification time for
 the upload. Stage 1 reports `starts` for the requested OS disk. The memory OS reports `stays` for a
 memory OS request. A later watch can still report `done` when the ping is now stale or SSM has lost
-contact. Watch verifies neither stage 2 nor service health. [Check both before deploying](#deploy-and-roll-back).
+contact. Watch does not say which installation runs. Use `instance verify` for that, and check the
+service itself [before deploying](#deploy-and-roll-back).
 With `--once` the Go utility polls once and returns `0` for done, `1` for failure, `2` for a read error
 or `3` for pending.
 
@@ -638,6 +702,8 @@ Run `workflow watch` afterward to follow the same request.
 - Stage 2 hangs or never answers SSM after it should be up. Use `workflow repair`, inspect on the memory OS, then
   `workflow deploy` to the bad disk or `workflow boot` to the good one.
 - `STATUS` is `stays` and `STATUS_LOG` says stage 1 could not start the OS. Fix settings or redeploy that disk.
+- EC2 refused the reboot after the request was written. The request is still in S3, and an install in it wipes its disk
+  at any later reboot. Reboot again with `workflow resume`, or cancel it with `instance boot ID --disk 0`.
 - `STATUS` is `runs` and `STATUS_LOG` names the first registry or S3 error, such as `connection refused`,
   after the memory OS retries once. Further retries do not refresh status. Registry or S3 may stay unreachable.
   The memory OS retries by itself until they answer.
@@ -681,6 +747,10 @@ Click a row in the list or a machine name on the map to open one machine. Switch
 `in sync` means the report matches the request and nothing newer is waiting. A matching report and a recent
 SSM ping still leave [the installed OS and application to verify](#deploy-and-roll-back).
 
+The top of the page shows disk 0 and each OS disk with the OS that is installed on it. It cannot be changed there.
+**Active** marks the disk that runs now. Without a fresh report and a fresh SSM ping nothing is marked, and the page
+says why. An install that waits in S3 is a line of its own. A change of a definition does not change what is installed.
+
 The page opens the stage associated with the last report. Without a report, all three stages start closed.
 Click a stage to inspect it. Opening a stage leaves the boot request unchanged.
 
@@ -688,58 +758,63 @@ Click a stage to inspect it. Opening a stage leaves the boot request unchanged.
 * Stage 1 shows which disk it tried to start and the configured boot settings.
 * Stage 2 shows the last reported and configured OS images and the configured boot scripts. Stage 2 sends no boot report.
 
-Use **Refresh** to read the machine again. The report age measures time since the upload to S3.
-The SSM ping age measures time since the agent last contacted SSM. Neither age measures how long an install has been running.
+The page reads the machine again by itself, every 3 seconds during a request and every 30 seconds otherwise.
+The report age measures time since the upload to S3. The SSM ping age measures time since the agent last contacted SSM.
+Neither age measures how long an install has been running.
 
-**Roles and standby.** Open **Standby** to create a role with a shared definition or use **Enroll from tags**
-for a new, clean launch. On an **Unassigned · Ready** machine, use **Reserve** to change its pool or select an
+**Teams, applications and roles.** Open **Teams** and press **Add team**. Open the team to add an application, and the
+application to add a role with its shared definition. Each page adds one child to the parent that is open, and deletes
+only what is empty. A role page also changes the default definition, after it shows the machines in scope.
+
+**Standby.** Open **Standby** and use **Enroll from tags** for a new, clean launch. On an **Unassigned · Ready** machine, use **Reserve** to change its pool or select an
 **Application role** and press **Assign role**. Check the instance ID before confirming.
 
-![Assigned machine showing the first install and boot steps](docs/images/standby-preparing.png)
+![Assigned machine before its first install](docs/images/standby-preparing.png)
 
-When the card says **Assigned · Preparing**, open the machine and press **Install**. For the
-[first install](#deploy-and-roll-back), choose one OS disk and **Stay in the memory OS after install**.
-Select **Reboot now**. Wait for a new `stays` report showing the expected image on that disk and no pending
-requests. Then use **Boot** to select the verified disk and reboot. Setup and Deploy are unavailable during preparation.
+When the card says **Assigned · Preparing**, open the machine and press **Install**. The first install is like every
+other one, and the machine boots the disk when it is done.
 
-**Choose the disk before you wipe.** After preparation, Install asks which OS disk to wipe (`1`, `2`, or `1,2`) and whether to boot
-afterward. Deploy in Workflows refuses to run until the Disk menu is `1` or `2`. The CLI may pick the inactive disk when
-it is sure which disk runs. The UI never does.
-
-**Overwrite and rollback.** Install and Deploy replace the whole request: any hold, install and nextboot already set,
-including a queued install on the other disk. Boot with disk `0` cancels pending installs and selects the memory OS.
-Boot with disk `1` or `2` starts that OS without reinstalling. That is the rollback when the other disk still has the
-old version.
-
-**One machine: instance actions and workflows.** Hold, Clear hold, Boot and Install write S3. Boot opens disk `0`, `1`
-or `2`. Install opens disk and after-install choices. Reboot writes no S3 file. It asks EC2 to reboot with the request
-that is already there. Workflows write S3, reboot once through EC2 when the instance runs, then poll
-`GET /api/workflows/ID/watch` every three seconds until done or failed. Advice runs `workflow ID` without writing. Repair
-asks once like the other workflows. It never opens the second dialog for `--yes`.
-
-Example: disk 1 runs `web-v41`, disk 2 is attached and empty. Pick Disk `2`, definition `web-v42`, leave After deploy at
-boot the new OS, and press Deploy. Confirm the wipe. Workflow watch ends when status is newer than the request, says
-`starts` with `BOOT=disk2`, and SSM has pinged after that upload.
-
-Example: roll back without reinstalling. Pick Disk `1`, Boot now, confirm. Pending installs on both disks are cleared.
-
-Example: both disks need a new baseline. Setup wipes every attached OS disk, installs each, and boots disk 1. Use only after
-preparation when you accept losing both installed systems.
+**Two actions on one machine.** A machine page has **Install** and **Boot**. Both ask for the disk first, and no disk
+is selected for you.
 
 ![One machine](docs/images/machine.png)
 
+**Install** erases one disk, installs a shared definition there and boots that disk.
+
+| OS disks | Running now | You can install on |
+|---|---|---|
+| 1 and 2 | disk 1 | disk 2 |
+| 1 and 2 | disk 2 | disk 1 |
+| 1 and 2 | the memory OS | disk 1 or disk 2 |
+| 1 only | the memory OS or disk 1 | disk 1. The page warns again when it runs |
+
+When nobody can tell which OS runs, Install is refused. Boot disk 0 first. The CLI does not have these limits.
+
 ![The install question](docs/images/install-confirm.png)
 
-The confirm dialog names the machine, says which disk or disks are wiped, and offers Reboot now when EC2 shows running.
-Cancel sends nothing. A second dialog appears when the API answers with `need_yes`, the same warnings as `--yes` on the CLI.
+The dialog names the machine, the disk, the installed OS and the new one, as the Go utility reads them when you press
+Continue. They can differ from the page behind it when somebody changed the definition or the machine. Cancel writes nothing. After you confirm, the
+Go utility checks the machine again, writes the request and asks EC2 to reboot. If the machine changed since the
+preview, nothing is written and you review a new preview. A confirmed request cannot be cancelled in the UI.
 
-**One machine at a time.** The browser sends each install, boot, hold or reboot for one instance.
-Use the Go CLI for a batch. Open `#/machines?def=NAME` to find the machines that reference a definition.
+**Boot** installs nothing. Disk 0 is the memory OS with `hold`, and it stays there until you boot an OS. Disk 1 or 2 starts
+the OS that is installed there and removes `hold`. The other disk still has its OS after an install, so booting it is the
+rollback. Shared data on `/data` does not roll back.
 
-Click disk 0 to inspect the memory OS. Click disk 1 or 2 to choose a definition for that disk.
-Choose **Review change** and check the instance ID, disk and image references before confirming.
-The machine page also asks before saving a definition or changing an image override.
-Saving does not start an install. A queued install may use the new settings.
+On a standby machine, disk 0 replaces the standby hold with the emergency hold, and nobody can assign the machine any more.
+The dialog warns about it. For an ordinary reboot that keeps the machine in standby, use EC2:
+`aws ec2 reboot-instances --instance-ids ID`.
+
+**Follow the request.** The page shows a request as in progress, failed or too late, from S3 and SSM. You can close the page
+and open it again. While a request is in progress both buttons are off. A request that failed or took too long can leave
+its install in S3, and the page then says that the disk may be wiped at the next boot. If EC2 refuses the reboot, the
+request also stays in S3, and the page waits up to 10 minutes before it offers another action.
+
+When an installed OS runs, the page asks it once per boot which installation it is, as `instance verify` does, and shows
+[Verified, Mismatch or Unverified](#the-status).
+
+**Everything else is in the CLI**: hold without a reboot, both disks at once, a reboot alone, settings of one disk, batches.
+Open `#/machines?def=NAME` to find the machines that reference a definition.
 
 ![A definition](docs/images/definition.png)
 
@@ -758,7 +833,7 @@ The user stories that `task ui-test` runs are in [docs/user-stories.md](docs/use
 
 The API lives under `/api` on the same loopback server. Reads return JSON from the matching `ec2-install-boot ... --json`
 command. Writes return `{"output":"..."}` with the CLI lines. For a single instance reboot, Go also returns
-`status_before_reboot` when S3 already had a status report. The UI waits for a newer report before it stops watching.
+`status_before_reboot` when S3 already had a status report.
 Failures return `{"error":"...","output":"..."}` when the
 CLI printed lines. When the command would continue with `--yes`, the status is `409` and `"need_yes": true` is set. A
 definition or script changed since your read is `412`. Bad input is `400`. AWS errors are `502`. Invalid JSON is `400`.
@@ -775,6 +850,8 @@ Paths with no handler are `404`. An unknown `ACTION` on `POST /api/instances/ACT
 | `GET /api/check` | Findings JSON |
 | `GET /api/instances` | All machines. `?definition=NAME` filters |
 | `GET /api/instances/ID` | One machine, same fields as `instance show --json` |
+| `GET /api/teams` | Array of teams with `TEAM`, `EXISTS`, `CREATED_AT` and `PROBLEM` |
+| `GET /api/applications` | Array of applications with `APPLICATION` and the same fields |
 | `GET /api/roles` | Array of application roles with `ROLE`, `ROLE_ID`, `DEFINITION` and `PROBLEM` |
 | `GET /api/standby` | Array of all known IDs with `INSTANCE_ID`, `NAME`, `EC2_STATE`, `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `POOL_TAG`, `ROLE_TAG`, `PROBLEM`, `USED` and booleans `ENROLLABLE`, `READY`, `PREPARING` |
 | `GET /api/definitions` | Definition names |
@@ -794,14 +871,17 @@ On the standby list, `USED` is true for a claimed ID, false for an unclaimed ID 
 cannot verify the claim. Only `ENROLLABLE: true` offers enrollment. The Go utility checks again on submission.
 
 Instance list and show include `MEMBERSHIP`, `ROLE`, `ROLE_ID`, `USED` and `PREPARING`. If the Go utility cannot read membership, `USED` is `null`. See `ERRORS` for problems.
-`ALLOWED_ACTIONS` lists actions permitted by membership and preparation. `ACTION_LIMIT` explains restrictions.
-`BOOT_TARGETS` lists permitted disk numbers as strings, including `"0"` for the memory OS when allowed.
+`ACTION_LIMIT` explains what membership and preparation do not allow now.
 `DEFINITION_NAMES` lists the distinct definitions used by the disks and the verified role.
 Use lowercase team/application/role paths. A pool starts with `unassigned` and may include the first one,
 two or all three components of a role path.
 
 | Method and path | JSON body |
 |---|---|
+| `POST /api/teams/create` | `{"team":"data"}` |
+| `POST /api/teams/delete` | `{"team":"data","yes":true}` |
+| `POST /api/applications/create` | `{"application":"data/db"}` |
+| `POST /api/applications/delete` | `{"application":"data/db","yes":true}` |
 | `POST /api/roles/create` | `{"role":"data/db/server","definition":"web"}` |
 | `POST /api/roles/set` | `{"role":"data/db/server","definition":"web"}` |
 | `POST /api/roles/delete` | `{"role":"data/db/server","yes":true}` |
@@ -818,7 +898,28 @@ Enrollment confirms a new, clean, trusted launch at the EC2 pool or role ID tag.
 Omit `id` for automatic assignment. If the Go utility selects a different instance
 when you confirm, the approval no longer applies.
 
+**Install and Boot of the machine page**
+
+`GET /api/instances/ID` has `INSTALL_CHOICES` and `BOOT_CHOICES`, one entry per disk with `disk`, `refusal` and
+`warning`. An empty `refusal` means that the disk is possible now.
+
+| Method and path | JSON body |
+|---|---|
+| `POST /api/machines/ID/install` | `{"disk":"2","definition":"web"}` |
+| `POST /api/machines/ID/boot` | `{"disk":"0"}`. Disk 0 sets `hold` |
+| `POST /api/machines/ID/verify` | `{}`. Returns the fields of `instance verify --json` with status `200` for each result |
+
+The first install or boot request writes nothing. It returns `409` with the preview, `"need_yes":true` and a
+`confirmation`. Its `preview` object has the facts to show: `instance_id`, `name`, `disk`, `installed` (the image on the
+disk now, `unknown` or empty), `active` (an install erases the running OS), `replacement` (the image of an install) and
+`warning`. Repeat the body with `"yes":true` and the same `confirmation`. The Go utility checks the choice again
+and returns `412` when any of these facts, the last report, the request files or the images changed. This includes disk 0. The
+CLI commands `instance hold` and `workflow repair` need no preview. A `502` after the confirmation can mean that the request is
+in S3 without a reboot.
+
 **Instance settings and actions**
+
+The UI does not use the routes below that write to an instance. They serve other clients.
 
 For instance and workflow actions, a `409` with `"need_yes":true` may include a `confirmation` string.
 After approval, repeat the same request with `"yes":true` and copy `confirmation` exactly when supplied.
@@ -839,8 +940,7 @@ Omit `confirmation` otherwise. On `412`, read the reason and request a fresh pre
 | `reboot` | `instance reboot`. No S3 write |
 | `forget` | `instance forget` |
 
-When an instance action requests a reboot, the UI polls `GET /api/instances/ID` for up to five minutes.
-It waits for a newer boot report and two stable reads. The UI skips the SSM check here.
+After a reboot, poll `GET /api/instances/ID` until `PROGRESS` is no longer `pending`.
 
 **Definitions and scripts**
 
@@ -855,8 +955,7 @@ Each setting value must fit on one line.
 
 `POST /api/workflows/ID/ACTION` where `ACTION` is `setup`, `deploy`, `boot`, `repair`, or `resume`. Body may include
 `yes`, `confirmation`, `disk` (`boot` and `deploy`), `boot` (`deploy` only, boot disk after install), `definition` (`setup` and `deploy`).
-Each POST is `workflow … --no-wait`. The output tells you to run `workflow watch`. The UI then calls watch once every
-three seconds until code is not `3`. `repair` does not take `yes`. `boot` requires `disk`.
+Each POST is `workflow … --no-wait`. Then call watch every few seconds until the code is not `3`. `repair` does not take `yes`. `boot` requires `disk`.
 
 Omit optional `disk`, `boot` and `definition` fields to use the command defaults. The API rejects an empty string
 or JSON `null` for these fields. An empty string inside `keys` still removes a setting.
@@ -946,7 +1045,9 @@ company's OAuth 2 server. Each action has its own path, so the authorizer can al
 
 | Method and path | What it does |
 |---|---|
-| `GET /api/...` | Reads: the bucket, check, machines, roles, standby, definitions, scripts, workflow advice, one workflow watch |
+| `GET /api/...` | Reads: the bucket, check, machines, teams, applications, roles, standby, definitions, scripts, workflow advice, one workflow watch |
+| `POST /api/machines/ID/install`, `/boot`, `/verify` | The machine page of the UI. The machine is in the path. |
+| `POST /api/teams/create`, `/delete`, `POST /api/applications/create`, `/delete` | Manage teams and applications |
 | `POST /api/instances/install`, `/boot`, `/hold`, `/clear-hold`, `/reboot`, `/forget` | Instance writes. `install` and `boot` take `disk`. `reboot` changes no S3 object. `yes` and `reboot` are in the JSON body. |
 | `POST /api/workflows/ID/setup`, `/deploy`, `/boot`, `/repair`, `/resume` | One workflow on one machine. Each is `--no-wait`. `deploy` and `boot` take `disk`. |
 | `POST /api/roles/create`, `/set`, `/delete` | Manage application roles |
@@ -1066,9 +1167,21 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       Change the keys given and keep the others. An empty value removes a key: --transition=
   definition delete NAME
       Refused while an instance uses it.
+  team list [--json]
+      EXISTS is no for a path that roles use and that has no .created_at.
+  team create TEAM
+      Write teams/TEAM/.created_at. An empty team stays until you delete it.
+  team delete TEAM [--yes]
+      Refused while the team has an application.
+  application list [--json]
+  application create TEAM/APPLICATION
+      The team must exist.
+  application delete TEAM/APPLICATION [--yes]
+      Refused while the application has a role.
   role list [--json]
   role create ROLE --definition NAME
-      ROLE is a lowercase team/application/role path. NAME is a shared definition.
+      ROLE is a lowercase team/application/role path. NAME is a shared definition. The application must exist.
+      Run it again to finish a role that lacks its ID or its definition.
   role set ROLE --definition NAME
   role delete ROLE [--yes]
   standby list [--json]
@@ -1103,6 +1216,9 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       The next boot stays in stage 0, with SSM, and touches no disk.
   instance clear-hold ID... [--reboot] [--yes]
   instance reboot ID... [--yes]
+  instance verify ID [--json]
+      Read /etc/ec2-install-boot.json in the OS that runs, through SSM, and compare it with diskN/installed.json.
+      Fails unless they are the same. It does not check the services of the OS.
   instance forget ID...
       Delete the folder of an instance that EC2 shows as terminated. It does not terminate anything.
   workflow ID
@@ -1134,6 +1250,10 @@ On the instance, with the bucket from its tags:
       Write an object of the bucket to stdout.
   self delete KEY
       Delete a bucket object except protected membership, role, preparation, use and lock keys.
+  self installation disk1|disk2 INSTALL_ID
+      Write the identity in diskN/install to stdout. Fail when the request has another ID.
+  self installed disk1|disk2 FILE
+      Write FILE as diskN/installed.json after the install is complete.
   self status runs|stays|starts [BOOT DISK1 DISK2]
       Write instances/<id>/status, with the last lines of the boot service.
   self boot disk1|disk2

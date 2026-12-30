@@ -544,7 +544,7 @@ func TestPlanWorkflowResumeBothInstallPartialRetry(t *testing.T) {
 	// Disk 1 finished. Retrying disk 2 must not wipe disk 1 a second time.
 	delete(m.files, "disk1/install")
 	plan = planWorkflowResume(ctx, m, true, workflowTestAccount().evaluateOperator)
-	if plan.Refusal != "" || plan.Request != (operatorRequest{install: 2, nextboot: 2}) {
+	if plan.Refusal != "" || plan.Request != (operatorRequest{install: 2, nextboot: 2, keep: true}) {
 		t.Fatalf("partial retry: %+v", plan)
 	}
 	delete(m.files, "disk2/install")

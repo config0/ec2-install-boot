@@ -92,6 +92,9 @@ func (s *uiServer) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/instances", s.handleInstanceList)
 	mux.HandleFunc("GET /api/instances/{id}", s.handleInstanceShow)
 	mux.HandleFunc("POST /api/instances/{action}", s.handleInstanceAction)
+	mux.HandleFunc("POST /api/machines/{id}/install", s.handleMachineAction("install"))
+	mux.HandleFunc("POST /api/machines/{id}/boot", s.handleMachineAction("boot"))
+	mux.HandleFunc("POST /api/machines/{id}/verify", s.handleMachineVerify)
 	mux.HandleFunc("PUT /api/instances", s.handleInstanceSet)
 	mux.HandleFunc("GET /api/definitions", s.handleDefinitionList)
 	mux.HandleFunc("GET /api/definitions/{name}", s.handleDefinitionShow)
@@ -166,6 +169,64 @@ func (s *uiServer) handleInstanceShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.readJSON(w, r, instanceShow, func(c *call) { c.args = []string{id} })
+}
+
+// machineBody is what the page of one machine sends for Install and Boot.
+type machineBody struct {
+	Disk         jsonDisk         `json:"disk"`
+	Definition   jsonDefinition   `json:"definition"`
+	Yes          bool             `json:"yes"`
+	Confirmation jsonConfirmation `json:"confirmation"`
+}
+
+func (s *uiServer) handleMachineAction(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var body machineBody
+		err := decodeBody(r, &body)
+		if err == nil {
+			err = validIDs([]string{id})
+		}
+		if err == nil && (action == "install") != (body.Definition != "") {
+			err = errors.New("install needs a definition, and boot takes none")
+		}
+		if err == nil && body.Definition != "" {
+			err = validDefinition(string(body.Definition))
+		}
+		if err != nil {
+			writeAPIFail(w, err, "")
+			return
+		}
+		s.writeCommand(w, r, func(ctx context.Context, c *call) error {
+			if err := c.setOperatorBootDisk(string(body.Disk)); err != nil {
+				return err
+			}
+			return c.pageAction(ctx, action)
+		}, func(c *call) {
+			c.args, c.definition = []string{id}, string(body.Definition)
+			c.yes, c.confirmation = body.Yes, string(body.Confirmation)
+		})
+	}
+}
+
+// handleMachineVerify runs one read-only command on the machine, so it is a POST. The command ends with an
+// error unless the install is verified, but the answer is what the page shows.
+func (s *uiServer) handleMachineVerify(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := decodeBody(r, &struct{}{})
+	if err == nil {
+		err = validIDs([]string{id})
+	}
+	if err != nil {
+		writeAPIFail(w, err, "")
+		return
+	}
+	data, err := jsonCommand(r.Context(), s.account.fresh(), instanceVerify, func(c *call) { c.args = []string{id} })
+	if err != nil && len(data) == 0 {
+		writeAPIFail(w, err, "")
+		return
+	}
+	writeRaw(w, data)
 }
 
 func (s *uiServer) handleInstanceAction(w http.ResponseWriter, r *http.Request) {

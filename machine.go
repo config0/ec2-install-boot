@@ -3,9 +3,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +26,31 @@ type answer struct {
 
 // lookupKeysAt is the definition lookup through a reader only. The operator and the memory OS share it.
 func lookupKeysAt(ctx context.Context, s reader, ownKey, role string) (answer, error) {
+	return lookupWithImages(ctx, s, ownKey, role, nil)
+}
+
+// lookupPendingInstall is the lookup for an install that waits in S3. The operator confirmed the images in the
+// request, so they count and those of the definition files do not. Scripts and the other settings are still live.
+// A mistake in the request is part of the answer, and the installation is then empty.
+func lookupPendingInstall(ctx context.Context, s reader, id, role string, disk int) (answer, installation, error) {
+	ownKey, key := instanceDiskDefinitionFile(id, disk), instanceFile(id, installFile(disk))
+	body, _, err := s.get(ctx, key)
+	if err != nil {
+		return answer{}, installation{}, err
+	}
+	install, wrong := parseInstallation(key, body)
+	if wrong != nil {
+		w, err := lookupKeysAt(ctx, s, ownKey, role)
+		w.noInstall = append(w.noInstall, wrong.Error())
+		return w, installation{}, err
+	}
+	w, err := lookupWithImages(ctx, s, ownKey, role, map[string]setting{
+		"STAGE1_IMAGE": {install.Stage1Image, key}, "STAGE2_IMAGE": {install.Stage2Image, key}})
+	return w, install, err
+}
+
+// lookupWithImages puts images over what the files say, before it looks for mistakes.
+func lookupWithImages(ctx context.Context, s reader, ownKey, role string, images map[string]setting) (answer, error) {
 	var w answer
 	files, err := filesOf(ctx, s, ownKey, role)
 	var wrong mistake
@@ -35,6 +62,8 @@ func lookupKeysAt(ctx context.Context, s reader, ownKey, role string) (answer, e
 		return w, err
 	}
 	w.found = settings(files)
+	live := maps.Clone(w.found)
+	maps.Copy(w.found, images)
 	w.noInstall = present(noImage(w.found, files))
 	for _, key := range scriptKeys {
 		list := w.found[key]
@@ -59,18 +88,20 @@ func lookupKeysAt(ctx context.Context, s reader, ownKey, role string) (answer, e
 		}
 	}
 	for _, key := range []string{"STAGE1_IMAGE", "STAGE2_IMAGE"} {
-		s := w.found[key]
-		if s.value == "" {
-			continue
-		}
-		if strings.HasPrefix(s.value, "-") {
-			w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: looks like a command-line flag", s.from, key, s.value))
-			w.invalidImage = true
-			continue
-		}
-		if _, err := name.ParseReference(s.value); err != nil {
-			w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: %v", s.from, key, s.value, err))
-			w.invalidImage = true
+		// A value that is not an image stays a mistake, also when an install uses the images of its request.
+		for _, s := range []setting{live[key], images[key]} {
+			if s.value == "" {
+				continue
+			}
+			if strings.HasPrefix(s.value, "-") {
+				w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: looks like a command-line flag", s.from, key, s.value))
+				w.invalidImage = true
+				continue
+			}
+			if _, err := name.ParseReference(s.value); err != nil {
+				w.noInstall = append(w.noInstall, fmt.Sprintf("%s: %s is %q: %v", s.from, key, s.value, err))
+				w.invalidImage = true
+			}
 		}
 	}
 	return w, nil
@@ -100,6 +131,7 @@ type machine struct {
 	known           bool                 // EC2 knows the instance
 	files           map[string]time.Time // the files in instances/<id>/, and when each was written
 	hold            bool
+	planned         int      // a preview: the disks whose install request is not in S3 yet, 1 and 2 as bits
 	holdVersion     object   // from the initial listing for conditional operator writes
 	requestVersions []string // marker names, times and ETags from the same listing
 	answer
@@ -364,6 +396,19 @@ func (a *account) blind(m machine) string {
 	return ""
 }
 
+// pendingInstall is the identity in diskN/install.
+func (a *account) pendingInstall(ctx context.Context, m machine, disk int) (installation, error) {
+	return a.installationIn(ctx, instanceFile(m.id, installFile(disk)))
+}
+
+func (a *account) installationIn(ctx context.Context, key string) (installation, error) {
+	data, _, err := a.get(ctx, key)
+	if err != nil {
+		return installation{}, err
+	}
+	return parseInstallation(key, data)
+}
+
 func operatorInstallPending(m machine) bool {
 	_, a := m.files["disk1/install"]
 	_, b := m.files["disk2/install"]
@@ -430,9 +475,7 @@ type operatorView struct {
 	member            membership
 	used              any // nil when the Go utility could not verify the claim
 	preparing         bool
-	allowedActions    []string
 	actionLimit       string
-	bootTargets       []string
 	state             int
 	errs, warns       []string
 	sync              string
@@ -587,36 +630,12 @@ func appendUnique(dst []string, items ...string) []string {
 	return dst
 }
 
-// actionPermissions describes the membership and preparation checks for the UI.
-// Commands still check the selected disks and settings before writing. A broken
-// install definition must not prevent a boot or a settings correction.
-func (v *operatorView) actionPermissions(m machine) {
-	v.allowedActions = []string{"hold"}
-	v.bootTargets = []string{}
-	if workflowMustBeRunning(m) == "" {
-		v.allowedActions = append(v.allowedActions, "repair")
+// ownerProblem is why membership or preparation permits no action except hold.
+func ownerProblem(m machine) string {
+	if why := assignmentProblem(m); why != "" {
+		return why
 	}
-	v.actionLimit = assignmentProblem(m)
-	if v.actionLimit == "" {
-		v.actionLimit = m.prepareProblem
-	}
-	if v.actionLimit != "" {
-		return
-	}
-
-	v.allowedActions = append(v.allowedActions, "set", "install", "boot")
-	for disk := 0; disk <= 2; disk++ {
-		if preparationProblem(m, operatorRequest{boot: disk}) == "" {
-			v.bootTargets = append(v.bootTargets, fmt.Sprint(disk))
-		}
-	}
-	v.actionLimit = workflowMembershipProblem(m)
-	if v.actionLimit == "" {
-		v.allowedActions = append(v.allowedActions, "clear-hold", "install-both", "install-boot", "setup", "deploy", "workflow-boot", "resume")
-	}
-	if m.state == "running" && (!v.preparing || v.state == 5 || v.state == 8) {
-		v.allowedActions = append(v.allowedActions, "reboot")
-	}
+	return m.prepareProblem
 }
 
 func (a *account) operatorView(ctx context.Context, m machine) (operatorView, error) {
@@ -627,7 +646,7 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	_, hold := m.files["hold"]
 	v := operatorView{
 		member:        m.member,
-		preparing:     filePresent(m.files, "prepare"),
+		preparing:     m.stillPreparing(),
 		state:         state,
 		errs:          append([]string{}, errs...),
 		warns:         append([]string{}, warns...),
@@ -641,8 +660,8 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 		statusWord:    m.status.word,
 		statusCommit:  m.status.commit,
 		statusLog:     append([]string{}, m.status.lines...),
+		actionLimit:   cmp.Or(ownerProblem(m), prepareIdleProblem(m)),
 	}
-	v.actionPermissions(m)
 	if !m.memberUnread {
 		v.used = m.member.Used
 	}
@@ -677,8 +696,11 @@ func (a *account) operatorView(ctx context.Context, m machine) (operatorView, er
 	if m.known {
 		v.errs = appendUnique(v.errs, a.blind(m))
 	}
-	v.errs = appendUnique(v.errs, m.mistakes()...)
-	if v.disk2Active {
+	// evaluateOperator has checked a waiting install with its own images.
+	if !v.disk1Install {
+		v.errs = appendUnique(v.errs, m.mistakes()...)
+	}
+	if v.disk2Active && !v.disk2Install {
 		v.errs = appendUnique(v.errs, v.disk2Settings.mistakes()...)
 	}
 	if w := mixedPair(v.disk1Settings.found); w != "" {
@@ -710,9 +732,7 @@ func (v operatorView) operatorFields(detail bool) record {
 		{"ROLE_ID", v.member.RoleID},
 		{"USED", v.used},
 		{"PREPARING", v.preparing},
-		{"ALLOWED_ACTIONS", v.allowedActions},
 		{"ACTION_LIMIT", v.actionLimit},
-		{"BOOT_TARGETS", v.bootTargets},
 		{"SYNC", v.sync},
 		{"STATE", v.state},
 		{"STATUS", v.statusWord},

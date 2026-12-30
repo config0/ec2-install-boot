@@ -307,10 +307,16 @@ func definitionDeleteLocked(ctx context.Context, c *call) error {
 		users = append(users, user)
 		advice = append(advice, lines...)
 	}
-	// A role can still need the definition before its first assignment.
-	roles, err := c.roleCatalog(ctx)
+	// A role can reference the definition before its ID has been written.
+	h, err := c.hierarchy(ctx)
 	if err != nil {
 		return fmt.Errorf("nothing was deleted: %w", err)
+	}
+	roles := maps.Clone(h.roles)
+	for role, id := range h.incomplete {
+		if id == "" {
+			roles[role] = ""
+		}
 	}
 	for _, role := range slices.Sorted(maps.Keys(roles)) {
 		shared, err := roleDefinitionName(ctx, c, role)
@@ -319,7 +325,11 @@ func definitionDeleteLocked(ctx context.Context, c *call) error {
 		}
 		if name == "default" || name == shared {
 			users = append(users, roleFile(role))
-			advice = append(advice, fmt.Sprintf("ec2-install-boot role set %s --definition OTHER", role))
+			if roles[role] == "" {
+				advice = append(advice, incompleteProblem(role, ""))
+			} else {
+				advice = append(advice, fmt.Sprintf("ec2-install-boot role set %s --definition OTHER", role))
+			}
 		}
 	}
 	if users != nil {

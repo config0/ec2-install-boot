@@ -23,10 +23,11 @@ const (
 
 // workflowWatchResult is one reusable outcome of workflow watch for the CLI and for --once exits later.
 type workflowWatchResult struct {
-	Verdict workflowWatchVerdict
-	Reason  string
-	Log     []string
-	NextCmd string
+	Verdict  workflowWatchVerdict
+	TimedOut bool // failed because nothing happened in time, not because the machine said so
+	Reason   string
+	Log      []string
+	NextCmd  string
 }
 
 // workflowWatchContext is the request the operator started, or what standalone watch inferred from S3.
@@ -211,11 +212,14 @@ func evaluateWorkflowWatch(id string, m machine, ssm time.Time, ctx workflowWatc
 		}
 	}
 	prog.observe(m, ssm, ctx)
-	if reason, yes := workflowWatchInstallOverdue(m, ctx, now); yes {
-		return workflowWatchFail(id, m, reason)
+	reason, late := workflowWatchInstallOverdue(m, ctx, now)
+	if !late {
+		reason, late = prog.hearOverdue(now)
 	}
-	if reason, yes := prog.hearOverdue(now); yes {
-		return workflowWatchFail(id, m, reason)
+	if late {
+		r := workflowWatchFail(id, m, reason)
+		r.TimedOut = true
+		return r
 	}
 	return workflowWatchResult{Verdict: workflowWatchPending}
 }

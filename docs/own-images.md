@@ -48,24 +48,22 @@ export EC2_INSTALL_BOOT_BUCKET=my-bucket AWS_REGION=eu-west-1
 ec2-install-boot definition create web \
   --stage1-image 'docker.io/YOUR_NAME/my-boot-image:<commit>-stage1' \
   --stage2-image 'docker.io/YOUR_NAME/my-boot-image:<commit>-stage2'
+ec2-install-boot team create ops
+ec2-install-boot application create ops/web
 ec2-install-boot role create ops/web/server --definition web
 ```
 
 Follow the [README launch and enrollment steps](../README.md#deploy-and-roll-back) to assign a ready standby instance to `ops/web/server`. Verify the assignment, image pair and `PREPARING=true` with `instance show`.
 
-The first install wipes disk 1. Omit `--boot` so the memory OS stays in memory for verification.
+The first install wipes disk 1 and boots it. `instance verify` then asks the running OS which installation it is.
 
 ```bash
 ec2-install-boot check
-ec2-install-boot instance install i-0abc123 --disk 1 --reboot
-ec2-install-boot instance show i-0abc123
+ec2-install-boot workflow deploy i-0abc123 --disk 1
+ec2-install-boot instance verify i-0abc123
 ```
 
-Wait for a fresh `stays` report showing your image on disk 1 and no pending requests. Select disk 1 explicitly so the Go utility clears `prepare`.
-
-```bash
-ec2-install-boot instance boot i-0abc123 --disk 1 --reboot
-```
+The memory OS writes `/etc/ec2-install-boot.json` into every OS that it installs. An own image needs nothing for it but `cat` and the SSM agent.
 
 ## Private images in ECR
 

@@ -123,11 +123,11 @@ func TestUnreachable(t *testing.T) {
 		{"the download of a layer breaks off", func() error { return export(t.Context(), broken, io.Discard) }, true},
 		{"the registry answers 503", func() error { return exportFrom(always(t, 503)) }, true},
 		{"the pull limit is used up", func() error { return exportFrom(always(t, 429)) }, true},
-		{"the pull limit is used up at the lookup", func() error { return lookup(t.Context(), always(t, 429)+"/x:1") }, true},
+		{"the pull limit is used up at the lookup", func() error { _, err := lookup(t.Context(), always(t, 429)+"/x:1"); return err }, true},
 		{"the registry is not there", func() error { return exportFrom(closedPort(t)) }, true},
 		{"the registry answers 401", func() error { return exportFrom(always(t, 401)) }, false},
 		{"the image does not exist", func() error { return exportFrom(host) }, false},
-		{"the lookup of an image that does not exist", func() error { return lookup(t.Context(), host+"/x:1") }, false},
+		{"the lookup of an image that does not exist", func() error { _, err := lookup(t.Context(), host+"/x:1"); return err }, false},
 		{"stdout is closed", func() error { return export(t.Context(), ok, failingWriter{}) }, false},
 		{"time out", func() error { return fmt.Errorf("x: %w", context.DeadlineExceeded) }, true},
 		{"a bad image name", func() error { return export(t.Context(), "UPPER/x", io.Discard) }, false},
@@ -146,7 +146,7 @@ func TestUnreachable(t *testing.T) {
 			}
 		})
 	}
-	if err := lookup(t.Context(), ok); err != nil {
+	if _, err := lookup(t.Context(), ok); err != nil {
 		t.Errorf("an image that is there: %v", err)
 	}
 }
