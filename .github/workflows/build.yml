@@ -5,18 +5,65 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: What to run
+        type: choice
+        required: true
+        default: Build only
+        options:
+          - Build only
+          - Extensive tests
 
 permissions:
   contents: read
 
-# A new push to a pull request ends its older run. On main a run that has started always finishes, and the
-# next one waits for it: the tags that move (latest, disk, cli) then end on the newest commit.
+# Serialize main pushes. A manual run must never replace a pending publication.
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Choose tests
+        id: select
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          REQUEST: ${{ inputs.mode }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "mode=$REQUEST" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Compare the PR base with the merge commit, or the two ends of the push.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            BEFORE=$PR_BASE
+            AFTER=$GITHUB_SHA
+          fi
+          # Check both names of a move. Only a successful, empty diff skips tests.
+          if git diff --quiet --no-renames "$BEFORE" "$AFTER" -- \
+              stage0 stage1 rootfs go.mod go.sum ':(glob)*.go' ':(exclude,glob)ui_*.go' \
+              test ':(exclude)test/ui' ':(exclude)test/fake/ui_demo' examples/own-image \
+              ':(glob)**/Dockerfile*' .dockerignore Taskfile.yml .github/workflows; then
+            echo "mode=Routine" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=Extensive tests" >> "$GITHUB_OUTPUT"
+          fi
+
+  artifacts:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -55,11 +102,11 @@ jobs:
           retention-days: 1
 
       - name: Save the images for publication
-        if: github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save -o out/release.tar ec2-install-boot-os ec2-install-boot-disk ec2-install-boot-cli
 
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: release-images
           path: out/release.tar
@@ -71,6 +118,7 @@ jobs:
         run: task cache-export
 
   checks:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'Extensive tests'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -84,10 +132,22 @@ jobs:
       - name: Lint workflow files
         run: task actionlint
 
+  example:
+    needs: plan
+    if: needs.plan.outputs.mode == 'Extensive tests'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install task
+        run: sudo snap install task --classic
+
       - name: Build the own-image example and check the kernel
         run: task example
 
   images:
+    needs: plan
+    if: needs.plan.outputs.mode == 'Extensive tests'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +170,7 @@ jobs:
           retention-days: 1
 
   qemu:
-    needs: [build, images]
+    needs: [artifacts, images]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -140,7 +200,8 @@ jobs:
           task boot
 
   ui:
-    needs: build
+    needs: [plan, artifacts]
+    if: needs.plan.outputs.mode == 'Extensive tests'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -164,9 +225,41 @@ jobs:
           name: ui-pictures
           path: out/ui
 
+  # One required check for PRs. A manual build must not satisfy it.
+  build:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'manual build' || 'build' }}
+    needs: [plan, artifacts, checks, example, images, qemu, ui]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify all required jobs
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          test "${{ needs.plan.result }}" = success
+          test "${{ needs.artifacts.result }}" = success
+          checks=success
+          integration=skipped
+          case "$MODE" in
+            'Build only')
+              test "$GITHUB_EVENT_NAME" = workflow_dispatch
+              checks=skipped
+              ;;
+            Routine) ;;
+            'Extensive tests') integration=success ;;
+            *) exit 1 ;;
+          esac
+          test "${{ needs.checks.result }}" = "$checks"
+          test "${{ needs.example.result }}" = "$integration"
+          test "${{ needs.images.result }}" = "$integration"
+          test "${{ needs.qemu.result }}" = "$integration"
+          test "${{ needs.ui.result }}" = "$integration"
+
   publish:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [build, checks, images, qemu, ui]
+    needs: build
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.build.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

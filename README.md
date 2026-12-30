@@ -1200,13 +1200,26 @@ Taskfile, and installs the same images as stage 2, pulled from Docker Hub by the
 machines with the CLI, and compares what `instance show` says about the next boot with what the machine does.
 Fake AWS checks the object paths allowed for each role. Real IAM policies require separate validation.
 
-GitHub Actions caches compiled Go packages between runs. Each build links the commit into the CLI
-used by the operator and the memory OS. The browser tests run alongside two QEMU runners. Each runner
-takes alternate cases from the same list, with four machines at a time. QEMU boots the disk from the
+On pull requests and pushes to `main`, GitHub Actions builds the memory OS, disk and CLI in parallel
+with the Go and disk selection tests and workflow lint. GitHub Actions caches compiled Go packages
+between runs. Each build links the commit into the CLI used by the operator and the memory OS.
+
+GitHub Actions compares the pull request base with the merge commit, or the commits before and after
+a push. It adds the extensive tests for changes to the boot stages, shared boot scripts, backend Go
+code or dependencies, Dockerfiles, boot tests, the example image, the Taskfile or the workflow.
+If the comparison fails, GitHub Actions runs the extensive tests. Changes limited to the UI or
+documentation only need the routine checks.
+
+For a manual run, open **Actions**, select **build** and choose **Run workflow**.
+With **Build only**, GitHub Actions tries the CLI image and saves the boot files and CLI as artifacts.
+It skips the test suite. With **Extensive tests**, GitHub Actions runs all checks, including the
+example kernel comparison, Chromium and every QEMU case. Two QEMU
+runners take alternate cases, with four machines at a time on each. QEMU boots the disk from the
 disk image. The browser and boot tests use the CLI extracted from the CLI image.
 
-Only a run on `main` publishes to Docker Hub. After all checks pass, GitHub Actions pushes the three
-images built and tested in the same run.
+The final `build` check requires every job selected for the pull request or push to pass. Only a
+push to `main` publishes the three images from the same run to Docker Hub after the check passes.
+Manual runs use a separate queue and never publish.
 
 | Tag | What |
 |---|---|
