@@ -102,20 +102,23 @@ function toast(text) {
 }
 
 /* ---------- one action at a time. While one is asked about or runs, the action buttons are off. ---------- */
-let busy = false;
+let activeAction = null;
 let stale = false;
 
+// A successful reread cannot revive a confirmation from before a failed poll.
+const canSubmit = () => activeAction?.generation === generation && !activeAction.cancelled && !stale;
+
 function lockActions() {
-  for (const b of document.querySelectorAll('button[data-act]')) b.disabled = busy || stale || b.dataset.off === 'yes';
+  for (const b of document.querySelectorAll('button[data-act]')) b.disabled = !!activeAction || stale || b.dataset.off === 'yes';
 }
 
 // actionButton is a button that starts an action. off: the machine cannot do it.
-const actionButton = (props, ...kids) => h('button', { type: 'button', ...props, 'data-act': 'yes', 'data-off': props.disabled ? 'yes' : null, disabled: props.disabled || busy || stale }, ...kids);
+const actionButton = (props, ...kids) => h('button', { type: 'button', ...props, 'data-act': 'yes', 'data-off': props.disabled ? 'yes' : null, disabled: props.disabled || !!activeAction || stale }, ...kids);
 
 // exclusive runs fn when no other action is on. A failure that is not an answer of the API is shown, and the action is not tried again.
 async function exclusive(fn) {
-  if (busy || stale) return null;
-  busy = true;
+  if (activeAction || stale) return null;
+  activeAction = { generation };
   lockActions();
   try {
     return await fn();
@@ -123,13 +126,14 @@ async function exclusive(fn) {
     await ask({ title: 'Not done', parts: h('p', {}, `The request failed: ${e.message}. Read the page again to see what was done.`) });
     return null;
   } finally {
-    busy = false;
+    activeAction = null;
     lockActions();
   }
 }
 
 /* ---------- the dialog. ask resolves when the person has chosen: {reboot} for the button, null for the rest. ok is the text of the button, or a function of the box. ---------- */
 function ask({ title, parts = [], ok, danger, reboot, choice }) {
+  if (ok && !canSubmit()) return null;
   const dlg = $('#dlg');
   const text = typeof ok === 'function' ? ok : () => ok;
   let okButton = null;
@@ -325,6 +329,7 @@ async function setDisk(machine, disk, keys) {
   if (['DEFINITION', ...IMAGE_KEYS].some(k => k in keys)) {
     if (!await confirmChange({ machine, disk, keys })) return;
   }
+  if (!canSubmit()) return;
   const id = machine.INSTANCE_ID;
   const write = api('PUT', 'instances', { ids: [id], disk: String(disk), keys });
   diskWrite = { id, write };
@@ -618,6 +623,7 @@ function actionFailure(e) {
 }
 
 async function send(verb, m, opts, yes, confirmation) {
+  if (!canSubmit()) return null;
   const who = label(m);
   const mine = generation;
   const v = VERBS[verb];
@@ -637,7 +643,7 @@ async function send(verb, m, opts, yes, confirmation) {
     if (e.status === 409 && e.needYes && !yes) {
       if (mine !== generation) return null;
       const go = await ask({ title: `${v.title} ${who}?`, parts: sentences(e), ok: actionOkLabel(verb, opts), danger: actionDanger(verb, opts) });
-      return go && mine === generation ? send(verb, m, opts, true, e.confirmation) : { done: false, reboot: false };
+      return go ? send(verb, m, opts, true, e.confirmation) : null;
     }
     await ask({ title: `${v.title} ${who}`, parts: actionFailure(e) });
     if (listOpen && e.output) route();
@@ -997,12 +1003,6 @@ function supersedeMachineWatches() {
   stopWatch();
 }
 
-function setWorkflowOut(text) {
-  const el = $('#workflow-out');
-  if (!el) return;
-  el.replaceChildren(...(text ? [h('pre', { class: 'lines' }, text)] : []));
-}
-
 function setWorkflowWatchNote(kind, ...kids) {
   const el = $('#workflow-watch-note');
   if (!el) return;
@@ -1060,21 +1060,17 @@ function readWorkflowFields(verb, disk2Available) {
 }
 
 async function sendWorkflow(verb, id, opts, yes, who, mine, confirmation) {
+  if (!canSubmit()) return null;
   try {
-    const r = await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes, confirmation });
-    if (mine !== generation) return { done: true };
-    toast(r.output);
-    return { done: true, output: r.output };
+    return await api('POST', 'workflows/' + id + '/' + verb, { ...opts, yes: !!yes, confirmation });
   } catch (e) {
-    if (!(e instanceof ApiError)) throw e;
-    if (mine !== generation) return { done: false };
+    if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
+    if (mine !== generation) return null;
     if (e.status === 409 && e.needYes && !yes) {
       const go = await ask({ title: `Workflow ${verb} ${who}?`, parts: sentences(e), ok: workflowOkLabel(verb, opts), danger: verb !== 'repair' && verb !== 'resume' });
-      return go ? sendWorkflow(verb, id, opts, true, who, mine, e.confirmation) : { done: false };
+      return go ? sendWorkflow(verb, id, opts, true, who, mine, e.confirmation) : null;
     }
-    setWorkflowOut([e.message, e.output].filter(Boolean).join('\n'));
-    await ask({ title: `Workflow ${verb} ${who}`, parts: actionFailure(e) });
-    return { done: false };
+    return { error: e instanceof UnreadableResponse ? new Error('Workflow outcome unknown. ' + e.message) : e };
   }
 }
 
@@ -1104,9 +1100,7 @@ function startWorkflowWatch(page, id) {
       data = await api('GET', 'workflows/' + id + '/watch');
     } catch (e) {
       if (!wfWatchAlive(w)) return;
-      stopWorkflowWatch();
-      paintMachine(page, page.machine);
-      setWorkflowWatchNote('warn', 'Workflow watch stopped. Could not read progress. ', e.message);
+      machineReadFailed(page, e, 'Workflow watch stopped. Could not read progress. ');
       return;
     }
     if (!wfWatchAlive(w)) return;
@@ -1154,10 +1148,19 @@ async function runWorkflow(page, m, verb) {
     if (!go) return;
     const mine = generation;
     const r = await sendWorkflow(verb, id, opts, false, who, mine);
-    if (!r?.done || mine !== generation) return;
+    if (!r || mine !== generation) return;
     supersedeMachineWatches();
     page.watchNote.replaceChildren();
-    setWorkflowOut('');
+    page.output.replaceChildren();
+    if (r.error) {
+      // Go may already have written S3 before EC2 refused the reboot.
+      const e = r.error;
+      page.output.replaceChildren(h('pre', { class: 'lines' }, [e.message, e.output].filter(Boolean).join('\n')));
+      await Promise.all([readAgain(page), ask({ title: `Workflow ${verb} ${who}`, parts: actionFailure(e) })]);
+      return;
+    }
+    toast(r.output);
+    delete page.beforeReboot;
     paintMachine(page, m, 'workflow');
     try {
       await refreshMachinePage(page, id, { watchState: 'workflow' });
@@ -1170,18 +1173,18 @@ async function runWorkflow(page, m, verb) {
   });
 }
 
-async function runWorkflowAdvice(m) {
+async function runWorkflowAdvice(page, m) {
   return exclusive(async () => {
-    const mine = generation;
+    // A changed report or request retires the displayed and pending advice together.
+    const advice = page.advice ??= h('pre', { class: 'lines' });
     try {
       const r = await api('GET', 'workflows/' + m.INSTANCE_ID);
-      if (mine !== generation) return;
-      setWorkflowOut(r.output);
+      advice.textContent = r.output;
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
-      if (mine !== generation) return;
-      setWorkflowOut([e.message, e.output].filter(Boolean).join('\n'));
+      advice.textContent = [e.message, e.output].filter(Boolean).join('\n');
     }
+    if (page.advice === advice) page.output.replaceChildren(advice);
   });
 }
 
@@ -1221,7 +1224,7 @@ function workflowSection(m, definitions, page, diskOpts) {
   const bootSel = h('select', { id: 'workflow-boot', 'aria-label': 'Boot after deploy' }, bootOpts.map(o => h('option', { value: o.value }, o.text)));
   return h('section', { id: 's-workflows' },
     h('div', { class: 'btns' }, h('h2', {}, 'Inspect and recover'),
-      actionButton({ id: 'wf-advice', class: 'btn sm', onclick: () => runWorkflowAdvice(m) }, 'Advice'),
+      actionButton({ id: 'wf-advice', class: 'btn sm', onclick: () => runWorkflowAdvice(page, m) }, 'Advice'),
       link('#/check', 'Check', 'btn sm'),
       actionButton({ id: 'wf-watch', class: 'btn sm', disabled: page.following, onclick: () => runWorkflowWatchManual(page, m) }, 'Watch'),
       wf('repair', 'Repair'), wf('resume', 'Resume')),
@@ -1246,7 +1249,8 @@ function statusLogLines(m) {
 }
 
 function statusWatchKey(m) {
-  return [m.STATUS, m.STATUS_SINCE, m.STATUS_COMMIT, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT, m.HOLD, m.DISK1_INSTALL, m.DISK2_INSTALL, m.NEXTBOOT].join('\n');
+  return [m.STATUS, m.STATUS_SINCE, m.STATUS_COMMIT, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT, m.HOLD, m.HOLD_SINCE,
+    m.DISK1_INSTALL, m.DISK1_INSTALL_SINCE, m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, m.NEXTBOOT].join('\n');
 }
 
 function pendingWipe(m) {
@@ -1284,9 +1288,9 @@ function stopWatch() {
 }
 
 // After a reboot, changes to request markers alone cannot prove a fresh boot.
-function startWatch(page, m, beforeReboot = null) {
+function startWatch(page, m) {
   stopWatch();
-  const hasReport = () => beforeReboot === null || (m.STATUS && Date.parse(m.STATUS_SINCE) > (Date.parse(beforeReboot) || 0));
+  const hasReport = () => page.beforeReboot == null || (m.STATUS && Date.parse(m.STATUS_SINCE) > (Date.parse(page.beforeReboot) || 0));
   const w = { key: statusWatchKey(m), same: 0, state: hasReport() ? 'reading' : 'reboot' };
   watching = w;
   const tick = async () => {
@@ -1311,8 +1315,10 @@ function startWatch(page, m, beforeReboot = null) {
     if (updated) w.state = 'reading';
     w.same = updated && key === w.key ? w.same + 1 : 0;
     w.key = key;
-    if (!moving(m) && w.same >= 2) stopWatch();
-    else w.timer = setTimeout(tick, 3000);
+    if (!moving(m) && w.same >= 2) {
+      delete page.beforeReboot;
+      stopWatch();
+    } else w.timer = setTimeout(tick, 3000);
     paintMachine(page, m, watching ? w.state : null);
   };
   w.tick = tick;
@@ -1360,6 +1366,7 @@ async function refreshMachinePage(page, id, { still, watchState }) {
   const fresh = await api('GET', 'instances/' + id);
   if (mine !== generation || (still && !still())) return;
   read();
+  stale = false;
   paintMachine(page, fresh, watchState);
   return fresh;
 }
@@ -1367,6 +1374,8 @@ async function refreshMachinePage(page, id, { still, watchState }) {
 function machineReadFailed(page, e, message = 'Reading the machine failed. ') {
   supersedeMachineWatches();
   stale = true;
+  if (activeAction) activeAction.cancelled = true;
+  if ($('#dlg[open] button[value=ok]')) $('#dlg').close('cancel');
   page.watchNote.replaceChildren();
   paintMachine(page, page.machine, 'failed');
   lockActions();
@@ -1377,7 +1386,7 @@ function machineReadFailed(page, e, message = 'Reading the machine failed. ') {
     } }, 'Read it again')));
 }
 
-async function readAgain(page) {
+async function readAgain(page, failureMessage) {
   if (watching) return watching.tick();
   const mine = generation;
   const workflow = wfWatching;
@@ -1386,10 +1395,11 @@ async function readAgain(page) {
     if (mine !== generation || workflow !== wfWatching) return;
     read();
     stale = false;
-    paintMachine(page, fresh, workflow ? 'workflow' : moving(fresh) ? startWatch(page, fresh).state : null);
+    const follow = page.beforeReboot != null || moving(fresh);
+    paintMachine(page, fresh, workflow ? 'workflow' : follow ? startWatch(page, fresh).state : null);
     lockActions();
   } catch (e) {
-    if (mine === generation && workflow === wfWatching) machineReadFailed(page, e);
+    if (mine === generation && workflow === wfWatching) machineReadFailed(page, e, failureMessage);
   }
 }
 
@@ -1404,20 +1414,10 @@ function actThenWatch(page, verb, m) {
     if (r.done) {
       supersedeMachineWatches();
       page.watchNote.replaceChildren();
-      setWorkflowOut('');
+      page.output.replaceChildren();
+      if (r.reboot) page.beforeReboot = r.beforeReboot || '';
     }
-    let fresh;
-    try {
-      fresh = await api('GET', 'instances/' + m.INSTANCE_ID);
-    } catch (e) {
-      if (mine !== generation) return;
-      machineReadFailed(page, e, r.done ? 'The action was done, but reading the machine again failed. ' : undefined);
-      return;
-    }
-    if (mine !== generation) return;
-    read();
-    const watch = r.done && (r.reboot || moving(fresh));
-    paintMachine(page, fresh, watch ? startWatch(page, fresh, r.reboot ? r.beforeReboot || '' : null).state : watching?.state);
+    await readAgain(page, r.done ? 'The action was done, but reading the machine again failed. ' : undefined);
   });
 }
 
@@ -1432,7 +1432,12 @@ function paintMachine(page, m, watchState) {
   const selection = focused?.selectionStart != null && [focused.selectionStart, focused.selectionEnd, focused.selectionDirection];
   // A finished watch describes one request and the evidence available at that read.
   const previous = page.machine;
-  if (previous && !wfWatching && (statusWatchKey(previous) !== statusWatchKey(m) ||
+  const changed = previous && statusWatchKey(previous) !== statusWatchKey(m);
+  if (changed || stale) {
+    page.advice?.remove();
+    delete page.advice;
+  }
+  if (previous && !wfWatching && (changed ||
       previous.SSM !== m.SSM || previous.SSM_LAST_PING !== m.SSM_LAST_PING)) {
     page.watchNote.replaceChildren();
   }
@@ -1686,6 +1691,7 @@ function valuesForm(m, definitions, disk, page) {
         });
       if (!saved) return;
       syncFromMachine(saved.fresh, true);
+      if (stale) return;
       read();
       paintMachine(page, saved.fresh, wfWatching ? 'workflow' : watching?.state);
     } finally {

@@ -560,17 +560,52 @@ async function waitForServer() {
     await snapshot({ STATUS: 'runs', SYNC: 'in sync', REQUESTED_BOOT: 'disk0', DISK1_INSTALL: true, NEXTBOOT: 'disk1',
       DISK1_INSTALL_SINCE: base.STATUS_SINCE, STATUS_LOG: ['pulling the image', 'registry connection refused'] });
     await open('#/machines/' + API1, 'api-01');
-    await page.route(path, route => route.fulfill({ status: 502, json: { error: 'Polling failed' } }), { times: 1 });
+    let holdPoll;
+    const poll = new Promise(resolve => { holdPoll = resolve; });
+    await page.route(path, holdPoll, { times: 1 });
     await stage(0).locator('.tail', { hasText: 'registry connection refused' }).waitFor();
     await page.locator('#s-request > summary').click();
     const next = page.locator('#s-request tr', { hasText: 'nextboot' });
     same((await next.innerText()).includes('never'), false, 'nextboot has no reported time');
+    await page.locator('#machine .rail button').nth(1).click();
+    await page.fill('#own-1-STAGE2_IMAGE', 'rocky:9');
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await dialog.getByText('Confirm disk change').waitFor();
+    await (await poll).fulfill({ status: 502, json: { error: 'Polling failed' } });
     await page.locator('main .note', { hasText: 'Polling failed' }).waitFor();
+    same(await dialog.isVisible(), false, 'failed poll cancels the disk confirmation');
     same(await onlyOff('button[data-act]'), true, 'failed automatic read locks actions');
     same(await page.locator('.note', { hasText: 'Reading again' }).count(), 0, 'failed read stops polling notice');
     await page.getByRole('button', { name: 'Read it again' }).click();
     await page.locator('#machine-install:enabled').waitFor();
     same(await next.count(), 0, 'retry reads the actual request');
+    same(await page.inputValue('#own-1-STAGE2_IMAGE'), 'rocky:9', 'retry keeps the unconfirmed draft');
+
+    // The memory OS can report a failed first install while Advice is still in flight.
+    const installing = { PREPARING: true, STATUS: 'runs', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk0',
+      SYNC: 'in sync', DISK1_INSTALL: true };
+    await refresh(installing);
+    const advice = '**/api/workflows/' + API1;
+    const waiting = { output: 'Wait for the memory OS to finish the first install.' };
+    await snapshot({ ...installing, STATUS: 'stays', STATUS_LOG: ['first install failed'] });
+    await page.route(advice, route => route.fulfill({ json: waiting }), { times: 1 });
+    await page.locator('#wf-advice').click();
+    await page.locator('#workflow-out pre', { hasText: waiting.output }).waitFor();
+    let releaseAdvice;
+    const gate = new Promise(resolve => { releaseAdvice = resolve; });
+    await page.route(advice, async route => {
+      await gate;
+      await route.fulfill({ json: waiting });
+    });
+    const pending = page.waitForRequest(advice);
+    await page.locator('#wf-advice').click();
+    await pending;
+    await stage(0).locator('.tail', { hasText: 'first install failed' }).waitFor();
+    same(await page.locator('#workflow-out').innerText(), '', 'stays retires advice for runs');
+    releaseAdvice();
+    await page.locator('#wf-advice:enabled').waitFor();
+    await page.unroute(advice);
+    same(await page.locator('#workflow-out').innerText(), '', 'late advice for runs is discarded');
     same(writes.length, 0, 'stage inspection and refresh make no changes');
     page.off('request', record);
     console.log('ok: report, phone stage inspection, ages and failed polling');
@@ -619,6 +654,24 @@ async function waitForServer() {
     same(await tab.locator('#s-next time').count(), 1, 'only disk 2 remains pending');
     same(await tab.locator('#s-stage2 .kv').first().isVisible(), true, 'poll keeps chosen stage open');
     same((await tab.locator('#s-deploy select').evaluateAll(fields => fields.map(s => s.value))).join(), '2,api,1', 'poll keeps workflow choices');
+    // Even after a successful retry, a preview from before the failed poll has expired.
+    await tab.route('**/api/instances/' + WEB1, route => route.fulfill({ status: 502, json: { error: 'Poll failed' } }), { times: 1 });
+    let releasePreview;
+    const gate = new Promise(resolve => { releasePreview = resolve; });
+    await tab.route('**/api/instances/install', async route => {
+      await gate;
+      await route.fulfill({ status: 409, json: { error: 'Confirm the wipe', need_yes: true } });
+    });
+    const preview = tab.waitForRequest('**/api/instances/install');
+    await tab.locator('#machine-install').click();
+    await tab.locator('#dlg button[value=ok]').click();
+    await preview;
+    await tab.clock.fastForward(3000);
+    await tab.getByRole('button', { name: 'Read it again' }).click();
+    await tab.locator('#refresh').waitFor();
+    releasePreview();
+    await tab.locator('#dlg[open], #machine-install:enabled').first().waitFor();
+    same(await tab.locator('#dlg').isVisible(), false, 'an expired confirmation cannot retry the install');
     await tab.clock.fastForward(300000);
     await tab.getByText(/UI stopped following after 5 minutes/).waitFor();
     same(await tab.locator('.note', { hasText: 'Reading again' }).count(), 0, 'timeout ends the watch');
@@ -836,7 +889,8 @@ async function waitForServer() {
       reading = true;
       const n = ++reads;
       if (n === 2) await new Promise(resolve => setTimeout(resolve, 3500));
-      if (n <= 3) await route.fulfill({ json: showBeforeReboot });
+      if (n === 3) await route.fulfill({ status: 502, json: { error: 'Cannot read the report' } });
+      else if (n <= 4) await route.fulfill({ json: showBeforeReboot });
       else await route.continue();
       reading = false;
     });
@@ -850,13 +904,17 @@ async function waitForServer() {
     same(await machinePill('Waiting for report').isVisible(), true, 'previous OS is not marked running during reboot');
     same(await page.locator('#s-now .pill').count(), 0, 'old report carries no matching attempt badge');
     await shot('phases-reboot', false);
+    await page.getByRole('button', { name: 'Read it again' }).click();
+    await page.locator('#refresh:enabled').waitFor();
+    same(await machinePill('Waiting for report').isVisible(), true, 'retry still waits for a newer boot report');
+    same(await page.locator('#s-now .pill').count(), 0, 'retry cannot turn the old report into a match');
     await settled('OS 1', 'reboot');
     same(await page.locator('#machine .boot .now').getByText('Last 1').isVisible(), true, 'reported disk after reboot');
     same(await rebootNotice.count(), 0, 'reboot notice clears after a fresh report');
     same(await page.locator('#s-now .phase-boot use').getAttribute('href'), '#i-boot', 'stage 1 reported a boot');
     await page.unroute(rebootPath);
     same(overlap, false, 'a slow status read never overlaps the next poll');
-    same(reads >= 6, true, 'waits for a new report and two stable reads');
+    same(reads >= 7, true, 'waits for a new report and two stable reads after retry');
     const showAfterReboot = await instanceApi(WEB1);
     same(await statusLog().innerText(), logAtReboot, 'status log unchanged across reboot');
     same(showAfterReboot.STATUS_SINCE !== sinceBeforeReboot, true, 'STATUS_SINCE changed after reboot');

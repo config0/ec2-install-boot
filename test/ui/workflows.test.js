@@ -11,7 +11,7 @@ const ROCKY9S2 = 'docker.io/config0/ec2-boot-image-rocky:9-stage2';
 const UBUNTU26S2 = 'docker.io/config0/ec2-boot-image-ubuntu:26.04-stage2';
 
 const problems = [];
-const expected = /Failed to load resource: the server responded with a status of (409|412)/;
+const expected = /Failed to load resource: the server responded with a status of (409|412|502)/;
 
 const same = (got, want, what) => {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -190,6 +190,30 @@ async function waitForServer() {
     await dialog.locator('button[value=cancel]').click();
     same(await calls(), [], 'deploy cancel makes no call');
 
+    // Go can write the install request before EC2 refuses the reboot.
+    const instPath = '**/api/instances/' + id;
+    const deployPath = '**/api/workflows/' + id + '/deploy';
+    const refusedReboot = 'The request is already in S3, but EC2 did not confirm the reboot.';
+    const queued = { ...inst, REQUESTED_BOOT: 'disk0', DISK2_INSTALL: true, NEXTBOOT: 'disk2', SYNC: 'needs a reboot' };
+    let attempts = 0;
+    await page.route(deployPath, route => {
+      attempts++;
+      return route.fulfill({ status: 502, json: { error: refusedReboot, output: 'Deploy disk 2' } });
+    });
+    await page.route(instPath, route => route.fulfill({ json: queued }), { times: 1 });
+    await page.locator('#wf-deploy').click();
+    await confirmOnce();
+    await dialog.getByText(refusedReboot).waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await page.locator('#wf-deploy:enabled').waitFor();
+    same(await wfWatchNote().innerText(), '', 'failed deploy retires disk 1 success');
+    same(await page.locator('#s-next', { hasText: 'Wipe requested' }).getByText('Disk 2', { exact: true }).isVisible(), true, 'failed deploy shows the queued wipe');
+    has(await page.locator('#workflow-out').innerText(), refusedReboot, 'reading the request keeps the error');
+    same(attempts, 1, 'failed deploy is not replayed');
+    await page.unroute(deployPath);
+    await page.locator('#refresh').click();
+    await settled('OS 1');
+
     // While workflow watch polls code 3, Repair then cancel must not stop the watch.
     const watchPath = '**/api/workflows/' + id + '/watch';
     let mockCode3 = true;
@@ -206,7 +230,6 @@ async function waitForServer() {
       if (r.method() === 'POST' && r.url().includes('/api/workflows/' + id + '/repair')) repairPosts++;
     };
     page.on('request', countRepair);
-    const instPath = '**/api/instances/' + id;
     const pendingRepair = { ...inst, HOLD: true, REQUESTED_BOOT: 'disk0', SYNC: 'needs a reboot' };
     await page.route(instPath, route => route.fulfill({ json: pendingRepair }), { times: 2 });
     await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
@@ -235,10 +258,15 @@ async function waitForServer() {
     await workflows().locator('#s-deploy > summary').click();
     same(await wfDisk().isVisible(), false, 'workflow form folds during watch');
     await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
-    const watchAfterCancel = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/watch'));
     await dialog.locator('button[value=cancel]').click();
-    await watchAfterCancel;
     same(repairPosts, 1, 'repair cancel sends no second workflow');
+    await page.route('**/api/workflows/' + id + '/resume', route =>
+      route.fulfill({ status: 409, json: { error: 'Confirm the pending install', need_yes: true } }), { times: 1 });
+    await page.locator('#wf-resume').click();
+    await confirmOnce();
+    await dialog.getByText('Confirm the pending install').waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/watch'));
     await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
     same(await page.locator('#read-age time').getAttribute('datetime'), readAt, 'pending watch does not refresh the machine snapshot');
     // A completed watch can mean hold won while an install remains pending.
