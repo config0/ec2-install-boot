@@ -11,6 +11,20 @@
 #   --target unit       tests disk selection and the full and stage 1 Go builds
 
 ARG STAGE1_BASE=docker.io/config0/ec2-boot-image-ubuntu
+ARG PACK_OS=os
+
+# CI carries the Go compiler cache between runners. Both steps use the same
+# BuildKit cache mount as the builds below. Transfer one file to the runner.
+FROM golang:1.27 AS cache-import
+RUN --mount=type=bind,source=go-build.tar,target=/go-build.tar --mount=type=cache,target=/root/.cache/go-build \
+    tar -xf /go-build.tar -C /root/.cache/go-build
+
+FROM golang:1.27 AS cache-export
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    tar -cf /go-build.tar -C /root/.cache/go-build .
+
+FROM scratch AS go-cache
+COPY --from=cache-export /go-build.tar /go-build.tar
 
 FROM golang:1.27 AS source
 WORKDIR /src
@@ -94,8 +108,10 @@ COPY rootfs/ /
 COPY stage0/rootfs/ /
 RUN systemctl enable ec2-install-boot
 
+# CI packs the local image it will publish. Local builds use the os stage directly.
+FROM ${PACK_OS} AS pack-source
 FROM docker.io/config0/ec2-memory-os:pack AS packed
-RUN --mount=type=bind,from=os,target=/os pack /os /out
+RUN --mount=type=bind,from=pack-source,target=/os pack /os /out
 
 FROM scratch AS disk
 COPY --from=packed /out/ /

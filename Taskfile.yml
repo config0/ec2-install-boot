@@ -16,6 +16,30 @@ tasks:
     cmds:
       - docker build --build-arg COMMIT={{.COMMIT}} --target boot --output type=local,dest=out .
 
+  # Each CI runner starts with an empty Docker cache.
+  cache-import:
+    cmds:
+      - test -s out/go-cache/go-build.tar
+      - docker build --target cache-import --output type=cacheonly -f Dockerfile out/go-cache
+
+  cache-export:
+    cmds:
+      - docker build --target go-cache --output type=local,dest=out/go-cache .
+      - test -s out/go-cache/go-build.tar
+
+  # The boot tests use the files from the same images that main saves for publication.
+  ci-disk:
+    cmds:
+      - docker build --build-arg COMMIT={{.COMMIT}} --target os -t ec2-install-boot-os .
+      - docker build --build-arg PACK_OS=ec2-install-boot-os --target disk -t ec2-install-boot-disk .
+      - mkdir -p out
+      - |
+        id=$(docker create ec2-install-boot-disk x)
+        trap 'docker rm "$id"' EXIT
+        for file in vmlinuz initrd.img disk.raw; do
+          docker cp "$id:/$file" out/
+        done
+
   test:
     desc: Run disk selection and Go unit tests, try the image of the CLI, then boot out/disk.raw in QEMU. JOBS is the number of machines at a time
     deps: [unit, cli-image, images]
@@ -59,9 +83,13 @@ tasks:
   # The browser shares the network of the demo, so that the UI is on its loopback address and port 443 is its own.
   ui-test:
     desc: Click through the UI in Chromium, in Docker, against the demo. Writes the pictures to out/ui. TESTS picks the files
+    deps: [ui-bin]
+    cmds:
+      - task: ui-browser
+
+  ui-browser:
     vars:
       TESTS: '{{.TESTS | default "ui.test.js stories.test.js workflows.test.js standby.test.js"}}'
-    deps: [ui-bin]
     cmds:
       - docker rm -f ec2-install-boot-demo > /dev/null 2>&1; mkdir -p out/ui
       - >-
@@ -111,7 +139,8 @@ tasks:
   boot:
     cmds:
       - >-
-        docker run --rm --device /dev/kvm --cap-add NET_ADMIN -e JOBS -e CASES -e ROCKY={{.ROCKY}} -e UBUNTU={{.UBUNTU}}
+        docker run --rm --device /dev/kvm --cap-add NET_ADMIN -e JOBS -e CASES -e QEMU_SHARD -e QEMU_SHARDS
+        -e ROCKY={{.ROCKY}} -e UBUNTU={{.UBUNTU}}
         -v "{{.ROOT_DIR}}/out:/out:ro" ec2-install-boot-test
 
   cli-image:
@@ -201,11 +230,14 @@ tasks:
         [ "$from_stage1" = "$from_stage2" ] && echo "PASS: stage 1 and stage 2 have the same kernel"
 
   push:
-    desc: Push the OCI image, the boot files as the tag "disk", and the CLI as the tag "cli". Needs a docker login to Docker Hub
+    desc: Tag and push the three tested images loaded by CI. Needs a docker login to Docker Hub
     requires:
       vars: [TAG]
     cmds:
-      - docker build --build-arg COMMIT={{.COMMIT}} --target os -t {{.IMAGE}}:latest -t {{.IMAGE}}:{{.TAG}} .
-      - docker build --build-arg COMMIT={{.COMMIT}} --target disk -t {{.IMAGE}}:disk -t {{.IMAGE}}:{{.TAG}}-disk .
-      - docker build --build-arg COMMIT={{.COMMIT}} --target cli-image -t {{.IMAGE}}:cli -t {{.IMAGE}}:{{.TAG}}-cli .
+      - docker tag ec2-install-boot-os {{.IMAGE}}:latest
+      - docker tag ec2-install-boot-os {{.IMAGE}}:{{.TAG}}
+      - docker tag ec2-install-boot-disk {{.IMAGE}}:disk
+      - docker tag ec2-install-boot-disk {{.IMAGE}}:{{.TAG}}-disk
+      - docker tag ec2-install-boot-cli {{.IMAGE}}:cli
+      - docker tag ec2-install-boot-cli {{.IMAGE}}:{{.TAG}}-cli
       - docker push --all-tags {{.IMAGE}}
