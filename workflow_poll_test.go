@@ -57,14 +57,24 @@ func TestPollWorkflowWatchDoneOnce(t *testing.T) {
 	if r.Verdict != workflowWatchDone {
 		t.Fatalf("verdict %v", r.Verdict)
 	}
-	if !strings.Contains(out, "done") {
-		t.Fatalf("output: %q", out)
+	for _, want := range []string{"done", "Stage 1 reported starts for disk1", "later SSM ping (recent)", "Stage 2 and service health unverified"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %q", want, out)
+		}
 	}
 	for _, c := range w.Calls() {
 		if strings.HasPrefix(c, "ec2:") || strings.HasPrefix(c, "s3:PutObject") || strings.HasPrefix(c, "s3:DeleteObject") {
 			t.Fatalf("watch must not write: %s", c)
 		}
 	}
+}
+
+func TestWorkflowWatchDoneWithStalePing(t *testing.T) {
+	w := newWorld(t)
+	w.aged("instances/i-1/boot/disk2", "", 30*time.Minute)
+	w.aged("instances/i-1/status", statusBody(starts, "disk2", "", "img2"), 20*time.Minute)
+	w.Instances["i-1"].Ping = time.Now().Add(-15 * time.Minute)
+	w.ok("workflow watch i-1 --once", "done", "Stage 1 reported starts for disk2", "later SSM ping (now stale)", "Stage 2 and service health unverified")
 }
 
 func TestPollWorkflowWatchFailedOnce(t *testing.T) {
@@ -182,9 +192,12 @@ func TestPollWorkflowWatchHoldIgnoresBrokenSettings(t *testing.T) {
 	w.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), 10*time.Minute)
 	w.Instances["i-1"].Ping = time.Now()
 	fixed := &workflowWatchContext{RequestAt: time.Now().Add(-reqAgo), GoalDisk: 0, Repair: true}
-	r, readErr, _ := pollCall(t, w, fixed, true)
+	r, readErr, out := pollCall(t, w, fixed, true)
 	if readErr != nil || r.Verdict != workflowWatchDone {
 		t.Fatalf("read=%v verdict=%v", readErr, r.Verdict)
+	}
+	if !strings.Contains(out, "memory OS reported stays") || !strings.Contains(out, "later SSM ping (recent)") || strings.Contains(out, "Stage 2") {
+		t.Fatalf("repair output: %q", out)
 	}
 }
 

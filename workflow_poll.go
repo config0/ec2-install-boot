@@ -153,10 +153,22 @@ func workflowWatchResolveContext(id string, fixed *workflowWatchContext, seen *w
 	return ctx, nil
 }
 
-func (c *call) sayWorkflowWatchFinish(r workflowWatchResult, m machine) {
+func (c *call) sayWorkflowWatchFinish(r workflowWatchResult, m machine, ssmStatus string) {
 	switch r.Verdict {
 	case workflowWatchDone:
-		c.say("%s: done", m.label())
+		// A ping after the report still counts when watch runs much later.
+		evidence := "agent now unavailable"
+		switch ssmStatus {
+		case "Online":
+			evidence = "recent"
+		case "Stale":
+			evidence = "now stale"
+		}
+		if m.status.word == starts {
+			c.say("%s: done. Stage 1 reported starts for %s. Watch saw a later SSM ping (%s). Stage 2 and service health unverified.", m.label(), m.status.boot, evidence)
+		} else {
+			c.say("%s: done. The memory OS reported stays. Watch saw a later SSM ping (%s). Service health unverified.", m.label(), evidence)
+		}
 	case workflowWatchFailed:
 		c.say("%s: failed: %s", m.label(), r.Reason)
 		for _, line := range r.Log {
@@ -176,7 +188,7 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 	if err != nil {
 		return workflowWatchResult{}, err
 	}
-	ssm := pings[id].last
+	ssm := pings[id]
 	entries, err := fresh.list(ctx, instanceFile(id, ""))
 	if err != nil {
 		return workflowWatchResult{}, err
@@ -194,9 +206,9 @@ func (c *call) workflowWatchRound(ctx context.Context, id string, fixed *workflo
 		return workflowWatchResult{}, err
 	}
 	c.printWorkflowWatchChanges(m, watchCtx, seen)
-	r := evaluateWorkflowWatch(id, m, ssm, watchCtx, prog, now)
+	r := evaluateWorkflowWatch(id, m, ssm.last, watchCtx, prog, now)
 	if r.Verdict == workflowWatchDone || r.Verdict == workflowWatchFailed {
-		c.sayWorkflowWatchFinish(r, m)
+		c.sayWorkflowWatchFinish(r, m, ssm.displayStatus(now))
 	}
 	return r, nil
 }

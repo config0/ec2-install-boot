@@ -1,7 +1,8 @@
 # Two OS disks in one machine: the design
 
-Status on 2026-12-26: designed with the owner, nothing of it is built yet. This document is enough to build it from. Every way from a start to an end,
-step by step, is in [two-os-disks-scenarios.md](two-os-disks-scenarios.md). The branch is `blue-green`, here and, when the work starts, in ec2-memory-os.
+The Go utility, boot scripts, API and UI support one or two OS disks.
+See [Deploy and roll back](../README.md#deploy-and-roll-back) for the operator commands
+and [two-os-disks-scenarios.md](two-os-disks-scenarios.md) for the steps in each case.
 
 ## The goal
 Manage EC2 machines from one place, by files in S3 and one Go utility. Nobody needs the serial console.
@@ -26,9 +27,9 @@ And with `hold`, or when something is wrong:
 GRUB on disk 0 -> stage 1 of disk N -> reads S3 -> points GRUB at the memory OS, reboots -> memory OS, with SSM
 ```
 
-## What is there today, and what changes
-Today there is one OS disk, labelled `TARGET_ROOT`. S3 has `instances/<id>/{definition.env,hold,install,local}`, GRUB looks at the flag `/stage0.true`, and disk 0 has one stage 1.
-This design replaces that layout. Nothing has to stay compatible: there are no machines to move over, so the old files, flag, label and commands are removed, not kept beside the new ones.
+## Where the disk selection lives
+The operator chooses the disk in the UI or with `--disk`. The Go utility writes the disk number
+in the S3 path. A definition describes an image pair and settings and can be used on either OS disk.
 
 - ec2-memory-os, the base of the memory OS and of disk 0 with GRUB: `grub/grub.cfg`, `pack.sh`, `test/`, README.
 - ec2-install-boot, the Go program, the boot scripts and the QEMU test: nearly everything, see below.
@@ -158,7 +159,7 @@ disk 2    /dev/sdc                         label DISK2         not in the AMI. T
 data      any other name, as /dev/sdf      label PERSISTENT    on /data as before. Never installed on
 ```
 - Disk N is the disk with the label of its number, `DISK1` or `DISK2`. If no disk has it: the blank disk with that EBS name (xvdb and xvdc count too). Never a disk with data and another label.
-- `DISK1` and `DISK2` take the place of `TARGET_ROOT` everywhere: the format, fstab, switch root and the kexec command line.
+- The memory OS formats the selected disk with its own label. The same label identifies the root in fstab, switch root and the kexec command line. Two disks with the same requested label are ambiguous and the installer stops.
 - Without a readable EBS name, as in QEMU, disk 1 may be the only blank disk, and disk 2 is found by its label only. So the way from a blank /dev/sdc is unit-tested, and proven only on EC2.
 - The name inside Linux (`nvme1n1`) can differ. The README says so.
 
@@ -206,20 +207,12 @@ S3 cannot be read for 5 minutes                        point GRUB at disk0, rebo
 ```
 It never installs and changes no request file in S3. It reads no definition, so a mistake in a definition never stops a boot.
 
-### Stage 1 becomes an initramfs from the start
-Today stage 1 boots as an ordinary system. Just before the switch it writes `/etc/initrd-release` and runs `systemctl daemon-reexec`, because PID 1 switches root only when it runs as an initramfs.
-systemd documents an initramfs with that file in it. It does not document turning a running system into one. So:
-1. `slim.sh` puts `/etc/initrd-release` into the image, a copy of `/etc/os-release`.
-2. GRUB passes `rd.systemd.unit=multi-user.target`. Without it an initramfs starts `initrd.target`, and `ec2-install-boot.service` would not run.
-3. `switch_root` in `stage1.sh` loses the copy, the `daemon-reexec` and the loop that waits for it.
-4. What stays: `ec2-install-boot-switch-root.target`, `switch-root.sh` with its clean-up of processes, network and udev, and the hand-over when the switch fails.
-
-Not tried yet. Look out for units that systemd skips or adds in an initramfs (`ConditionPathExists=!/etc/initrd-release`), and for the network on both: NetworkManager on Rocky, systemd-networkd on Ubuntu.
-If it does not work with `multi-user.target`, use an own target that wants the same units. If that fails too, keep the way of today and tell the owner.
+### Stage 1 boots as an initramfs
+`slim.sh` copies `/etc/os-release` to `/etc/initrd-release` in each stage 1 image.
+GRUB passes `rd.systemd.unit=multi-user.target` so systemd starts `ec2-install-boot.service`.
 
 ### A refused switch must go back to the memory OS
-`stage1.sh` removes its EXIT trap before it asks systemd for the switch, and also before `systemctl kexec`. When systemd refuses, nothing points GRUB back and the machine waits in stage 1, without SSM.
-Remove the trap only after the command was accepted:
+Stage 1 keeps its EXIT trap until systemd accepts switch root or kexec. A refusal triggers recovery in the memory OS.
 ```
 systemctl --no-block isolate ec2-install-boot-switch-root.target || die "systemd refused the switch root"
 trap - EXIT
@@ -377,8 +370,8 @@ The machine is down while it installs. Measured on a t3.small with one OS disk: 
 - Two people who change the same machine at the same moment. There is no lock.
 - One workflow for many machines. A workflow takes one machine. The `instance` commands take many.
 
-## 14. Order of the work
-1. Stage 1 on today's layout: an initramfs from the start, the refused switch, and `systemd.tty.term.console=dumb` (section 6 and 15). It needs `grub.cfg` of ec2-memory-os too.
+## 14. Original implementation plan
+1. Stage 1 as an initramfs from the start, the refused switch, and `systemd.tty.term.console=dumb` (section 6 and 15). It needs `grub.cfg` of ec2-memory-os too.
    Done when the QEMU cases `2a 2b 2c 3 10` pass, the new case of section 6 passes, and 50 boots in a row of each of the three systems reach the OS. Only this step needs repeats: its faults would be a matter of timing.
 2. ec2-memory-os: `grub.cfg` with the two disks and `options.cfg`, its test and README.
 3. This repository: the lookup, the function of section 3, `check`, `self show`, and unit tests: all 160 combinations of the files, with the 13 states of section 2 as the only valid ones. E4 to E7 have their own tests.

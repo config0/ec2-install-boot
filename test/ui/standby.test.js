@@ -118,6 +118,23 @@ async function waitForServer() {
     await machine.getByText('Assigned · Preparing').waitFor();
     await machine.getByText(role, { exact: true }).waitFor();
     assert.equal(await machine.getByRole('button').count(), 0);
+    const shared = page.locator('[id="standby-' + role + '"]');
+    await shared.getByLabel('Shared definition').selectOption('default');
+    const writes = [];
+    page.on('request', r => {
+      if (r.url().startsWith(base + 'api/roles/') && r.method() === 'POST') writes.push(r.postDataJSON());
+    });
+    const newRole = page.locator('.card', { hasText: 'New role' });
+    await newRole.getByLabel('Role path').fill('data/clickhouse/reader');
+    await newRole.getByLabel('Shared definition').selectOption('default');
+    await newRole.getByText('Create role', { exact: true }).click();
+    await dialog.getByText('Create role data/clickhouse/reader?').waitFor();
+    await dialog.getByText('Cancel').click();
+    await shared.getByText('Set definition', { exact: true }).click();
+    await dialog.getByText('Change role ' + role + '?').waitFor();
+    await dialog.getByText(id, { exact: true }).waitFor();
+    await dialog.getByText('Cancel').click();
+    assert.deepEqual(writes, []);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Standby overflows on mobile');
     await machine.screenshot({ path: '/shots/standby-preparing.png', style: '.toasts { visibility: hidden }' });
@@ -166,15 +183,21 @@ async function waitForServer() {
       await choose('Install');
     }
     await submit('install', install);
-    await detail.locator('pre.raw', { hasText: 'the install is done: staying in the memory OS' }).waitFor({ timeout: 90000 });
+    await detail.locator('#s-stage0[open] .tail', { hasText: 'the install is done: staying in the memory OS' }).waitFor({ timeout: 90000 });
+    await detail.locator('#s-log summary').click();
+    await detail.locator('pre.raw', { hasText: 'the install is done: staying in the memory OS' }).waitFor();
     const instance = async () => (await page.request.get(base + 'api/instances/' + id)).json();
     const installed = await instance();
     assert.equal(installed.PREPARING, true);
     assert.equal(installed.STATUS, 'stays');
     assert.ok(installed.DISK1);
     assert.ok(!installed.DISK1_INSTALL && !installed.DISK2_INSTALL && !installed.NEXTBOOT);
+    await detail.locator('#s-stage2 summary').click();
+    await detail.locator('#s-stage2 .kv').getByText(installed.DISK1.replace(/^docker\.io\//, ''), { exact: true }).first().waitFor();
+    assert.equal(await detail.locator('#s-next .phase-install').count(), 0);
     await choose('Boot');
     await submit('boot', 'Boot disk 1 and reboot');
+    await workflows.locator('#s-deploy > summary').click();
     await workflows.getByRole('button', { name: 'Setup' }).waitFor();
     const selected = await instance();
     assert.equal(selected.PREPARING, false);

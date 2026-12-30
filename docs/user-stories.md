@@ -5,15 +5,21 @@ These stories describe expected behavior. The browser suite uses `task ui-test` 
 and the calls to the fake EC2. A real boot, disk 1, SSM and the run of a script are not in the fake.
 
 1. An assigned machine with preparation complete and disk 2 attached starts. The operator opens the list and sees it in the memory OS.
-2. The operator uploads a stage 2 script, creates a definition with a pair of commit-tag images (Rocky 10) and that script, and gives it to disk 1 on each story machine. The script and the definition are in S3, and each machine shows the values.
-3. The operator installs disk 1 and boots it. The question names the machine and says disk 1 is wiped. Cancel changes nothing in S3. After yes, the install markers are set, the machine is rebooted, and the page follows it to OS 1.
-4. The operator holds a machine with a reboot. It stays in the memory OS and the status says why. After clear hold it boots OS 1 again.
-5. The operator selects two machines and installs Ubuntu 26.04 on disk 1 through a changed definition. Both names are in the question, both get install markers and a reboot, and both come up with the Ubuntu images.
-6. On a machine with disk 2 attached and OS 1 running, the operator queues install on disk 2 with no next boot and no reboot. The API asks for confirmation because no next boot disk is set while an OS runs. After yes, S3 gets a fresh `boot/disk0` and `disk2/install`, the page shows **Queued**, and the disk 1 image in status is unchanged. The operator boots disk 1 with a reboot. That clears the queued install, touches only the boot markers, and leaves disk 1 as it was.
+2. The operator uploads a stage 2 script, creates a definition with a pair of commit-tag images (Rocky 10) and that script, and confirms the assignment to disk 1 on each story machine separately. The script and the definition are in S3, and each machine shows the values.
+3. The operator installs disk 1 and boots it. The question names the machine and says disk 1 is wiped. Cancel changes nothing in S3. After confirmation the Go utility sets the install markers and asks EC2 to reboot. The page follows the reports until stage 1 tries to start OS 1.
+4. The operator sets hold with a reboot. The memory OS stays and reports why. After the operator clears hold and reboots, stage 1 reports another attempt to start OS 1.
+5. The operator reviews a shared definition change to Ubuntu 26.04 and sees the machines that reference it. Cancel leaves the definition unchanged. After saving, the operator opens each machine separately and confirms installation on disk 1. Each confirmation writes install markers and requests a reboot only for the named machine.
+6. Stage 1 reported a boot attempt on disk 1. The operator queues an install on disk 2 without a next boot or reboot. The Go utility asks for confirmation because the request would leave the memory OS waiting. After confirmation S3 gets a fresh `boot/disk0` and `disk2/install`. The page shows **Queued** and the report still names the same disk 1 image. The operator chooses **Boot** with disk 1 and a reboot. The Go utility clears the queued install and leaves disk 1 as it was.
 7. The operator reboots one machine from the UI. It asks first, and only that machine is rebooted.
-8. The operator overrides disk 1 images on a machine, then installs disk 1 with boot disk 1 after install. The API asks for confirmation because OS 1 runs. One reboot. The installed image matches the override, not the shared definition.
+8. The operator reviews the new disk 1 images on one machine. Cancel leaves the disk file unchanged. The operator confirms the overrides, then installs disk 1 with boot disk 1 after install. The Go utility asks for confirmation because the wipe targets the disk stage 1 last tried. EC2 receives one reboot request. The reported image matches the override.
 9. A definition names an image the registry does not have. Saving a script name that is not in the bucket on a machine is refused before any write. Check names the bad image, and the operator fixes the definition. Check is clean after that.
 10. The operator tries to forget a running, shutting down or unknown instance. The Go utility refuses even with confirmation. Only when EC2 reports termination can the operator confirm deletion of the instance folder. The use marker remains. The Go utility refuses deletion of a definition or script in use and explains why. The operator deletes unused ones.
+
+## Inspect one machine
+
+The operator opens a machine from the fleet. The latest report opens stage 0 for memory OS work or a wait, or stage 1 for a boot attempt. Without a report all stages start closed. The operator can expand stage 2 to compare reported images with current settings. Neither a boot attempt nor an SSM ping confirms stage 2.
+
+During an install the operator sees the pending wipes, request ages, report age and latest log lines. Automatic reads keep the chosen sections, workflow options, drafts, focus and scroll. A failed poll stops automatic reads and disables changes until the operator reads the machine again.
 
 ## Standby acceptance story
 
@@ -28,4 +34,4 @@ the instance remains assigned. The UI offers no release or reset.
 
 ## Workflows (extra UI test, not the numbered stories)
 
-On the demo machine that has two OS disks, `test/ui/workflows.test.js` clicks **workflow setup**, **deploy**, rollback with **Boot now** on disk 1 (the installed OS on disk 1 again without reinstalling disk 2), **repair**, and **resume**, with 409 confirmation when a wipe may erase the running OS. That matches section 11 of the two-disk design. `task ui-test` runs it together with `test/ui/stories.test.js` and the rest of `test/ui/ui.test.js`.
+On the demo machine with two OS disks the operator opens **Workflows**, runs **Setup** and **Deploy**, then rolls back with **Boot now** on disk 1. The operator uses **Repair** and **Resume** under **Inspect and recover**. The Go utility asks for confirmation when a wipe may erase the running OS. The watch result stays visible with the workflow form closed.

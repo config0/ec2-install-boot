@@ -120,10 +120,6 @@ async function waitForServer() {
   const confirmWipeRunning = async () => {
     await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
   };
-  const confirmFleetInstall = async () => {
-    await dialog.getByText('this is for 2 instances').waitFor();
-    await dialog.getByRole('button', { name: 'Wipe disk 1 and install, then boot disk 1 and reboot' }).click();
-  };
   const button = (name, exact = true) => page.getByRole('button', { name, exact });
   const done = what => console.log('ok:', what);
 
@@ -137,7 +133,7 @@ async function waitForServer() {
     await open('#/machines', 'Machines');
     const row = name => page.locator('#rows tr', { hasText: name });
     await row('story-01').waitFor();
-    has(await row('story-01').innerText(), 'Stays in memory OS', 'story 1: the state of the new machine');
+    has(await row('story-01').innerText(), 'Memory OS stayed', 'story 1: the state of the new machine');
     same(await keys('instances/' + m1 + '/'), [`instances/${m1}/assigned/demo/app/default`, `instances/${m1}/boot/disk0`, `instances/${m1}/status`], 'story 1: the files of the new machine');
     has(await file(`instances/${m1}/status`), 'disk 0 has no stage 1', 'story 1: the status');
     same(await calls(), [], 'story 1: the list changed nothing');
@@ -166,10 +162,13 @@ async function waitForServer() {
     const storyName = { [m1]: 'story-01', [m3]: 'story-03', [m4]: 'story-04' };
     for (const id of [m1, m3, m4]) {
       await open('#/machines/' + id, storyName[id]);
-      await page.locator('#s-own-1 summary').click();
+      await page.locator('#machine .rail button').nth(1).click();
       await page.locator('#own-1-DEFINITION option[value="rocky10"]').waitFor({ state: 'attached' });
       await page.locator('#own-1-DEFINITION').selectOption('rocky10');
       await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+      await dialog.getByText(id).waitFor();
+      await dialog.getByText(ROCKY + ':' + COMMIT + '-10-stage2', { exact: true }).waitFor();
+      await dialog.getByText('Confirm disk change').click();
       await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-hello.sh' }).waitFor();
       same(await file(`instances/${id}/disk1/definition.env`), 'DEFINITION=rocky10\n', 'story 2: the definition of the machine');
     }
@@ -208,6 +207,7 @@ async function waitForServer() {
       [`instances/${m1}/assigned/demo/app/default`, `instances/${m1}/boot/disk1`, `instances/${m1}/disk1/definition.env`, `instances/${m1}/status`],
       'story 3: the memory OS cleared the install markers',
     );
+    await page.locator('#s-stage1[open] #s-log summary').click();
     await statusLog().waitFor();
     has(await statusLog().innerText(), `installed ${ROCKY}:${COMMIT}-10-stage2`, 'story 3: the status log names the image');
     has(await file(`instances/${m1}/status`), `installed ${ROCKY}:${COMMIT}-10-stage2`, 'story 3: the status file');
@@ -225,7 +225,10 @@ async function waitForServer() {
       'story 4: the status',
     );
     await machinePill('Holding').waitFor();
+    await page.locator('#s-stage0[open] #s-log[open] pre.raw').waitFor();
     has(await statusLog().innerText(), 'hold is in S3', 'story 4: the status log on the page');
+    await page.locator('#s-log summary').click();
+    await page.locator('#s-stage0 .tail', { hasText: 'hold is in S3' }).waitFor();
     same((await keys('instances/' + m1 + '/')).includes(`instances/${m1}/hold`), true, 'story 4: hold is in S3');
     await button('Clear hold').click();
     await dialog.getByRole('button', { name: 'Clear hold', exact: true }).click();
@@ -235,35 +238,35 @@ async function waitForServer() {
     same((await keys('instances/' + m1 + '/')).includes(`instances/${m1}/hold`), false, 'story 4: hold is gone');
     done('story 4: hold and clear hold, with a reboot');
 
-    // Story 5: fleet install two machines to Ubuntu 26.04 and boot disk 1 on each.
+    // Story 5: install two machines separately to Ubuntu 26.04 and boot disk 1 on each.
     await open('#/definitions/rocky10', 'rocky10');
     await page.fill('#f-STAGE1_IMAGE', `${UBUNTU}:26.04-stage1`);
     await page.fill('#f-STAGE2_IMAGE', `${UBUNTU}:26.04-stage2`);
     await page.getByRole('button', { name: 'Save the definition' }).click();
+    for (const id of [m1, m3, m4]) await dialog.getByText(id, { exact: true }).waitFor();
+    await dialog.getByText('Cancel').click();
+    same(await file('definitions/rocky10/definition.env'), written, 'cancel leaves the shared definition unchanged');
+    await page.getByRole('button', { name: 'Save the definition' }).click();
+    await dialog.getByText('Confirm shared change').click();
     await page.locator('.note.is-ok', { hasText: 'Each instance that uses it gets this at the next install.' }).waitFor();
     has(await file('definitions/rocky10/definition.env'), `STAGE2_IMAGE=${UBUNTU}:26.04-stage2`, 'story 5: the changed definition');
     await calls();
-    await open('#/machines', 'Machines');
-    await page.locator('input[aria-label="Select story-03"]').check();
-    await page.locator('input[aria-label="Select story-04"]').check();
-    await button('Install').click();
-    for (const part of ['story-03', m3, 'story-04', m4]) has(await dialog.innerText(), part, 'story 5: the question names both machines');
-    await installDisk1Boot1();
-    await confirmFleetInstall();
-    await page.locator('.toast', { hasText: m4 }).waitFor();
-    const batch = await calls();
-    const s3want = [m3, m4].flatMap(id => [
-      `s3:PutObject instances/${id}/boot/disk0`,
-      `s3:PutObject instances/${id}/disk1/install`,
-      `s3:PutObject instances/${id}/disk1/nextboot`,
-    ]);
-    same(batch.filter(c => c.startsWith('s3:')).sort(), s3want.sort(), 'story 5: the install markers');
-    same(batch.filter(c => c.startsWith('ec2:')).join(' ').split(' ').filter(x => x.startsWith('i-')).sort(), [m3, m4].sort(), 'story 5: the reboots');
     for (const [id, name] of [[m3, 'story-03'], [m4, 'story-04']]) {
+      await open('#/machines/' + id, name);
+      await button('Install').click();
+      same(await dialog.locator('.who code').allTextContents(), [id], 'story 5: only one machine');
+      await installDisk1Boot1();
+      await page.locator('.note', { hasText: 'Reading again' }).waitFor();
+      same(await calls(), [
+        `s3:PutObject instances/${id}/boot/disk0`,
+        `s3:PutObject instances/${id}/disk1/nextboot`,
+        `s3:PutObject instances/${id}/disk1/install`,
+        `ec2:RebootInstances ${id}`,
+      ], 'story 5: only the confirmed machine changes');
       await untilOS1(id, name);
       has(await file(`instances/${id}/status`), `installed ${UBUNTU}:26.04-stage2`, 'story 5: the machine is Ubuntu');
     }
-    done('story 5: fleet install two machines to Ubuntu');
+    done('story 5: install Ubuntu one machine at a time');
 
     // Story 6: queue install on disk 2, then cancel with boot disk 1. Disk 1 image stays, new boot/disk0, no wipe.
     await open('#/machines/' + m1, 'story-01');
@@ -318,10 +321,15 @@ async function waitForServer() {
     done('story 7: reboot');
 
     // Story 8: disk 1 overrides win. Install with boot disk 1 needs yes while OS 1 runs.
-    await page.locator('#s-own-1 summary').click();
+    await page.locator('#machine .rail button').nth(1).click();
     await page.fill('#own-1-STAGE1_IMAGE', `${ROCKY}:9-stage1`);
     await page.fill('#own-1-STAGE2_IMAGE', `${ROCKY}:9-stage2`);
     await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await dialog.getByText(ROCKY + ':9-stage2', { exact: true }).waitFor();
+    await dialog.getByText('Cancel').click();
+    same(await file(`instances/${m1}/disk1/definition.env`), 'DEFINITION=rocky10\n', 'cancel leaves the disk overrides unchanged');
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await dialog.getByText('Confirm disk change').click();
     await page.locator('#s-values tr', { hasText: 'STAGE2_IMAGE' }).filter({ hasText: `instances/${m1}/disk1/definition.env` }).waitFor();
     has(await file(`instances/${m1}/disk1/definition.env`), `STAGE2_IMAGE=${ROCKY}:9-stage2`, 'story 8: the override file');
     await calls();
@@ -344,7 +352,7 @@ async function waitForServer() {
     await page.getByRole('button', { name: 'Create the definition' }).click();
     await page.locator('main h1', { hasText: 'typo' }).waitFor();
     await open('#/machines/' + m3, 'story-03');
-    await page.locator('#s-own-1 summary').click();
+    await page.locator('#machine .rail button').nth(1).click();
     await calls();
     await page.fill('#own-1-STAGE2_SCRIPTS', 'story-nosuch.sh');
     instances400ConsoleRemaining = 1;
@@ -365,6 +373,7 @@ async function waitForServer() {
     await open('#/definitions/typo', 'typo');
     await page.fill('#f-STAGE2_IMAGE', `${ROCKY}:10-stage2`);
     await page.getByRole('button', { name: 'Save the definition' }).click();
+    await dialog.getByText('Confirm shared change').click();
     await page.locator('.note.is-ok').waitFor();
     has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');

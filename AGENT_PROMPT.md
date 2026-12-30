@@ -16,6 +16,9 @@ Do not request, inspect or print credentials, profiles, tokens or environment du
    Verify the command resolves to the installed file. Run the installed file by absolute path
    with `version` and then `--help`. Require both to exit successfully. Check the commit
    matches the staged copy and the help starts with `usage: ec2-install-boot`.
+   Verify help lists `instance boot` with `--disk 0|1|2` and `instance install` with
+   `--disk 1|2|1,2`. Report the version and path if either is missing. Do not run a boot or install.
+   The CLI version identifies the laptop utility. It cannot tell you which memory OS an AMI contains.
 3. Optionally check the UI as described below. Report the platform, install path, actual
    version, help result and UI result or reason skipped. Include any PATH step still needed
    and any failure or cleanup problem. Keep the report short.

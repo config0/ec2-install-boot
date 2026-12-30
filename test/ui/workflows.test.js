@@ -11,7 +11,7 @@ const ROCKY9S2 = 'docker.io/config0/ec2-boot-image-rocky:9-stage2';
 const UBUNTU26S2 = 'docker.io/config0/ec2-boot-image-ubuntu:26.04-stage2';
 
 const problems = [];
-const expected = /Failed to load resource: the server responded with a status of (409|412)/;
+const expected = /Failed to load resource: the server responded with a status of (409|412|502)/;
 
 const same = (got, want, what) => {
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
@@ -90,7 +90,7 @@ async function waitForServer() {
     await page.locator('.note', { hasText: 'Reading again' }).waitFor({ state: 'detached', timeout: SLOW });
   };
   const workflowDone = async () => {
-    await wfWatchNote().locator('.note', { hasText: 'Workflow done.' }).waitFor({ timeout: SLOW });
+    await wfWatchNote().locator('.note', { hasText: 'Watch goal matched.' }).waitFor({ timeout: SLOW });
   };
   const confirmOk = async () => {
     await dialog.locator('button[value=ok]').waitFor();
@@ -132,6 +132,8 @@ async function waitForServer() {
     same(await calls(), [], 'advice makes no write');
 
     // Setup both attached OS disks with definition web, then boot disk 1.
+    same(await wfDef().isVisible(), false, 'workflow fields are folded until requested');
+    await workflows().locator('#s-deploy summary').click();
     await wfDef().selectOption('web');
     await runWorkflow('Setup');
 
@@ -164,18 +166,20 @@ async function waitForServer() {
 
     // Manual watch after resume should still report done on a settled machine.
     await calls();
+    const manual = page.waitForResponse(r => r.url().endsWith('/watch'));
     await workflows().getByRole('button', { name: 'Watch' }).click();
-    await wfWatchNote().locator('.note', { hasText: 'Workflow done.' }).waitFor({ timeout: SLOW });
+    same((await (await manual).json()).code, 0, 'manual watch matched');
+    await workflowDone();
 
     same((await keys('instances/' + id + '/')).includes(`instances/${id}/hold`), false, 'final S3 has no hold');
     same((await keys('instances/' + id + '/')).includes(`instances/${id}/disk1/install`), false, 'final S3 has no disk1 install');
     same((await keys('instances/' + id + '/')).includes(`instances/${id}/disk2/install`), false, 'final S3 has no disk2 install');
-    has(await file(`instances/${id}/status`), 'starts', 'final status says the OS started');
+    has(await file(`instances/${id}/status`), 'starts', 'stage 1 reported the boot attempt');
 
     const inst = await (await fetch(BASE + 'api/instances/' + id)).json();
     if (inst.SSM !== 'Online') throw new Error(`SSM: got ${JSON.stringify(inst.SSM)}, want Online`);
     if (!inst.SSM_LAST_PING) throw new Error('SSM_LAST_PING is missing after workflow watch');
-    has(inst.CURRENT_BOOT, 'disk1', 'SSM read sees disk 1 running');
+    has(inst.CURRENT_BOOT, 'disk1', 'stage 1 tried disk 1');
 
     same((await keys('instances/' + id + '/')).includes(`instances/${id}/boot/disk1`), true, 'final S3 boots disk 1');
 
@@ -186,12 +190,36 @@ async function waitForServer() {
     await dialog.locator('button[value=cancel]').click();
     same(await calls(), [], 'deploy cancel makes no call');
 
+    // Go can write the install request before EC2 refuses the reboot.
+    const instPath = '**/api/instances/' + id;
+    const deployPath = '**/api/workflows/' + id + '/deploy';
+    const refusedReboot = 'The request is already in S3, but EC2 did not confirm the reboot.';
+    const queued = { ...inst, REQUESTED_BOOT: 'disk0', DISK2_INSTALL: true, NEXTBOOT: 'disk2', SYNC: 'needs a reboot' };
+    let attempts = 0;
+    await page.route(deployPath, route => {
+      attempts++;
+      return route.fulfill({ status: 502, json: { error: refusedReboot, output: 'Deploy disk 2' } });
+    });
+    await page.route(instPath, route => route.fulfill({ json: queued }), { times: 1 });
+    await page.locator('#wf-deploy').click();
+    await confirmOnce();
+    await dialog.getByText(refusedReboot).waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await page.locator('#wf-deploy:enabled').waitFor();
+    same(await wfWatchNote().innerText(), '', 'failed deploy retires disk 1 success');
+    same(await page.locator('#s-next', { hasText: 'Wipe requested' }).getByText('Disk 2', { exact: true }).isVisible(), true, 'failed deploy shows the queued wipe');
+    has(await page.locator('#workflow-out').innerText(), refusedReboot, 'reading the request keeps the error');
+    same(attempts, 1, 'failed deploy is not replayed');
+    await page.unroute(deployPath);
+    await page.locator('#refresh').click();
+    await settled('OS 1');
+
     // While workflow watch polls code 3, Repair then cancel must not stop the watch.
     const watchPath = '**/api/workflows/' + id + '/watch';
     let mockCode3 = true;
     const onWatchCode3 = async route => {
       if (mockCode3) {
-        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 3, output: 'still running\n' }) });
+        await route.fulfill({ json: { code: 3, output: 'the memory OS runs\n' } });
         return;
       }
       await route.continue();
@@ -202,23 +230,81 @@ async function waitForServer() {
       if (r.method() === 'POST' && r.url().includes('/api/workflows/' + id + '/repair')) repairPosts++;
     };
     page.on('request', countRepair);
+    const pendingRepair = { ...inst, HOLD: true, REQUESTED_BOOT: 'disk0', SYNC: 'needs a reboot' };
+    await page.route(instPath, route => route.fulfill({ json: pendingRepair }), { times: 2 });
     await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
     await confirmOk();
     await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    const checkPending = async () => {
+      same(await page.locator('#machine .boot').getByText('Last 1').isVisible(), true, 'previous boot remains historical');
+      same(await machinePill('Workflow in progress').isVisible(), true, 'workflow header waits for completion');
+      same(await page.locator('#s-now .pill').count(), 0, 'old report is historical while watch is pending');
+      same(await wfDisk().inputValue(), '2', 'workflow keeps chosen disk');
+      same(await wfDef().inputValue(), 'web', 'workflow keeps chosen definition');
+      same(await page.getByText('the memory OS runs', { exact: true }).count(), 1, 'watch output appears once');
+    };
+    await checkPending();
+    await page.locator('#machine .rail button').nth(1).click();
+    await page.fill('#own-1-KERNEL_OPTIONS', 'quiet');
+    await page.route('**/api/instances', route => {
+      pendingRepair.DISK1_KERNEL_OPTIONS = route.request().postDataJSON().keys.KERNEL_OPTIONS;
+      pendingRepair.DISK1_KERNEL_OPTIONS_FROM = `instances/${id}/disk1/definition.env`;
+      return route.fulfill({ json: { output: 'Saved' } });
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'Save disk 1 settings' }).click();
+    await page.locator('#s-values tr', { hasText: 'KERNEL_OPTIONS' }).first().getByText('quiet').waitFor();
+    await checkPending();
+    const readAt = await page.locator('#read-age time').getAttribute('datetime');
+    await workflows().locator('#s-deploy > summary').click();
+    same(await wfDisk().isVisible(), false, 'workflow form folds during watch');
     await workflows().getByRole('button', { name: 'Repair', exact: true }).click();
-    const watchAfterCancel = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/watch'));
     await dialog.locator('button[value=cancel]').click();
-    await watchAfterCancel;
     same(repairPosts, 1, 'repair cancel sends no second workflow');
+    await page.route('**/api/workflows/' + id + '/resume', route =>
+      route.fulfill({ status: 409, json: { error: 'Confirm the pending install', need_yes: true } }), { times: 1 });
+    await page.locator('#wf-resume').click();
+    await confirmOnce();
+    await dialog.getByText('Confirm the pending install').waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/watch'));
     await wfWatchNote().locator('.note', { hasText: 'Not finished yet' }).waitFor({ timeout: 15000 });
+    same(await page.locator('#read-age time').getAttribute('datetime'), readAt, 'pending watch does not refresh the machine snapshot');
+    // A refusal before writing must leave the previous workflow under observation.
+    await page.route('**/api/workflows/' + id + '/resume', route =>
+      route.fulfill({ status: 409, json: { error: 'Resume refused' } }), { times: 1 });
+    await page.locator('#wf-resume').click();
+    await confirmOnce();
+    await dialog.getByText('Resume refused').waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await page.locator('#wf-resume:enabled').waitFor();
+    same(await page.locator('#wf-watch').isDisabled(), true, 'automatic watch continues after refusal');
+    // A single install can write S3 even while a different workflow is being watched.
+    await page.route('**/api/instances/install', route =>
+      route.fulfill({ status: 502, json: { error: refusedReboot, output: 'Install disk 2' } }), { times: 1 });
+    await page.route(instPath, route => route.fulfill({ json: queued }), { times: 1 });
+    await page.locator('#machine-install').click();
+    await page.selectOption('#action-disk', '2');
+    await confirmOnce();
+    await dialog.getByText(refusedReboot).waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await page.locator('#s-next', { hasText: 'Wipe requested' }).getByText('Disk 2', { exact: true }).waitFor();
+    same(await page.locator('#wf-watch').isDisabled(), true, 'reading the queued install preserves the watch');
+
     // A completed watch can mean hold won while an install remains pending.
-    const instPath = '**/api/instances/' + id;
     await page.route(instPath, route => route.fulfill({ json: { ...holdingSnap, DISK2_INSTALL: true } }));
     mockCode3 = false;
     page.off('request', countRepair);
     await page.unroute(watchPath, onWatchCode3);
-    await wfWatchNote().locator('.note.is-warn', { hasText: 'on hold. An install is still pending' }).waitFor();
-    same((await workflows().innerText()).includes('Workflow done.'), false, 'hold is not deployment success');
+    await wfWatchNote().locator('.note.is-warn', { hasText: 'reported a hold. An install is still pending' }).waitFor();
+    same((await wfWatchNote().innerText()).includes('Watch goal matched.'), false, 'hold is not deployment success');
+    await page.locator('#s-next', { hasText: 'Hold blocks the wipe' }).getByText('Disk 2').waitFor();
+    for (const name of ['Clear hold', 'Resume']) {
+      await page.getByRole('button', { name, exact: true }).click();
+      await dialog.getByText(/wipes disk 2/).waitFor();
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    }
+    await workflows().locator('#s-deploy > summary').click();
+    same(await wfDisk().inputValue(), '2', 'terminal read retains the folded disk choice');
     await page.unroute(instPath);
     await settled('Holding');
 
@@ -289,8 +375,9 @@ async function waitForServer() {
     await staleResp.finished();
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     has(await wfWatchNote().innerText(), 'second pending', 'stale refresh keeps second watch visible');
-    same((await wfWatchNote().innerText()).includes('Workflow done.'), false, 'stale refresh does not paint old workflow success');
-    await machinePill('Holding').waitFor({ timeout: 15000 });
+    same((await wfWatchNote().innerText()).includes('Watch goal matched.'), false, 'stale refresh does not paint old workflow success');
+    await machinePill('Workflow in progress').waitFor({ timeout: 15000 });
+    same(await page.locator('#machine .boot').getByText('Last 0 · Memory OS').isVisible(), true, 'second watch keeps the newer memory OS report');
     same(!!(await (await fetch(BASE + 'api/instances/' + id)).json()).HOLD, true, 'second repair still owns the machine');
     await page.unroute(instPath);
     await page.unroute(watchPath, onWatchRace);
@@ -364,8 +451,46 @@ async function waitForServer() {
     await workflowDone();
     await settled('OS 1');
     has((await (await fetch(BASE + 'api/instances/' + id)).json()).CURRENT_BOOT || '', 'disk1', 'deploy disk 1 ends on OS 1');
+
+    // Go reports an unreadable watch as HTTP 200 with exit code 2.
+    let failPoll;
+    const poll = new Promise(resolve => { failPoll = resolve; });
+    await page.route(watchPath, failPoll, { times: 1 });
+    await page.locator('#wf-repair').click();
+    await confirmOnce();
+    const pending = await poll;
+    await page.locator('#machine-install').click();
+    await dialog.locator('#action-disk').waitFor();
+    await pending.fulfill({ json: { code: 2, output: 'SSM read failed' } });
+    await page.locator('main .note', { hasText: 'SSM read failed' }).waitFor();
+    same(await dialog.isVisible(), false, 'failed workflow poll expires the install confirmation');
+    same(await page.locator('#machine-install').isDisabled(), true, 'failed workflow poll locks changes');
+    await page.getByRole('button', { name: 'Read it again' }).click();
+    await page.locator('#machine-install:enabled').waitFor();
+
+    // Navigation must neither hide a failed reboot nor offer to confirm on the wrong page.
+    for (const [button, path, status, json] of [
+      ['#wf-repair', 'workflows/' + id + '/repair', 502, { error: refusedReboot }],
+      ['#machine-install', 'instances/install', 409, { error: 'Confirm install', need_yes: true }],
+    ]) {
+      let release;
+      const post = new Promise(resolve => { release = resolve; });
+      await page.route('**/api/' + path, release, { times: 1 });
+      await page.locator(button).click();
+      await confirmOnce();
+      const request = await post;
+      await open('#/scripts', 'Scripts');
+      await request.fulfill({ status, json });
+      await dialog.getByText(json.error).waitFor();
+      await dialog.getByText(id, { exact: true }).waitFor();
+      same(await dialog.locator('button[value=ok]').count(), 0, 'late reply offers no retry');
+      if (json.need_yes) await dialog.getByText(/No changes were made/).waitFor();
+      await dialog.getByRole('button', { name: 'Close' }).click();
+      await open('#/machines/' + id, title);
+    }
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
+    await page.screenshot({ path: '/shots/workflow-failure.png', fullPage: true }).catch(() => {});
   }
   await browser.close();
   if (problems.length) {
