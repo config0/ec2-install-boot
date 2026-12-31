@@ -164,7 +164,7 @@ async function waitForServer() {
     await dialog.locator('#install-definition').selectOption('default');
     await button('Continue').click();
     await button('Erase disk 1, install Rocky Linux 10 and reboot').click();
-    await detail.locator('.note.is-ok', { hasText: 'Verified. The running OS is the installation on disk 1' }).waitFor({ timeout: 90000 });
+    await detail.locator('.summary:has(#s-running .disk1) #s-installation').getByText('Verified', { exact: true }).waitFor({ timeout: 90000 });
     const installed = await instance();
     assert.equal(installed.ROLE, role);
     assert.equal(installed.REQUESTED_BOOT, 'disk1');
@@ -176,7 +176,7 @@ async function waitForServer() {
     await dialog.locator('input[name=disk][value="0"]').check();
     await button('Continue').click();
     await button('Hold and reboot into the memory OS').click();
-    await detail.locator('#disk-0 .state', { hasText: 'Active' }).waitFor({ timeout: 60000 });
+    await detail.locator('#s-running .disk0').waitFor({ timeout: 60000 });
     assert.equal((await instance()).PREPARING, false);
     assert.deepEqual(errors, []);
   } catch (e) {

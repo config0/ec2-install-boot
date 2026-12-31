@@ -5,10 +5,10 @@ These stories describe expected behavior. The browser suite uses `task ui-test` 
 machine, and `ui.test.js` for the pages). After each step it reads the files in the fake S3
 and the calls to the fake EC2. A real boot, a real SSM agent and the run of a script are not in the fake.
 
-1. An assigned machine with preparation complete and disk 2 attached starts. The operator opens the list and sees it in the memory OS.
+1. An assigned machine with preparation complete and disk 2 attached starts. The operator opens the list and sees it Online, with the memory OS as its last boot.
 2. The operator uploads a stage 2 script and creates a definition with a pair of commit-tag images (Rocky 10) and that script. The script and the definition are in S3. No machine changes.
 3. The operator presses **Install**, chooses disk 1 and the definition, and reads the question. It names the machine, the disk and the images, and says that all data on disk 1 is erased. Cancel changes nothing in S3. After confirmation the Go utility writes the request and asks EC2 to reboot. The page follows the machine and ends with **Verified**. S3 has the record of the install and no request.
-4. The operator presses **Boot** and chooses disk 0. The Go utility writes hold and reboots the machine. The memory OS stays and reports why. The operator boots disk 1. The Go utility removes hold, and the page verifies the installation again.
+4. The operator presses **Boot** and chooses disk 0. The Go utility writes hold and reboots the machine. The memory OS stays, and the page shows it with Hold. The operator boots disk 1. The Go utility removes hold, and the page verifies the installation again.
 5. The operator changes the shared definition to Ubuntu 26.04 and first sees the machines that reference it. Cancel leaves the definition unchanged. After saving, the operator installs two other machines, one at a time. Each confirmation writes the request and requests a reboot only for the named machine.
 6. The first machine still shows Rocky on disk 1, although its definition says Ubuntu now. The operator installs disk 2 and the machine boots it. Disk 1 and its record are as they were. The operator goes back with **Boot** and disk 1.
 7. The operator adds a team, an application below it and a role below that, one at a time. The empty team is in the menu and its creation time is in S3. The operator changes the default definition of the role after seeing the scope. The application cannot be deleted while it has the role. The operator deletes the role, the application and the team.
@@ -18,7 +18,7 @@ and the calls to the fake EC2. A real boot, a real SSM agent and the run of a sc
 
 ## Install and Boot on one machine
 
-The page has two buttons and shows the disks read only. Each dialog lists the disks that the Go utility allows and the reason for
+The page has two buttons below a short summary. The disks are in Details and can only be read. Each dialog lists the disks that the Go utility allows and the reason for
 the others. No disk is selected. With two OS disks the operator can install only on the disk that does not run. From the memory OS
 either one is possible. When nobody can tell which OS runs, no install is possible.
 
@@ -28,14 +28,25 @@ images changed since the preview, nothing is written and the operator starts aga
 the new OS as the Go utility reads them then, also when the page behind it is older. On a standby machine, Boot disk 0 warns
 that the machine can no longer be assigned.
 
-The page asks the running OS once per boot which installation it is. It shows Verified, Mismatch or Unverified, and says that the
-services need their own check.
+The page asks the running OS once per boot which installation it is. It shows Verified, Mismatch or Unverified. After a
+mismatch it does not name the recorded OS as the running one. The services need their own check.
+
+## Find a machine
+
+The list has the name and the full instance ID in two columns, in name order. A machine is Online only when EC2 runs it and the
+Go utility calls its SSM agent Online. A stopped, stale, unregistered or unknown machine is never Online. A machine with a problem
+also shows Needs attention. Hold, installs and work in progress are in plain words. The S3 map has the files.
 
 ## Inspect one machine
 
-The operator opens a machine from the fleet. The latest report opens stage 0 for memory OS work or a wait, or stage 1 for a boot attempt. Without a report all stages start closed. The operator can expand stage 2 to compare reported images with current settings. Neither a boot attempt nor an SSM ping confirms stage 2.
+The operator opens a machine from the fleet and sees which OS runs, on which disk, and whether the installation was verified. The next boot
+is there only when it differs or a request is not complete. Neither a boot attempt nor an SSM ping alone says which OS runs.
 
-During an install the operator sees the pending wipes, request ages, report age and latest log lines. Automatic reads keep the chosen sections, focus and scroll. After a failed read the page says that it is old and turns both buttons off until the next read works. A preview from before the failed read cannot be confirmed.
+The operator opens Details. An arrow marks the disk that runs. Disk 0 is purple, disk 1 blue and disk 2 green, whichever runs. Each disk
+shows its installed OS, the short image name with its whole tag, the installation ID and a link to the configured definition.
+
+During an install the operator sees the disk that boots after it, each pending wipe with its age and a short progress line. A failure says what
+failed and which command prints the boot log. Automatic reads keep Details open, the focus and the scroll. After a failed read the page says that it is old and turns both buttons off until the next read works. A preview from before the failed read cannot be confirmed.
 
 ## Standby acceptance story
 

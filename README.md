@@ -801,10 +801,13 @@ The pictures show made-up machines of `task ui-demo`.
 
 ![Machines](docs/images/machines.png)
 
-The list shows the last boot report, the boot requested in S3, disk definitions and pending requests.
-Machines are in the order of their names. **Needs attention** marks a machine with a problem. Open the machine or the S3 map
-to read the reason. **Boot unconfirmed** means that no report proves the installed OS started. Check the SSM status and ping
-age separately from the boot report.
+The list shows the name, the instance ID, the status, the disks and what is pending. Machines are in the order of their names.
+
+* **Online** means that EC2 runs the machine and its SSM agent answered in the last 10 minutes. The age of the last ping is below it.
+  The memory OS answers SSM too, so Online says nothing about the installed OS or its services. Other machines show **Stopped**,
+  **SSM stale**, **SSM not registered** or a similar status.
+* **Needs attention** marks a machine with a problem. Open the machine or the S3 map to read the reason.
+* **Disks** shows the last reported disk and the next one. **Pending** shows a hold, an install or a boot that waits, the preparation or work in progress.
 
 Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
 links to its machines through membership. Each machine's files live under `instances/<instance id>/`.
@@ -814,24 +817,31 @@ Click a row in the list or a machine name on the map to open one machine. Switch
 
 ![S3 map grouping the demo machines by role](docs/images/s3-map.png)
 
-**Read a machine's last report.** Open a machine to compare the last reported disk with the next request in S3.
-`in sync` means the report matches the request and nothing newer is waiting. A matching report and a recent
-SSM ping still leave [the installed OS and application to verify](#deploy-and-roll-back).
+**Read one machine.** Open a machine to see what runs, what boots next and whether the installation was verified.
 
-The top of the page shows disk 0 and each OS disk with the OS that is installed on it. It cannot be changed there.
-**Active** marks the disk that runs now. Without a fresh report and a fresh SSM ping nothing is marked, and the page
-says why. An install that waits in S3 is a line of its own. A change of a definition does not change what is installed.
+```text
+keeper-01      i-example
+Running        Rocky Linux 10   Disk 1 · Blue
+Next boot      Disk 2 · Green
+Installation   Verified
 
-The page opens the stage associated with the last report. Without a report, all three stages start closed.
-Click a stage to inspect it. Opening a stage leaves the boot request unchanged.
+          [ Install ]   [ Boot ]
 
-* Stage 0 shows disk 0 reports and the configured install scripts. A `runs` report while S3 requests an OS disk leaves the boot unconfirmed. Stage 1 can also send `runs` before returning to the memory OS.
-* Stage 1 shows which disk it tried to start and the configured boot settings.
-* Stage 2 shows the last reported and configured OS images and the configured boot scripts. Stage 2 sends no boot report.
+> Details
+```
+
+* **Running** is the OS that runs now. Without a fresh report and a fresh SSM ping it says **Unknown** and why.
+* **Next boot** is there only when it differs from what runs, or while a request is not complete. During an install it is the disk that boots after it.
+* **Pending install** names the disk that will be erased and the new OS. It stays there as long as the request is in S3, also on a stopped machine.
+* **Installation** is [Verified, Mismatch or Unverified](#the-status). After a mismatch the page does not name the recorded OS as the running one.
+* **Needs attention** says what failed. `ec2-install-boot instance show ID` prints the boot log.
+
+**Details** starts closed. It shows disk 0 and each OS disk with the installed OS, the image and the installation ID. An arrow marks the
+disk that runs. Disk 0 is always purple, disk 1 blue and disk 2 green. Hover an image to see its full reference. **Configured definition**
+opens the definition of that disk. A change of a definition does not change what is installed.
 
 The page reads the machine again by itself, every 3 seconds during a request and every 30 seconds otherwise.
-The report age measures time since the upload to S3. The SSM ping age measures time since the agent last contacted SSM.
-Neither age measures how long an install has been running.
+The files of the machine are on the S3 map under **Paths**. The CLI shows their content, the resolved settings and the scripts.
 
 **Teams, applications and roles.** Open **Teams** and press **Add team**. Open the team to add an application, and the
 application to add a role with its shared definition. Each page adds one child to the parent that is open, and deletes
@@ -881,8 +891,8 @@ and open it again. While a request is in progress both buttons are off. A reques
 its install in S3, and the page then says that the disk may be wiped at the next boot. If EC2 refuses the reboot, the
 request also stays in S3, and the page waits up to 10 minutes before it offers another action.
 
-When an installed OS runs, the page asks it once per boot which installation it is, as `instance verify` does, and shows
-[Verified, Mismatch or Unverified](#the-status).
+When an installed OS runs, the page asks it once per boot which installation it is, as `instance verify` does.
+A verified installation says nothing about its services. They need their own check.
 
 **Everything else is in the CLI**: hold without a reboot, both disks at once, a reboot alone, settings of one disk, batches.
 Open `#/machines?def=NAME` to find the machines that reference a definition.
