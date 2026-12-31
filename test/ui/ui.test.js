@@ -441,6 +441,77 @@ async function waitForServer() {
     console.log('ok: what runs, what needs attention and why');
   }
 
+  // The list names what is installed as Details does. It never shows the configured definition in its place.
+  async function fleetInstalled() {
+    const fleet = await (await fetch(BASE + 'api/instances')).json();
+    await open('#/machines', 'Machines');
+    await page.locator('#rows .name').nth(6).waitFor();
+    const slots = {};
+    for (const m of fleet) {
+      slots[m.INSTANCE_ID] = await page.locator('#rows tr', { hasText: m.INSTANCE_ID }).locator('.disk-os').allInnerTexts();
+    }
+    for (const m of fleet) {
+      await open('#/machines/' + m.INSTANCE_ID, m.NAME);
+      await page.locator('#s-details > summary').click();
+      const details = (await page.locator('#s-disks .os').allInnerTexts()).slice(1).map(os => (os === 'Nothing installed' ? 'Empty' : os));
+      same(slots[m.INSTANCE_ID].join(), details.join(), m.NAME + ' has the same OS in the list and in Details');
+    }
+
+    const base = fleet.find(m => m.INSTANCE_ID === WEB1);
+    const long = 'example-clickhouse-keeper-0';
+    const disks = (n, patch) => ({ ...base, INSTANCE_ID: 'i-0a6d239f58cb7410' + n, NAME: long + n, DISK1_DEFINITION: 'default', DISK2_DEFINITION: 'default', ...patch });
+    const custom = 'registry.example:5000/team/keeper-os:2026.12-build.7-stage2';
+    await page.route('**/api/instances', route => route.fulfill({ json: [
+      disks(1, { DISK1: '', DISK2: '' }), disks(2, { DISK1: 'unknown' }), disks(3, { STATUS: '', CURRENT_BOOT: 'unknown', DISK1: 'unknown', DISK2: 'unknown' }),
+      disks(4, { DISK1_INSTALL: true }), disks(5, { DISK1: custom + '@sha256:' + 'a'.repeat(64) }), disks(6, { NAME: 'x'.repeat(120) + '-06' }),
+    ] }));
+    try {
+      await open('#/check', 'Bucket check');
+      await open('#/machines', 'Machines');
+      const row = n => page.locator('#rows tr', { hasText: 'i-0a6d239f58cb7410' + n });
+      await row(6).waitFor();
+      for (const [n, want] of [[1, 'Empty,Empty'], [2, 'Unknown,Rocky Linux 10'], [3, 'Unknown,Unknown'], [4, 'Unknown,Rocky Linux 10'], [5, 'keeper-os:2026.12-build.7-stage2,Rocky Linux 10']]) {
+        same((await row(n).locator('.disk-os').allInnerTexts()).join(), want, 'installed on machine ' + n);
+      }
+      same(await page.locator('#rows .rail').getByText('default').count(), 0, 'no definition in place of an OS');
+      const overflow = () => page.locator('#fleet, #fleet tr, #rows td, #rows .name, #rows .rail, .map-machine, .map-machine .rail, .map-machine .name').evaluateAll(all => all.filter(e => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline').map(e => e.innerText));
+      for (const width of [1920, 1440, 1280, 1101, 861, 360]) {
+        await page.setViewportSize({ width, height: 900 });
+        same(await page.evaluate(() => document.documentElement.scrollWidth), width, 'long names fit ' + width);
+        same((await overflow()).join(), '', 'nothing is cut off at ' + width);
+        const names = page.locator('#rows .name');
+        same((await names.allInnerTexts())[1], long + 2, 'the whole name at ' + width);
+        same(await names.nth(1).evaluate(e => getComputedStyle(e).textOverflow), 'clip', 'no ellipsis');
+        if (width > 860) {
+          const edges = await page.locator('#fleet tr').evaluateAll(all => all.map(tr => [...tr.children].slice(0, 5).map(c => Math.round(c.getBoundingClientRect().left)).join()));
+          same(new Set(edges).size, 1, 'the columns line up at ' + width);
+        }
+        await shot('fleet-long-' + width);
+      }
+      // Without the one extreme name the usual long names have one line on a laptop and wider.
+      await page.fill('#q', long);
+      for (const width of [1920, 1440, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        const lines = await page.locator('#rows .name').evaluateAll(all => all.map(e => Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight))));
+        same(lines.join(), '1,1,1,1,1', 'one line at ' + width);
+        await shot('fleet-names-' + width);
+      }
+      await page.fill('#q', '');
+      await page.getByRole('button', { name: 'S3 map', exact: true }).click();
+      for (const width of [1280, 360]) {
+        await page.setViewportSize({ width, height: 900 });
+        same(await page.evaluate(() => document.documentElement.scrollWidth), width, 'the map fits ' + width);
+        same((await overflow()).join(), '', 'the map cuts nothing off at ' + width);
+        await shot('fleet-map-' + width);
+      }
+    } finally {
+      await page.unroute('**/api/instances');
+      await page.setViewportSize({ width: 1400, height: 900 });
+    }
+    await open('#/check', 'Bucket check');
+    console.log('ok: whole names and what is installed');
+  }
+
   async function fleetExpiry() {
     const tab = await browser.newPage();
     watch(tab, 'fleet expiry');
@@ -540,6 +611,7 @@ async function waitForServer() {
 
   try {
     await fleetExpiry();
+    await fleetInstalled();
     await reportEvidence();
     await followInstall();
     await open('#/definitions/web', 'web');
@@ -1067,7 +1139,9 @@ async function waitForServer() {
     await page.selectOption('#def', 'web');
     const inherited = page.locator('#rows tr', { hasText: 'web-02' });
     same(await inherited.count(), 1, 'filter includes the inherited template');
-    await inherited.locator('[data-l="Disks"]', { hasText: 'api' }).waitFor();
+    same((await inherited.locator('[data-l="Disks"]').innerText()).includes('api'), false, 'the definition is not what is installed');
+    same((await inherited.locator('.rail > span').nth(1).getAttribute('title')).includes('Configured definition: api'), true, 'the title names the definition');
+    same(await page.locator('#rows tr', { hasText: 'api-01' }).count(), 0, 'the definition filter still works');
     same(await inherited.locator('.image-os').textContent(), 'Rocky Linux 10', 'the reported image pins a commit and a version');
     await mapView.click();
     const references = map.locator('.map-machine', { hasText: 'web-02' }).locator('.paths a');

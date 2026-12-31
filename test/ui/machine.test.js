@@ -9,6 +9,7 @@ const BASE = 'http://127.0.0.1:8484/';
 const CONTROL = 'http://127.0.0.1:8486/control/';
 const SLOW = 60000;
 const WEB2 = 'i-0b7e41c9a2d835f06';
+const DB1 = 'i-0c18e5f3d7a9b4262';
 const ROCKY9 = 'docker.io/config0/ec2-boot-image-rocky:9';
 const UBUNTU26 = 'docker.io/config0/ec2-boot-image-ubuntu:26.04';
 
@@ -34,6 +35,208 @@ async function waitForServer() {
     await new Promise(r => setTimeout(r, 1000));
   }
   throw new Error('the UI did not start in 3 minutes');
+}
+
+// Each wait of the operator has a name on the page while the answer is held, and one request.
+async function slowAnswers(browser, id) {
+  const tab = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  tab.on('pageerror', e => problems.push(`slow answers: ${e.message}`));
+  await tab.clock.install();
+  const busy = tab.locator('#busy');
+  const dialog = tab.locator('#dlg');
+  const actions = tab.locator('#machine .actions button');
+  const idle = what => tab.waitForFunction(() => !document.querySelector('#busy').textContent, null, { timeout: 5000 })
+    .catch(() => assert.fail('still busy: ' + what));
+  // hold keeps the request that act makes, and checks what the page says meanwhile.
+  const hold = async (path, text, act) => {
+    let seen;
+    let count = 0;
+    const asked = new Promise(resolve => { seen = resolve; });
+    const url = BASE + 'api/' + path;
+    const record = r => { if (r.url() === url) count++; };
+    tab.on('request', record);
+    await tab.route(url, seen, { times: 1 });
+    await act();
+    const route = await asked;
+    await busy.getByText(text, { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await busy.getAttribute('role'), 'status');
+    assert.equal(await busy.locator('.spinner').isVisible(), true);
+    assert.equal(await dialog.isVisible(), false);
+    if (await actions.count()) {
+      assert.deepEqual(await actions.evaluateAll(all => all.map(b => { b.click(); return b.disabled; })), [true, true], text + ' locks both buttons');
+    }
+    assert.equal(count, 1, text + ' asks once');
+    tab.off('request', record);
+    return route;
+  };
+  const list = async () => {
+    await tab.goto(BASE + '#/machines');
+    await tab.locator('#rows .name', { hasText: 'two-disks' }).waitFor();
+    await idle('the list');
+  };
+  const machine = async () => {
+    await list();
+    await tab.locator('#rows .name', { hasText: 'two-disks' }).click();
+    await tab.locator('#s-installation').getByText('Verified', { exact: true }).waitFor();
+    await tab.waitForLoadState('networkidle');
+    await idle('the machine');
+  };
+  const away = async () => {
+    await tab.locator('#nav [data-page=scripts]').click();
+    await tab.locator('main h1', { hasText: 'Scripts' }).waitFor();
+    await idle('another page');
+  };
+  const failure = { status: 502, json: { error: 'AWS is slow' } };
+  const press = name => dialog.getByRole('button', { name, exact: true }).click();
+
+  // Loading a machine: an answer, an error and another page.
+  const read = 'instances/' + id;
+  const click = () => tab.locator('#rows .name', { hasText: 'two-disks' }).click();
+  await list();
+  let held = await hold(read, 'Loading the machine…', click);
+  await tab.screenshot({ path: '/shots/machine-loading.png' });
+  await held.continue();
+  await actions.first().waitFor();
+  await idle('a loaded machine');
+  await list();
+  await (await hold(read, 'Loading the machine…', click)).fulfill(failure);
+  await tab.getByText('This page did not load').waitFor();
+  await idle('a failed page');
+  await list();
+  held = await hold(read, 'Loading the machine…', click);
+  await away();
+  await held.fulfill(failure);
+  await tab.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  assert.equal(await tab.locator('main h1').innerText(), 'Scripts', 'a late answer does not replace a later page');
+
+  // A read in the background says nothing.
+  await machine();
+  await busy.evaluate(el => { window.busySeen = 0; new MutationObserver(() => { window.busySeen++; }).observe(el, { childList: true }); });
+  const poll = tab.waitForResponse(BASE + 'api/' + read);
+  await tab.clock.fastForward(31000);
+  await (await poll).finished();
+  assert.equal(await tab.evaluate(() => window.busySeen), 0, 'a poll shows no task');
+
+  const settled = await instance(id);
+  const target = settled.ACTIVE === 'disk1' ? { Install: 2, Boot: 1 } : { Install: 1, Boot: 2 };
+  const selecting = async action => {
+    // A closed dialog keeps its last form.
+    await tab.locator('#dlg[open]').waitFor();
+    await dialog.locator(`input[name=disk][value="${target[action]}"]`).check();
+    if (action === 'Install') await dialog.locator('#install-definition').selectOption('web');
+  };
+  const begin = action => tab.locator('#machine-' + action.toLowerCase()).click();
+  const definitions = () => hold('definitions', 'Loading definitions…', () => begin('Install'));
+
+  await (await definitions()).fulfill(failure);
+  await dialog.getByText('AWS is slow').waitFor();
+  await idle('failed definitions');
+  await press('Close');
+  held = await definitions();
+  await away();
+  await held.continue();
+  await machine();
+  assert.equal(await dialog.isVisible(), false, 'late definitions open no dialog');
+
+  for (const action of ['Install', 'Boot']) {
+    const path = `machines/${id}/${action.toLowerCase()}`;
+    const confirm = action === 'Install' ? 'Erase disk 2, install Rocky Linux 9 and reboot'.replace('2', target.Install) : 'Reboot into disk ' + target.Boot;
+    const sending = `Sending the ${action.toLowerCase()} request…`;
+    const preview = async () => {
+      if (action === 'Install') {
+        await (await definitions()).continue();
+      } else await begin(action);
+      await selecting(action);
+      await idle('a dialog');
+      return hold(path, 'Preparing the confirmation…', () => press('Continue'));
+    };
+    const question = async () => {
+      held = await preview();
+      await held.continue();
+      await dialog.locator('.change').waitFor();
+      await idle('the question');
+    };
+    await (await preview()).fulfill({ status: 409, json: { error: 'refused now' } });
+    await dialog.getByText('refused now').waitFor();
+    await idle('a refused preview');
+    await press('Close');
+    await tab.locator('#machine-boot:enabled').waitFor();
+
+    // A read that paints the page again keeps the task.
+    held = await preview();
+    const painted = tab.waitForResponse(BASE + 'api/' + read);
+    await tab.clock.fastForward(31000);
+    await (await painted).finished();
+    assert.equal(await busy.innerText(), 'Preparing the confirmation…');
+    await away();
+    await held.continue();
+    await machine();
+    assert.equal(await dialog.isVisible(), false, 'a late preview opens no dialog');
+
+    // The confirmed request: an answer, an error and another page. None of them reaches the utility.
+    await question();
+    await (await hold(path, sending, () => press(confirm))).fulfill({ json: { output: 'request sent' } });
+    await tab.locator('.toast', { hasText: 'request sent' }).waitFor();
+    await tab.locator('#machine-boot:enabled').waitFor();
+    await idle('a sent request');
+    await question();
+    await (await hold(path, sending, () => press(confirm))).fulfill({ status: 412, json: { error: 'the machine changed' } });
+    await dialog.getByText('the machine changed').waitFor();
+    await idle('a refused request');
+    await press('Close');
+    await tab.locator('#machine-boot:enabled').waitFor();
+    await question();
+    held = await hold(path, sending, () => press(confirm));
+    await away();
+    await held.fulfill({ json: { output: 'request sent' } });
+    await tab.locator('.toast', { hasText: 'request sent' }).last().waitFor();
+    assert.equal(await tab.locator('main h1').innerText(), 'Scripts', 'a late answer stays off the next page');
+    await machine();
+  }
+  // The task covers neither the machine it is about nor the answer of the request.
+  const apart = async (...others) => {
+    const a = await busy.boundingBox();
+    for (const other of others) {
+      const b = await other.boundingBox();
+      assert.ok(a.x >= b.x + b.width || b.x >= a.x + a.width || a.y >= b.y + b.height || b.y >= a.y + a.height, `the task covers ${other}: ${JSON.stringify([a, b])}`);
+    }
+  };
+  const title = tab.locator('#machine > .title');
+  const named = async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), NAME: 'example-clickhouse-keeper-01' } });
+  };
+  for (const width of [1280, 360]) {
+    await tab.setViewportSize({ width, height: 800 });
+    await list();
+    await tab.route(BASE + 'api/' + read, named, { times: 1 });
+    await click();
+    await title.getByText('example-clickhouse-keeper-01').waitFor();
+    await tab.waitForLoadState('networkidle');
+    await begin('Boot');
+    await selecting('Boot');
+    const boot = `machines/${id}/boot`;
+    held = await hold(boot, 'Preparing the confirmation…', () => press('Continue'));
+    await tab.screenshot({ path: `/shots/machine-busy-${width}.png` });
+    await apart(title.locator('h1'), title.locator('code'));
+    await held.continue();
+    await dialog.locator('.change').waitFor();
+    held = await hold(boot, 'Sending the boot request…', () => press('Reboot into disk ' + target.Boot));
+    const reread = await hold(read, 'Reading the machine…', () => held.fulfill({ json: { output: 'request sent' } }));
+    await apart(title.locator('h1'), title.locator('code'), tab.locator('.toast').last());
+    await reread.continue();
+    await tab.locator('#machine-boot:enabled').waitFor();
+    await idle('a read after a request');
+  }
+  await list();
+  held = await hold(read, 'Loading the machine…', click);
+  const box = await busy.boundingBox();
+  assert.ok(box.x >= 0 && box.x + box.width <= 360 && box.y + box.height <= 800, 'the task fits the phone');
+  await held.continue();
+  await actions.first().waitFor();
+  await tab.waitForLoadState('networkidle');
+  await tab.close();
+  console.log('ok: slow answers');
 }
 
 (async () => {
@@ -74,7 +277,7 @@ async function waitForServer() {
     await radio(n).check();
     if (definition) await dialog.locator('#install-definition').selectOption(definition);
     await press('Continue');
-    await dialog.locator('pre').first().waitFor();
+    await dialog.locator('.change').waitFor();
   };
   const verified = async n => {
     await page.locator(`.summary:has(#s-running .disk${n}) #s-installation`).getByText('Verified', { exact: true }).waitFor({ timeout: SLOW });
@@ -125,7 +328,15 @@ async function waitForServer() {
       'After installation the machine will boot disk 1.', 'You cannot cancel after confirmation.', 'Definition web', 'ec2-boot-image-rocky:9-stage2']) {
       assert.ok(text.includes(part), `the confirmation has no ${part}: ${text}`);
     }
+    // Each fact is there once. The words of the utility stay in Details, which starts closed.
+    for (const once of [/erased/g, /You cannot cancel/g, /will boot disk 1/g]) assert.equal(text.match(once).length, 1, once + ' in ' + text);
+    assert.doesNotMatch(text, /nothing was written|confirmation needed|planned request/);
+    const raw = dialog.locator('pre');
+    assert.equal(await raw.first().isVisible(), false);
     await shot('machine-confirm');
+    await dialog.locator('summary').click();
+    assert.match(await raw.first().innerText(), /confirmation needed/);
+    assert.match(await raw.last().innerText(), /planned request/);
     await press('Cancel');
     assert.deepEqual(await keys(at), before);
     assert.deepEqual(await calls(), []);
@@ -206,6 +417,10 @@ async function waitForServer() {
     await radio(0).check();
     assert.equal(await dialog.locator('#boot-hold input').isChecked(), true);
     await press('Continue');
+    await dialog.getByText('with hold set. It stays there until you boot an installed OS.').waitFor();
+    assert.doesNotMatch(await dialog.innerText(), /nothing was written|writes hold/);
+    assert.equal(await dialog.locator('.note').count(), 0, 'a boot without a risk has no warning');
+    await shot('machine-confirm-boot');
     await calls();
     await press('Hold and reboot into the memory OS');
     await running.getByText('Disk 0').waitFor({ timeout: SLOW });
@@ -389,6 +604,29 @@ async function waitForServer() {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
     await shot('machine-details-phone');
     console.log('ok: a single OS disk');
+
+    // A risk that only the words of the utility have is in the open part of the dialog too.
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await open(DB1, 'db-01');
+    await verified(1);
+    await pick('Install', 1, 'web');
+    await dialog.locator('.note.is-bad').getByText('Disk 1 drops TRANSITION.', { exact: true }).waitFor();
+    assert.equal(await dialog.locator('pre').first().isVisible(), false);
+    await shot('machine-confirm-risk');
+    await press('Cancel');
+    const stops = 'the memory OS is installing and this request stops that install';
+    await page.route('**/api/machines/' + DB1 + '/boot', async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      await route.fulfill({ response, json: { ...body, error: body.error + '; ' + stops, output: body.output + '\nsomething new' } });
+    });
+    await pick('Boot', 1);
+    assert.deepEqual(await dialog.locator('.note.is-bad p').allInnerTexts(), ['The memory OS is installing and this request stops that install.', 'Something new.']);
+    await press('Cancel');
+    await page.unroute('**/api/machines/' + DB1 + '/boot');
+    console.log('ok: every risk is visible');
+
+    await slowAnswers(browser, id);
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);
     await page.screenshot({ path: '/shots/machine-failure.png', fullPage: true }).catch(() => {});
