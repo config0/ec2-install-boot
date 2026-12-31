@@ -441,6 +441,25 @@ async function waitForServer() {
     console.log('ok: what runs, what needs attention and why');
   }
 
+  async function fleetExpiry() {
+    const tab = await browser.newPage();
+    watch(tab, 'fleet expiry');
+    const now = Date.now();
+    const m = await instanceApi(WEB1);
+    await tab.clock.install({ time: new Date(now - 60000) });
+    await tab.clock.pauseAt(new Date(now));
+    await tab.route('**/api/instances', route => route.fulfill({ json: [
+      { ...m, SSM: 'Online', SSM_LAST_PING: new Date(now - 599000).toISOString() },
+    ] }));
+    await tab.goto(BASE + '#/machines?q=online');
+    await tab.locator('#rows .online').waitFor();
+    await tab.clock.fastForward(2000);
+    same(await tab.locator('#rows .name').count(), 0, 'online search drops an expired ping');
+    await tab.fill('#q', '');
+    await tab.locator('#rows').getByText('SSM stale').waitFor();
+    await tab.close();
+  }
+
   async function followInstall() {
     const tab = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     watch(tab, 'install');
@@ -520,6 +539,7 @@ async function waitForServer() {
   }
 
   try {
+    await fleetExpiry();
     await reportEvidence();
     await followInstall();
     await open('#/definitions/web', 'web');

@@ -232,19 +232,19 @@ async function waitForServer() {
     const ours = { DISK: 'disk1', INSTALLED_ID: request.installation_id, RUNNING_ID: request.installation_id };
     const other = '22222222-2222-4333-8444-555555555555';
     const answers = { DISK: 'disk1', RUNNING_ID: other, INSTALLED_ID: request.installation_id, VERIFICATION: 'mismatch', REASON: 'the running OS has another installation' };
-    for (const [answer, title, reason, os] of [
+    for (const [answer, title, os] of [
       // The record of disk 1 is Rocky. The OS that answers is another one, or says nothing about itself.
-      [{ ...answers, RUNNING_STAGE2: UBUNTU26 + '-stage2' }, 'Mismatch', '', 'Ubuntu 26.04'],
-      [answers, 'Mismatch', '', 'Unknown OS'],
-      [{ ...ours, VERIFICATION: 'verified', DISK: 'disk2' }, 'Unverified', /about another disk or installation/, 'Rocky Linux 9'],
-      [{ ...ours, VERIFICATION: 'verified', INSTALLED_ID: other, RUNNING_ID: other }, 'Unverified', /about another disk or installation/, 'Rocky Linux 9'],
-      [{ ...answers, DISK: 'disk2' }, 'Unverified', /about another disk or installation/, 'Rocky Linux 9'],
-      [{ VERIFICATION: 'unverified', REASON: 'SSM did not answer in 30 seconds' }, 'Unverified', 'SSM did not answer in 30 seconds.', 'Rocky Linux 9'],
+      [{ ...answers, RUNNING_STAGE2: UBUNTU26 + '-stage2' }, 'Mismatch', 'Ubuntu 26.04'],
+      [answers, 'Mismatch', 'Unknown OS'],
+      [{ ...ours, VERIFICATION: 'verified', DISK: 'disk2' }, 'Unverified', 'Rocky Linux 9'],
+      [{ ...ours, VERIFICATION: 'verified', INSTALLED_ID: other, RUNNING_ID: other }, 'Unverified', 'Rocky Linux 9'],
+      [{ ...answers, DISK: 'disk2' }, 'Unverified', 'Rocky Linux 9'],
+      [{ VERIFICATION: 'unverified', REASON: at + 'disk1/installed.json does not exist. The disk was installed without an identity' }, 'Unverified', 'Rocky Linux 9'],
     ]) {
       await page.route(verifyPath, route => route.fulfill({ json: answer }), { times: 1 });
       await open(id, 'two-disks');
       await installation.getByText(title, { exact: true }).waitFor();
-      if (reason) await installation.getByText(reason).waitFor();
+      assert.doesNotMatch(await installation.innerText(), /instances\//i);
       assert.equal(await page.getByText('Verified', { exact: true }).count(), 0);
       const mismatch = title === 'Mismatch';
       assert.equal((await running.locator('strong').innerText()).trim(), os);
@@ -252,7 +252,14 @@ async function waitForServer() {
       assert.equal(await current(), mismatch ? '' : 'disk-1 Running now', 'no arrow on a disk that does not match');
       assert.equal(await attention.count(), mismatch ? 1 : 0);
       if (mismatch) await attention.getByText('Needs attention', { exact: true }).waitFor();
-      if (os === 'Ubuntu 26.04') await shot('machine-mismatch');
+      if (os === 'Ubuntu 26.04') {
+        await shot('machine-mismatch');
+        for (const action of ['Boot', 'Install']) {
+          await start(action);
+          assert.match(await dialog.innerText(), /Rocky Linux 9 · Mismatch/);
+          await press('Cancel');
+        }
+      }
     }
     let asked = 0;
     page.on('request', r => { if (r.url().endsWith('/verify')) asked++; });
@@ -282,6 +289,14 @@ async function waitForServer() {
     await press('Close');
     await attention.getByText('The last request was not confirmed. It may still run at the next boot.').waitFor();
     assert.equal(await page.locator('#machine').getByText(refused).count(), 0, 'only the dialog has the raw error');
+    // A lost response can be followed by a successful install on the requested disk.
+    now = { ...settled, ACTIVE: 'disk2', CURRENT_BOOT: 'disk2', REQUESTED_BOOT: 'disk2', DISK2_INSTALLED_ID: other };
+    await page.route(verifyPath, route => route.fulfill({ json: {
+      DISK: 'disk2', INSTALLED_ID: other, RUNNING_ID: other, VERIFICATION: 'verified',
+    } }), { times: 1 });
+    await installation.getByText('Verified', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(await attention.count(), 0, 'verification of the new install resolves the lost response');
+    now = waiting;
     await open(id, 'two-disks');
     await progress.getByText('has not reported since').waitFor();
     assert.match(await running.innerText(), /Unknown/);

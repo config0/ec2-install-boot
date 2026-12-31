@@ -412,7 +412,7 @@ function actionFailure(e) {
 }
 
 // Nothing is selected when the dialog opens, also when only one disk is possible.
-async function askTarget(m, action, definitions) {
+async function askTarget(m, action, definitions, verification) {
   const choices = m[action === 'install' ? 'INSTALL_CHOICES' : 'BOOT_CHOICES'];
   const disks = choices.map(c => h('input', { type: 'radio', name: 'disk', value: c.disk, disabled: !!c.refusal }));
   const picked = () => disks.find(d => d.checked)?.value;
@@ -425,7 +425,8 @@ async function askTarget(m, action, definitions) {
     h('fieldset', { class: 'radio', onchange: () => { if (hold) hold.hidden = picked() !== '0'; } },
       h('legend', {}, action === 'install' ? 'Erase and install' : 'Boot'),
       choices.map((c, i) => h('label', {}, disks[i],
-        h('span', {}, diskLabel(c.disk), ' · ', diskOS(m, c.disk), m.ACTIVE === 'disk' + c.disk && ' · Active',
+        h('span', {}, diskLabel(c.disk), ' · ', diskOS(m, c.disk),
+          m.ACTIVE === 'disk' + c.disk && (verification?.VERIFICATION === 'mismatch' ? ' · Mismatch' : ' · Running'),
           (c.refusal || c.warning) && h('span', { class: 'sub' }, c.refusal || c.warning))))),
     hold, os && h('label', { class: 'field' }, 'Operating system', os)];
   const go = await ask({ title: (action === 'install' ? 'Install on ' : 'Boot ') + label(m), parts,
@@ -476,7 +477,7 @@ function startAction(page, action) {
     const path = 'machines/' + m.INSTANCE_ID + '/' + action;
     const definitions = action === 'install' ? await readDefinitions() : [];
     if (mine !== generation) return;
-    const target = await askTarget(m, action, definitions);
+    const target = await askTarget(page.machine, action, definitions, verificationOf(page));
     if (!target || !canSubmit()) return;
     // The first request writes nothing. Go always answers it with the preview and its confirmation.
     const preview = await api('POST', path, target).catch(e => e);
@@ -499,7 +500,8 @@ function startAction(page, action) {
       }
       // The request can be in S3 already, so the page keeps the answer next to what S3 says.
       const failure = e instanceof ApiError ? e : new Error('The answer was lost. The request may be in S3. ' + e.message);
-      page.problem = e.status < 500 ? null : failure;
+      const disk = 'disk' + target.disk;
+      page.problem = e.status < 500 ? null : { disk, action, reported: m.STATUS_SINCE, installed: m[disk.toUpperCase() + '_INSTALLED_ID'] };
       await Promise.all([readMachine(page), ask({ title, parts: actionFailure(failure) })]);
       return;
     }
@@ -526,6 +528,7 @@ const counts = {};
 const countSeq = {};
 let currentPage = '';
 let listOpen = false;
+let fleetExpiry;
 let fleet;
 let firstFleetRead;
 
@@ -835,14 +838,15 @@ async function machinesPage(params, reuse) {
   };
   const defs = [...new Set(rows.flatMap(m => definitionsOf(m)))].sort();
   // The state of a machine is worked out once. The search and the list both use it.
-  const sorted = [...rows].sort((a, b) => label(a).localeCompare(label(b)) || a.INSTANCE_ID.localeCompare(b.INSTANCE_ID)).map(m => {
+  const entry = m => {
     const f = fleetFacts(m);
     f.text = [label(m), ...Object.values(machinePaths(m)).flat(), rolePrefix(m), m.ROLE_ID,
       ...definitionsOf(m).map(definitionPrefix), f.state.label, f.label, f.attention ? 'Needs attention' : '', ...f.pending,
       m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
       m.DISK1, m.DISK2, m.NEXTBOOT, ...errorsOf(m), ...warningsOf(m)].join(' ').toLowerCase();
     return f;
-  });
+  };
+  const sorted = [...rows].sort((a, b) => label(a).localeCompare(label(b)) || a.INSTANCE_ID.localeCompare(b.INSTANCE_ID)).map(entry);
   const tools = h('div', { class: 'tools' });
   const count = h('span', { class: 'end', id: 'count', role: 'status' });
   const tbody = h('tbody', { id: 'rows' });
@@ -914,7 +918,20 @@ async function machinesPage(params, reuse) {
   const node = h('div', { class: 'machines' },
     h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines'), layouts),
     admin, tools, results);
-  return { title, crumbs, node, after: () => draw() };
+  // A cached list can outlive the ten minute SSM window. Only a new read can restore Online.
+  const expire = () => {
+    const now = Date.now();
+    let next = Infinity;
+    for (const [i, { m }] of sorted.entries()) {
+      if (m.SSM !== 'Online') continue;
+      const until = Date.parse(m.SSM_LAST_PING) + 600000;
+      if (until >= now) next = Math.min(next, until);
+      else sorted[i] = entry({ ...m, SSM: Number.isFinite(until) ? 'Stale' : 'Unknown' });
+    }
+    if (next < Infinity) fleetExpiry = setTimeout(expire, next - now + 1);
+    draw();
+  };
+  return { title, crumbs, node, after: expire };
 }
 
 /* ---------- Machine ---------- */
@@ -982,12 +999,12 @@ async function verifyMachine(page) {
     Object.assign(mine, await api('POST', 'machines/' + page.machine.INSTANCE_ID + '/verify', {}));
   } catch (e) {
     if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
-    Object.assign(mine, { VERIFICATION: 'unverified', REASON: e.message });
+    mine.VERIFICATION = 'unverified';
   }
   // The machine can boot another disk before Go asks it. That answer says nothing about the disk on the page.
   if (mine.VERIFICATION !== 'unverified' && (mine.DISK !== disk || !id || mine.INSTALLED_ID !== id
     || (mine.VERIFICATION === 'verified' && mine.RUNNING_ID !== id))) {
-    Object.assign(mine, { VERIFICATION: 'unverified', REASON: 'the answer is about another disk or installation than this page shows' });
+    mine.VERIFICATION = 'unverified';
   }
   if (page.verification === mine && page.node.isConnected) paintMachine(page, page.machine);
 }
@@ -1061,7 +1078,7 @@ function installationFact(m, v) {
   if (OS[m.ACTIVE] && !v?.VERIFICATION) return h('span', { class: 'pill soft' }, icon('clock'), 'Checking');
   const [text, cls, glyph] = { verified: ['Verified', 'online', 'check'], mismatch: ['Mismatch', 'needs', 'error'] }[v?.VERIFICATION]
     || ['Unverified', 'parked', 'warn'];
-  return [h('span', { class: 'pill ' + cls }, icon(glyph), text), text === 'Unverified' && reason(v?.REASON)];
+  return h('span', { class: 'pill ' + cls }, icon(glyph), text);
 }
 
 function pendingInstall(m, n) {
@@ -1130,6 +1147,11 @@ function paintMachine(page, m) {
   const focused = $(':focus', page.node)?.id;
   page.machine = m;
   const v = verificationOf(page);
+  // A lost reply is no longer relevant once the requested disk has completed a new boot.
+  const lost = page.problem;
+  if (lost && !stale && !m.PROGRESS && !installsOf(m).length && m.ACTIVE === lost.disk &&
+      (lost.action === 'install' ? v?.VERIFICATION === 'verified' && v.INSTALLED_ID !== lost.installed
+        : m.STATUS_SINCE && m.STATUS_SINCE !== lost.reported)) page.problem = null;
   const button = (action, text, cls = '') => actionButton({ id: 'machine-' + action, class: 'btn ' + cls, disabled: m.PROGRESS === 'pending',
     onclick: () => startAction(page, action) }, text);
   // The dialogs say why an action is refused.
@@ -1554,6 +1576,7 @@ const ROUTES = {
 let generation = 0;
 
 async function route(event) {
+  clearTimeout(fleetExpiry);
   // Back cancels any dialog belonging to the previous page.
   if ($('#dlg').open) $('#dlg').close('cancel');
   stopFollowing();
