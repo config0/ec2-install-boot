@@ -16,15 +16,24 @@ Teams
     └── ClickHouse
         └── Keeper                  Show only Keeper machines on the right
 
-keeper-01                       [ Install ]  [ Boot ]
-Disk 0   Memory OS
-Disk 1   Rocky Linux 10   Blue    Active
-Disk 2   Ubuntu 24.04     Green   Installed
+keeper-01      i-example
+Running        Rocky Linux 10   Disk 1 · Blue
+Next boot      Disk 2 · Green                    Only when it differs or a request is pending
+Installation   Verified
+
+          [ Install ]   [ Boot ]
+
+v Details                                        Closed until the operator opens it
+    Disk 0   Memory OS                           Purple
+  > Disk 1   Rocky Linux 10                      Blue. The arrow marks the disk that runs
+    Disk 2   Ubuntu 24.04                        Green
 ```
 
 The disk display is read only. Show the installed OS separately from a pending request.
 A definition edit cannot change what the UI says is installed. An unknown installation
-stays unknown. Color reinforces the disk number and active label. A single OS disk is blue.
+stays unknown. A mismatched installation is never shown as the running OS. The color belongs to the
+disk number and never means that a disk runs. A single OS disk is blue. Stage reports, logs, settings
+and S3 files are not on the machine page. The CLI and the S3 map have them.
 
 Remove Advice, Check, Watch, Repair, Resume, Setup, Deploy, Boot now, Reboot, Change
 definition and Change disk settings from the machine controls. There is no separate

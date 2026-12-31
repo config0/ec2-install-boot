@@ -47,7 +47,17 @@ async function waitForServer() {
 
   const dialog = page.locator('#dlg');
   const disk = n => page.locator('#disk-' + n);
-  const button = name => page.locator('#machine .head').getByRole('button', { name, exact: true });
+  const running = page.locator('#s-running');
+  const next = page.locator('#s-next');
+  const progress = page.locator('#s-progress');
+  const installation = page.locator('#s-installation');
+  const attention = page.locator('#s-attention');
+  const showDetails = async () => {
+    if (!await page.locator('#s-details').evaluate(d => d.open)) await page.locator('#s-details > summary').click();
+  };
+  // The one arrow in Details, with its label for a screen reader.
+  const current = () => page.locator('#s-disks li:has(.current > *)').evaluateAll(all => all.map(li => li.id + ' ' + li.querySelector('.current').textContent).join());
+  const button = name => page.locator('#machine .actions').getByRole('button', { name, exact: true });
   const radio = n => dialog.locator(`input[name=disk][value="${n}"]`);
   const press = name => dialog.getByRole('button', { name, exact: true }).click();
   const open = async (id, name) => {
@@ -67,8 +77,9 @@ async function waitForServer() {
     await dialog.locator('pre').first().waitFor();
   };
   const verified = async n => {
-    await page.locator('.note.is-ok', { hasText: 'Verified. The running OS is the installation on disk ' + n }).waitFor({ timeout: SLOW });
-    assert.equal(await disk(n).locator('.state').innerText(), 'Active');
+    await page.locator(`.summary:has(#s-running .disk${n}) #s-installation`).getByText('Verified', { exact: true }).waitFor({ timeout: SLOW });
+    assert.equal(await current(), `disk-${n} Running now`);
+    assert.deepEqual([await next.count(), await progress.count(), await attention.count()], [0, 0, 0], 'a settled machine shows only what runs');
   };
   const shot = name => page.screenshot({ path: `/shots/${name}.png`, fullPage: true, style: '.toasts { visibility: hidden }' });
 
@@ -80,9 +91,15 @@ async function waitForServer() {
     // The page offers two actions. The disks can only be read.
     assert.deepEqual(await page.locator('#machine button').allInnerTexts(), ['Install', 'Boot']);
     assert.equal(await page.locator('#machine :is(input, select, form)').count(), 0);
-    assert.deepEqual(await page.locator('#s-disks .state').allInnerTexts(), ['Active', 'Empty', 'Empty']);
-    assert.match(await disk(1).innerText(), /Blue/);
-    assert.match(await disk(2).innerText(), /Green/);
+    assert.match(await running.innerText(), /Memory OS\s+Disk 0/);
+    assert.equal(await page.locator('#machine details').count(), 1);
+    assert.equal(await page.locator('#s-disks').isVisible(), false, 'Details starts closed');
+    await showDetails();
+    assert.equal(await current(), 'disk-0 Running now');
+    assert.deepEqual(await page.locator('#s-disks .os').allInnerTexts(), ['Memory OS', 'Nothing installed', 'Nothing installed']);
+    assert.equal(await page.locator('#machine').getByText(/^(Active|Installed)$/).count(), 0);
+    const colors = await page.locator('#s-disks .which').evaluateAll(all => all.map(e => getComputedStyle(e).color));
+    assert.deepEqual(colors, ['rgb(223, 199, 255)', 'rgb(167, 212, 255)', 'rgb(133, 244, 188)'], 'purple, blue and green');
     await button('Boot').click();
     assert.deepEqual([await radio(0).isEnabled(), await radio(1).isEnabled(), await radio(2).isEnabled()], [true, false, false]);
     await dialog.getByText('no installed OS is known on disk 1').waitFor();
@@ -105,7 +122,7 @@ async function waitForServer() {
     await dialog.getByText('Erase disk 1 on two-disks?').waitFor();
     const text = await dialog.innerText();
     for (const part of [id, 'Nothing installed → Rocky Linux 9', 'All data on disk 1 will be permanently erased.',
-      'After installation the machine will boot disk 1.', 'You cannot cancel after confirmation.', ROCKY9 + '-stage2']) {
+      'After installation the machine will boot disk 1.', 'You cannot cancel after confirmation.', 'Definition web', 'ec2-boot-image-rocky:9-stage2']) {
       assert.ok(text.includes(part), `the confirmation has no ${part}: ${text}`);
     }
     await shot('machine-confirm');
@@ -116,19 +133,27 @@ async function waitForServer() {
     // One confirmation writes the request and reboots. The page can close, and it still knows the request.
     await pick('Install', 1, 'web');
     await press('Erase disk 1, install Rocky Linux 9 and reboot');
-    await page.locator('#s-progress', { hasText: 'In progress, to boot disk 1' }).waitFor();
+    await progress.getByText('In progress').waitFor();
+    assert.match(await next.innerText(), /Disk 1 · Blue/, 'S3 requests disk 0 first, and the goal is disk 1');
+    await page.locator('#s-install-1', { hasText: 'Erase disk 1, install Rocky Linux 9' }).waitFor();
     assert.deepEqual(await calls(), [
       `s3:PutObject ${at}disk1/definition.env`, `s3:PutObject ${at}boot/disk0`, `s3:PutObject ${at}disk1/nextboot`,
       `s3:PutObject ${at}disk1/install`, `ec2:RebootInstances ${id}`]);
     const request = JSON.parse(await file(at + 'disk1/install'));
     assert.equal(request.stage2_image, ROCKY9 + '-stage2');
     await open(id, 'two-disks');
-    await page.locator('#s-progress').waitFor();
+    await progress.waitFor();
     assert.deepEqual([await button('Install').isDisabled(), await button('Boot').isDisabled()], [true, true]);
+    await showDetails();
     await disk(1).getByText('Install requested').waitFor();
     await verified(1);
     assert.deepEqual(JSON.parse(await file(at + 'disk1/installed.json')), request);
     await disk(1).getByText(request.installation_id).waitFor();
+    // The short name keeps the whole tag, and the title has the reference that is installed.
+    const image = disk(1).locator('.mono[title]');
+    assert.equal(await image.innerText(), 'ec2-boot-image-rocky:9-stage2');
+    assert.ok((await image.getAttribute('title')).startsWith(ROCKY9 + '-stage2@sha256:'));
+    assert.equal(await disk(1).getByRole('link', { name: 'web', exact: true }).getAttribute('href'), '#/definitions/web');
     assert.equal((await keys(at)).some(k => /install$|nextboot$/.test(k)), false);
     await shot('machine-verified');
     console.log('ok: install, follow and verify');
@@ -138,7 +163,7 @@ async function waitForServer() {
       headers: { 'If-Match': (await (await fetch(BASE + 'api/definitions/web')).json()).ETAG } });
     assert.ok((await put({ STAGE1_IMAGE: UBUNTU26 + '-stage1', STAGE2_IMAGE: UBUNTU26 + '-stage2' })).ok());
     await open(id, 'two-disks');
-    await disk(1).getByText('Rocky Linux 9').waitFor();
+    await running.getByText('Rocky Linux 9').waitFor();
     assert.ok((await put({ STAGE1_IMAGE: ROCKY9 + '-stage1', STAGE2_IMAGE: ROCKY9 + '-stage2' })).ok());
 
     // The dialog is open while another operator edits the definition. The confirmation shows what Go would install now.
@@ -168,8 +193,11 @@ async function waitForServer() {
     await press('Erase disk 2, install Ubuntu 26.04 and reboot');
     await verified(2);
     assert.deepEqual(JSON.parse(await file(at + 'disk1/installed.json')), request);
-    assert.equal(await disk(1).locator('.state').innerText(), 'Installed');
+    await running.getByText('Ubuntu 26.04').waitFor();
+    await showDetails();
+    await disk(1).getByText('Rocky Linux 9').waitFor();
     await disk(2).getByText('Ubuntu 26.04').waitFor();
+    await shot('machine-details');
     console.log('ok: the other disk');
 
     // Boot 0 is hold. It installs nothing, and an OS boot removes it.
@@ -180,9 +208,11 @@ async function waitForServer() {
     await press('Continue');
     await calls();
     await press('Hold and reboot into the memory OS');
-    await disk(0).locator('.state', { hasText: 'Active' }).waitFor({ timeout: SLOW });
+    await running.getByText('Disk 0').waitFor({ timeout: SLOW });
+    assert.match(await running.innerText(), /Memory OS\s+Disk 0\s+Hold/);
     assert.deepEqual(await calls(), [`s3:PutObject ${at}hold`, `ec2:RebootInstances ${id}`]);
-    assert.equal(await page.locator('.note', { hasText: 'Verified' }).count(), 0);
+    assert.equal(await installation.count(), 0);
+    await shot('machine-hold');
     await start('Install');
     assert.deepEqual([await radio(1).isEnabled(), await radio(2).isEnabled()], [true, true]);
     await press('Cancel');
@@ -190,7 +220,8 @@ async function waitForServer() {
     await press('Reboot into disk 1');
     await verified(1);
     assert.equal((await keys(at)).includes(at + 'hold'), false);
-    await page.locator('.note.is-ok').getByText(request.installation_id).waitFor();
+    await showDetails();
+    await disk(1).getByText(request.installation_id).waitFor();
     console.log('ok: boot the memory OS and back');
 
     // What the page does with answers that the fake cannot give.
@@ -200,19 +231,35 @@ async function waitForServer() {
     const settled = await instance(id);
     const ours = { DISK: 'disk1', INSTALLED_ID: request.installation_id, RUNNING_ID: request.installation_id };
     const other = '22222222-2222-4333-8444-555555555555';
-    for (const [answer, kind, title] of [
-      [{ ...ours, VERIFICATION: 'mismatch', REASON: 'the running OS has another installation' }, 'bad', 'Mismatch.'],
-      [{ ...ours, VERIFICATION: 'verified', DISK: 'disk2' }, 'warn', 'Unverified.'],
-      [{ ...ours, VERIFICATION: 'verified', INSTALLED_ID: other, RUNNING_ID: other }, 'warn', 'Unverified.'],
-      [{ ...ours, VERIFICATION: 'mismatch', REASON: 'not this disk', DISK: 'disk2' }, 'warn', 'Unverified.'],
-      [{ VERIFICATION: 'unverified', REASON: 'SSM did not answer in 30 seconds' }, 'warn', 'Unverified.'],
+    const answers = { DISK: 'disk1', RUNNING_ID: other, INSTALLED_ID: request.installation_id, VERIFICATION: 'mismatch', REASON: 'the running OS has another installation' };
+    for (const [answer, title, os] of [
+      // The record of disk 1 is Rocky. The OS that answers is another one, or says nothing about itself.
+      [{ ...answers, RUNNING_STAGE2: UBUNTU26 + '-stage2' }, 'Mismatch', 'Ubuntu 26.04'],
+      [answers, 'Mismatch', 'Unknown OS'],
+      [{ ...ours, VERIFICATION: 'verified', DISK: 'disk2' }, 'Unverified', 'Rocky Linux 9'],
+      [{ ...ours, VERIFICATION: 'verified', INSTALLED_ID: other, RUNNING_ID: other }, 'Unverified', 'Rocky Linux 9'],
+      [{ ...answers, DISK: 'disk2' }, 'Unverified', 'Rocky Linux 9'],
+      [{ VERIFICATION: 'unverified', REASON: at + 'disk1/installed.json does not exist. The disk was installed without an identity' }, 'Unverified', 'Rocky Linux 9'],
     ]) {
       await page.route(verifyPath, route => route.fulfill({ json: answer }), { times: 1 });
       await open(id, 'two-disks');
-      const reason = title === 'Unverified.' && answer.VERIFICATION !== 'unverified' ? /about another disk or installation/ : answer.REASON;
-      await page.locator('.note.is-' + kind, { hasText: title }).getByText(reason).waitFor();
+      await installation.getByText(title, { exact: true }).waitFor();
+      assert.doesNotMatch(await installation.innerText(), /instances\//i);
       assert.equal(await page.getByText('Verified', { exact: true }).count(), 0);
-      assert.equal(await page.locator('.note.is-ok').count(), 0);
+      const mismatch = title === 'Mismatch';
+      assert.equal((await running.locator('strong').innerText()).trim(), os);
+      assert.equal(await running.locator('.disk1').count(), mismatch ? 0 : 1);
+      assert.equal(await current(), mismatch ? '' : 'disk-1 Running now', 'no arrow on a disk that does not match');
+      assert.equal(await attention.count(), mismatch ? 1 : 0);
+      if (mismatch) await attention.getByText('Needs attention', { exact: true }).waitFor();
+      if (os === 'Ubuntu 26.04') {
+        await shot('machine-mismatch');
+        for (const action of ['Boot', 'Install']) {
+          await start(action);
+          assert.match(await dialog.innerText(), /Rocky Linux 9 · Mismatch/);
+          await press('Cancel');
+        }
+      }
     }
     let asked = 0;
     page.on('request', r => { if (r.url().endsWith('/verify')) asked++; });
@@ -240,31 +287,61 @@ async function waitForServer() {
     await press('Erase disk 2, install Rocky Linux 9 and reboot');
     await dialog.getByText(refused).waitFor();
     await press('Close');
-    await page.locator('#machine .note.is-bad', { hasText: refused }).waitFor();
+    await attention.getByText('The last request was not confirmed. It may still run at the next boot.').waitFor();
+    assert.equal(await page.locator('#machine').getByText(refused).count(), 0, 'only the dialog has the raw error');
+    // A lost response can be followed by a successful install on the requested disk.
+    now = { ...settled, ACTIVE: 'disk2', CURRENT_BOOT: 'disk2', REQUESTED_BOOT: 'disk2', DISK2_INSTALLED_ID: other };
+    await page.route(verifyPath, route => route.fulfill({ json: {
+      DISK: 'disk2', INSTALLED_ID: other, RUNNING_ID: other, VERIFICATION: 'verified',
+    } }), { times: 1 });
+    await installation.getByText('Verified', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(await attention.count(), 0, 'verification of the new install resolves the lost response');
+    now = waiting;
     await open(id, 'two-disks');
-    await page.locator('#s-progress', { hasText: 'has not reported since' }).waitFor();
+    await progress.getByText('has not reported since').waitFor();
+    assert.match(await running.innerText(), /Unknown/);
+    assert.match(await next.innerText(), /Disk 2 · Green/);
     assert.equal(await button('Install').isDisabled(), true);
     // The page follows without a click. After a timeout another action is possible.
     now = { ...waiting, PROGRESS: 'timeout', PROGRESS_REASON: 'no report in 10 minutes. The install is still in S3 and may wipe its disk at the next boot' };
-    await page.locator('#s-progress .is-warn', { hasText: 'may wipe its disk' }).waitFor({ timeout: 8000 });
+    await page.locator('#s-attention.is-warn', { hasText: 'The pending install may still erase its disk at the next boot.' }).waitFor({ timeout: 8000 });
+    await page.locator('#s-install-2', { hasText: 'Erase disk 2' }).waitFor();
     assert.equal(await button('Boot').isEnabled(), true);
     now = { ...waiting, PROGRESS: 'failed', PROGRESS_REASON: 'the memory OS stayed' };
     await open(id, 'two-disks');
-    await page.locator('#s-progress .is-bad', { hasText: 'The request to boot disk 2 failed' }).waitFor();
+    await page.locator('#s-attention.is-bad', { hasText: 'The pending install may still erase its disk at the next boot.' }).waitFor();
+    await shot('machine-failed');
     // Between two boot files S3 names no disk. The page says so, and a failure there leaves the actions on.
     now = { ...settled, ACTIVE: 'unknown', PROGRESS: 'pending', PROGRESS_GOAL: 'unknown', PROGRESS_REASON: 'the memory OS works, and S3 names no disk to boot' };
     await open(id, 'two-disks');
-    await page.locator('#s-progress .is-info', { hasText: 'The boot destination is unknown' }).waitFor();
+    await next.getByText('Unknown', { exact: true }).waitFor();
     assert.equal(await button('Boot').isDisabled(), true);
     now = { ...now, PROGRESS: 'failed', PROGRESS_REASON: 'the memory OS stayed' };
-    await page.locator('#s-progress .is-bad', { hasText: 'The last request failed' }).waitFor({ timeout: 8000 });
+    await page.locator('#s-attention.is-bad').waitFor({ timeout: 8000 });
+    assert.equal((await attention.innerText()).trim(), 'Needs attention', 'no erase warning without a pending install');
     assert.equal(await button('Boot').isEnabled(), true);
+    // A machine without progress can still have a wipe in S3. Hold blocks it and is the next boot.
+    const quiet = { ...settled, PROGRESS: '', PROGRESS_GOAL: '', ACTIVE: 'unknown', REQUESTED_BOOT: 'disk0', DISK2_INSTALL: true, NEXTBOOT: 'disk2' };
+    for (const [patch, runs, goal, blocked] of [
+      [{ EC2_STATE: 'stopped', ACTIVE_UNKNOWN: 'EC2 says the machine is stopped' }, /Not running\s+EC2 says the machine is stopped\./, /Disk 2 · Green/, false],
+      [{ EC2_STATE: 'stopped', ACTIVE_UNKNOWN: 'EC2 says the machine is stopped', HOLD: true }, /Not running/, /Memory OS\s+Disk 0\s+Hold/, true],
+      [{ ACTIVE_UNKNOWN: 'SSM has not heard from the machine for 10 minutes', NEXTBOOT: '' }, /Unknown\s+SSM has not heard/, /Memory OS\s+Disk 0/, false],
+    ]) {
+      now = { ...quiet, ...patch };
+      await open(id, 'two-disks');
+      assert.match(await running.innerText(), runs);
+      assert.match(await next.innerText(), goal);
+      assert.equal((await page.locator('#s-install-2').innerText()).includes('Hold blocks it'), blocked);
+      assert.equal(await installation.count(), patch.EC2_STATE ? 0 : 1);
+      if (!patch.EC2_STATE) await installation.getByText('Unverified', { exact: true }).waitFor();
+      assert.equal(await current(), '');
+    }
     console.log('ok: a refused reboot, a failure and a timeout');
 
     // A failed read turns the actions off until a read succeeds, without a click.
     now = waiting;
     await open(id, 'two-disks');
-    await page.locator('#s-progress').waitFor();
+    await progress.waitFor();
     await page.unroute(readPath);
     await page.route(readPath, route => route.fulfill({ status: 502, json: { error: 'EC2 is down' } }), { times: 1 });
     await page.locator('.note', { hasText: 'This page is old' }).getByText('EC2 is down').waitFor({ timeout: 8000 });
@@ -285,6 +362,7 @@ async function waitForServer() {
     await pick('Install', 1, 'api');
     await dialog.getByText('Disk 1 is the running OS.', { exact: true }).waitFor();
     await dialog.getByText('Rocky Linux 9 → Ubuntu 26.04').waitFor();
+    assert.deepEqual(await dialog.locator('code[title]').allTextContents(), ['ec2-boot-image-rocky:9-stage2', 'ec2-boot-image-ubuntu:26.04-stage2']);
     await press('Cancel');
     assert.deepEqual(await calls(), []);
 
@@ -303,8 +381,13 @@ async function waitForServer() {
     await page.unroute('**/api/instances/' + WEB2);
     await open(WEB2, 'web-02');
     await page.setViewportSize({ width: 360, height: 800 });
+    await verified(1);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+    for (const name of ['Install', 'Boot']) assert.ok((await button(name).boundingBox()).height >= 44, name + ' is easy to tap');
     await shot('machine-phone');
+    await showDetails();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+    await shot('machine-details-phone');
     console.log('ok: a single OS disk');
   } catch (e) {
     problems.push(`the test stopped: ${e.stack}`);

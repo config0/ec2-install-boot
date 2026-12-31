@@ -32,7 +32,9 @@ const plural = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many);
 const link = (href, text, cls) => h('a', { href, class: cls }, text);
 const faint = text => h('span', { class: 'faint' }, text);
 const code = text => h('code', {}, text);
-const shortImage = image => (image || '').replace(/^docker\.io\//, '');
+// The final name with its whole tag. Only the registry and the parent path go, and the full reference stays in a title.
+const shortImage = image => (image || '').split('/').pop();
+const releaseName = image => shortImage(image.replace(/(:[^:@/]+)@[^@]+$/, '$1'));
 
 // Only the repository name and its tag can identify the OS. Ignore registry ports and digests.
 function imageOS(image) {
@@ -149,8 +151,9 @@ function ask({ title, parts = [], ok, danger, ready }) {
 }
 
 /* ---------- the states of a machine, from what the API says ---------- */
-const GROUPS = { up: 'Boot attempts', moving: 'Moving', parked: 'Waiting', needs: 'Need you', off: 'Off or unknown' };
 const OS = { disk1: 'OS 1', disk2: 'OS 2' };
+// The parts of a bar on the map and on a definition, in this order.
+const BAR_PARTS = { disk1: 'tried OS 1', disk2: 'tried OS 2', moving: 'moving', parked: 'waiting', needs: 'need you', off: 'off or unknown' };
 
 const errorsOf = m => [].concat(m.ERRORS || []).filter(Boolean);
 const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
@@ -164,7 +167,7 @@ const SETTING_KEYS = [...IMAGE_KEYS, 'TRANSITION', 'STAGE0_SCRIPTS', 'STAGE2_SCR
 const disk2PhysicallyAttached = m => !!m.DISK2_ATTACHED;
 // disk2Counts in the utility: attached volume or instances/<id>/disk2/definition.env in S3.
 const disk2SettingsActive = m => !!m.DISK2_SETTINGS_ACTIVE;
-const disk2OnPage = m => disk2SettingsActive(m) || m.DISK2_INSTALL || (m.DISK2 && m.DISK2 !== 'unknown');
+const disk2OnPage = m => disk2PhysicallyAttached(m) || disk2SettingsActive(m) || m.DISK2_INSTALL || (m.DISK2 && m.DISK2 !== 'unknown');
 const diskLabel = (n, word = 'Disk') => h('span', { class: 'disk' + n }, word + ' ' + n);
 const memoryBoot = '0 · Memory OS';
 function diskBootName(b) {
@@ -173,15 +176,10 @@ function diskBootName(b) {
   return b === 'disk0' ? h('span', { class: 'disk0' }, memoryBoot) : 'unknown';
 }
 
-function installedImageLabel(img) {
-  if (img === 'unknown') return faint('unknown');
-  if (!img) return faint('none');
-  return h('span', { class: 'mono', title: img }, shortImage(img));
-}
-
 // Stage 1 reports before it hands off. Stage 2 sends no boot report.
 const attemptedOS = m => m.STATUS === 'starts' && OS[m.CURRENT_BOOT];
 
+const installsOf = m => [1, 2].filter(n => m[`DISK${n}_INSTALL`]);
 const pendingRequest = m => !!(m.HOLD || m.DISK1_INSTALL || m.DISK2_INSTALL || m.SYNC === 'needs a reboot');
 
 function afterInstall(m) {
@@ -291,7 +289,7 @@ function issueLines(m) {
   const problems = errorsOf(m).map(p => h('div', { class: 'problem lines error' }, icon('error'), p));
   for (const w of warningsOf(m)) problems.push(h('div', { class: 'problem lines' }, icon('warn'), w));
   if (!problems.length && stateOf(m).group === 'needs' && m.STATUS === 'stays' && !m.HOLD) {
-    problems.push(h('div', { class: 'problem' }, icon('info'), 'Hold is not set. Open the machine to read the status log.'));
+    problems.push(h('div', { class: 'problem' }, icon('info'), 'Hold is not set. The status file says why the memory OS stayed.'));
   }
   return problems;
 }
@@ -325,6 +323,32 @@ function stateOf(m) {
   return { label, group, glyph, tone: group === 'up' ? m.CURRENT_BOOT : group };
 }
 
+const SSM_WORDS = { ConnectionLost: 'connection lost', Stale: 'stale', Unknown: 'unknown' };
+
+// What the list says about one machine. Go has judged the age of the ping, so only its word Online counts here.
+// The list says only that a machine needs attention. The S3 map says why.
+function fleetFacts(m) {
+  const state = stateOf(m);
+  const running = m.EC2_STATE === 'running';
+  const online = running && m.SSM === 'Online';
+  const installs = installsOf(m);
+  const work = m.HOLD || installs.length ? '' : state.group === 'moving' ? 'In progress'
+    : m.SYNC === 'needs a reboot' ? 'Boot ' + (OS[m.REQUESTED_BOOT] ? 'disk ' + m.REQUESTED_BOOT.slice(-1) : 'memory OS') : '';
+  return {
+    m, state,
+    label: online ? 'Online' : running ? 'SSM ' + (SSM_WORDS[m.SSM] || m.SSM || 'unknown') : state.label,
+    glyph: online ? 'check' : running ? 'unknown' : 'stop',
+    tone: online ? 'online' : running ? 'parked' : 'off',
+    attention: state.group === 'needs' || errorsOf(m).length > 0 || warningsOf(m).length > 0,
+    pending: [m.HOLD && 'Hold', ...installs.map(n => 'Install disk ' + n), m.PREPARING && 'Preparing', work].filter(Boolean),
+  };
+}
+
+const fleetStatus = f => [
+  h('span', { class: 'pill ' + f.tone }, icon(f.glyph), f.label),
+  f.m.SSM_LAST_PING && h('span', { class: 'sub ping' }, 'SSM ', age(f.m.SSM_LAST_PING)),
+  f.attention && h('span', { class: 'pill needs' }, icon('warn'), 'Needs attention')];
+
 function pill(m) {
   const s = stateOf(m);
   return h('span', { class: 'pill ' + s.tone + ' phase-' + s.glyph,
@@ -343,22 +367,19 @@ function filePills(m) {
 
 // Count the Stage 1 attempts matching the request, split by disk.
 function stateCounts(rows) {
-  const count = { '': rows.length, disk1: 0, disk2: 0 };
+  const count = {};
   for (const m of rows) {
     const { tone } = stateOf(m);
     count[tone] = (count[tone] || 0) + 1;
   }
-  count.up = count.disk1 + count.disk2;
   return count;
 }
 
-function bar(count, disksOnly = false) {
-  const kinds = disksOnly ? Object.keys(OS) : Object.keys(GROUPS).flatMap(g => g === 'up' ? Object.keys(OS) : g);
-  const parts = kinds.filter(g => count[g]);
-  const describe = g => count[g] + ' ' + (OS[g] ? 'tried ' + OS[g] : GROUPS[g].toLowerCase());
+function bar(count) {
+  const parts = Object.keys(BAR_PARTS).filter(g => count[g]);
+  const describe = g => count[g] + ' ' + BAR_PARTS[g];
   const summary = parts.map(describe).join(', ') || 'No machines';
-  return h('span', disksOnly ? { class: 'dot up', title: summary, 'aria-hidden': 'true' }
-    : { class: 'bar', role: 'img', 'aria-label': summary },
+  return h('span', { class: 'bar', role: 'img', 'aria-label': summary },
     parts.map(g => h('span', { class: g, style: 'flex:' + count[g], title: describe(g) })));
 }
 
@@ -391,7 +412,7 @@ function actionFailure(e) {
 }
 
 // Nothing is selected when the dialog opens, also when only one disk is possible.
-async function askTarget(m, action, definitions) {
+async function askTarget(m, action, definitions, verification) {
   const choices = m[action === 'install' ? 'INSTALL_CHOICES' : 'BOOT_CHOICES'];
   const disks = choices.map(c => h('input', { type: 'radio', name: 'disk', value: c.disk, disabled: !!c.refusal }));
   const picked = () => disks.find(d => d.checked)?.value;
@@ -404,7 +425,8 @@ async function askTarget(m, action, definitions) {
     h('fieldset', { class: 'radio', onchange: () => { if (hold) hold.hidden = picked() !== '0'; } },
       h('legend', {}, action === 'install' ? 'Erase and install' : 'Boot'),
       choices.map((c, i) => h('label', {}, disks[i],
-        h('span', {}, diskLabel(c.disk), ' · ', diskOS(m, c.disk), m.ACTIVE === 'disk' + c.disk && ' · Active',
+        h('span', {}, diskLabel(c.disk), ' · ', diskOS(m, c.disk),
+          m.ACTIVE === 'disk' + c.disk && (verification?.VERIFICATION === 'mismatch' ? ' · Mismatch' : ' · Running'),
           (c.refusal || c.warning) && h('span', { class: 'sub' }, c.refusal || c.warning))))),
     hold, os && h('label', { class: 'field' }, 'Operating system', os)];
   const go = await ask({ title: (action === 'install' ? 'Install on ' : 'Boot ') + label(m), parts,
@@ -414,20 +436,24 @@ async function askTarget(m, action, definitions) {
 
 // What the operator agrees to. Every fact comes from the preview of Go, never from the page behind the dialog, because the
 // machine or the definition can have changed since the page read them. The confirmation holds only for these facts.
-function askConfirm(answer) {
+function askConfirm(answer, definition) {
   const p = answer.preview;
   const n = p.disk;
   const m = { INSTANCE_ID: p.instance_id, NAME: p.name };
   const change = to => h('p', { class: 'change' }, diskLabel(n), ' ', imageOnDisk(p.installed, n), to && [' → ', h('strong', {}, to)]);
   if (p.replacement) {
     const os = osText(p.replacement);
+    const release = image => h('code', { title: image }, releaseName(image));
     return ask({ title: `Erase disk ${n} on ${label(m)}?`, danger: true, ok: `Erase disk ${n}, install ${os} and reboot`,
       parts: [machineIdentity(m), change(os),
+        h('p', {}, 'Definition ', h('strong', {}, definition)),
+        h('p', { class: 'lines' }, knownImage(p.installed) && [release(p.installed), ' → '], release(p.replacement)),
         note('bad', 'warn', p.active && h('p', {}, h('strong', {}, `Disk ${n} is the running OS.`)),
           h('p', {}, `All data on disk ${n} will be permanently erased.`),
           h('p', {}, `After installation the machine will boot disk ${n}.`),
           h('p', {}, 'You cannot cancel after confirmation.')),
-        sentences(answer)] });
+        h('pre', { class: 'lines' }, answer.message),
+        answer.output && h('details', {}, h('summary', {}, 'Details'), h('pre', { class: 'lines soft' }, answer.output))] });
   }
   return ask({ title: `Boot ${label(m)} from disk ${n}?`, ok: n ? `Reboot into disk ${n}` : 'Hold and reboot into the memory OS',
     parts: [machineIdentity(m), change(), p.warning && note('bad', 'warn', h('span', { class: 'lines' }, sentence(p.warning))), sentences(answer)] });
@@ -451,7 +477,7 @@ function startAction(page, action) {
     const path = 'machines/' + m.INSTANCE_ID + '/' + action;
     const definitions = action === 'install' ? await readDefinitions() : [];
     if (mine !== generation) return;
-    const target = await askTarget(m, action, definitions);
+    const target = await askTarget(page.machine, action, definitions, verificationOf(page));
     if (!target || !canSubmit()) return;
     // The first request writes nothing. Go always answers it with the preview and its confirmation.
     const preview = await api('POST', path, target).catch(e => e);
@@ -461,7 +487,7 @@ function startAction(page, action) {
       await ask({ title, parts: actionFailure(preview) });
       return readMachine(page);
     }
-    if (!await askConfirm(preview) || !canSubmit()) return;
+    if (!await askConfirm(preview, target.definition) || !canSubmit()) return;
     try {
       toast((await api('POST', path, { ...target, yes: true, confirmation: preview.confirmation })).output);
       page.problem = null;
@@ -474,7 +500,8 @@ function startAction(page, action) {
       }
       // The request can be in S3 already, so the page keeps the answer next to what S3 says.
       const failure = e instanceof ApiError ? e : new Error('The answer was lost. The request may be in S3. ' + e.message);
-      page.problem = e.status < 500 ? null : failure;
+      const disk = 'disk' + target.disk;
+      page.problem = e.status < 500 ? null : { disk, action, reported: m.STATUS_SINCE, installed: m[disk.toUpperCase() + '_INSTALLED_ID'] };
       await Promise.all([readMachine(page), ask({ title, parts: actionFailure(failure) })]);
       return;
     }
@@ -501,6 +528,7 @@ const counts = {};
 const countSeq = {};
 let currentPage = '';
 let listOpen = false;
+let fleetExpiry;
 let fleet;
 let firstFleetRead;
 
@@ -697,8 +725,6 @@ function teamAdmin(scope) {
 }
 
 /* ---------- Machines ---------- */
-const GROUP_ORDER = ['needs', 'moving', 'parked', 'up', 'off'];
-
 // Both roles and instances have prefixes at the root of the bucket. The branch
 // between them shows a membership reported by Go, not a nested S3 path.
 const rolePrefix = m => m.ROLE_ID && m.ROLE ? 'teams/' + m.ROLE + '/' : '';
@@ -807,20 +833,27 @@ async function machinesPage(params, reuse) {
     return { title, crumbs, node };
   }
   const view = {
-    layout: params.get('view') === 'map' ? 'map' : 'list', state: params.get('state') || '',
+    layout: params.get('view') === 'map' ? 'map' : 'list',
     q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1',
   };
   const defs = [...new Set(rows.flatMap(m => definitionsOf(m)))].sort();
-  const sorted = [...rows].sort((a, b) => GROUP_ORDER.indexOf(stateOf(a).group) - GROUP_ORDER.indexOf(stateOf(b).group) || label(a).localeCompare(label(b)));
+  // The state of a machine is worked out once. The search and the list both use it.
+  const entry = m => {
+    const f = fleetFacts(m);
+    f.text = [label(m), ...Object.values(machinePaths(m)).flat(), rolePrefix(m), m.ROLE_ID,
+      ...definitionsOf(m).map(definitionPrefix), f.state.label, f.label, f.attention ? 'Needs attention' : '', ...f.pending,
+      m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
+      m.DISK1, m.DISK2, m.NEXTBOOT, ...errorsOf(m), ...warningsOf(m)].join(' ').toLowerCase();
+    return f;
+  };
+  const sorted = [...rows].sort((a, b) => label(a).localeCompare(label(b)) || a.INSTANCE_ID.localeCompare(b.INSTANCE_ID)).map(entry);
   const tools = h('div', { class: 'tools' });
   const count = h('span', { class: 'end', id: 'count', role: 'status' });
-  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show machines by state' });
   const tbody = h('tbody', { id: 'rows' });
   const results = h('div');
   const table = h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines'),
     h('thead', {}, h('tr', {},
-      ['Machine', 'State', 'Disks', 'Hold / install'].map(t => h('th', { scope: 'col' }, t)), h('td'),
-      h('th', { class: 'sr', scope: 'col' }, 'Problems'))), tbody);
+      ['Machine', 'Instance ID', 'Status', 'Disks', 'Pending'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody);
   const layouts = h('div', { class: 'layouts', role: 'group', 'aria-label': 'Machines view' });
   for (const [value, title] of [['list', 'List'], ['map', 'S3 map']]) {
     layouts.append(h('button', { type: 'button', value, onclick: () => {
@@ -831,20 +864,13 @@ async function machinesPage(params, reuse) {
     } }, icon(value), title));
   }
 
-  const shown = () => sorted.filter(m => {
-    const s = stateOf(m);
-    const text = [label(m), ...Object.values(machinePaths(m)).flat(), rolePrefix(m), m.ROLE_ID,
-      ...definitionsOf(m).map(definitionPrefix), s.label, m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
-      m.DISK1, m.DISK2, m.NEXTBOOT, ...errorsOf(m), ...warningsOf(m)].join(' ').toLowerCase();
-    return (!view.state || s.group === view.state) && (!view.def || definitionsOf(m).includes(view.def)) &&
-      (!view.pending || pendingRequest(m)) && text.includes(view.q.toLowerCase().trim());
-  });
+  const shown = () => sorted.filter(({ m, text }) => (!view.def || definitionsOf(m).includes(view.def)) &&
+    (!view.pending || pendingRequest(m)) && text.includes(view.q.toLowerCase().trim()));
 
   const keep = () => {
     const p = new URLSearchParams();
     if (scope !== null) p.set('scope', scope);
     if (view.layout === 'map') p.set('view', 'map');
-    if (view.state) p.set('state', view.state);
     if (view.q) p.set('q', view.q);
     if (view.def) p.set('def', view.def);
     if (view.pending) p.set('pending', '1');
@@ -863,61 +889,53 @@ async function machinesPage(params, reuse) {
 
   const draw = () => {
     const list = shown();
-    for (const chip of chips.children) chip.setAttribute('aria-pressed', String(view.state === chip.value));
     for (const button of layouts.children) button.setAttribute('aria-pressed', String(view.layout === button.value));
     count.textContent = list.length === rows.length ? plural(list.length, 'machine') : `${list.length} of ${rows.length} shown`;
     if (view.layout === 'map') {
       tbody.replaceChildren();
-      results.replaceChildren(list.length ? s3Map(list) : h('p', { class: 'none' }, 'No machine matches.'));
+      results.replaceChildren(list.length ? s3Map(list.map(f => f.m)) : h('p', { class: 'none' }, 'No machine matches.'));
       return;
     }
     if (!table.isConnected) results.replaceChildren(table);
-    tbody.replaceChildren(...list.map(m => h('tr', { onclick: openRow },
-      h('td', { 'data-l': 'Machine' }, link(machineHref(m), label(m), 'name'), h('span', { class: 'sub mono', title: m.INSTANCE_ID }, m.INSTANCE_ID),
-        scope !== 'teams/' + m.ROLE && h('span', { class: 'sub role', title: m.ROLE || membership(m) }, m.ROLE || membership(m)),
-        m.PREPARING && h('span', { class: 'tag' }, 'Preparing')),
-      h('td', { 'data-l': 'State' }, pill(m), ssm(m)),
-      h('td', { 'data-l': 'Disks' }, bootSummary(m)),
-      h('td', { 'data-l': 'Hold / install' }, filePills(m)),
-      h('td', { class: 'c-act' }, m.EC2_STATE === 'terminated' ? actionButton({ class: 'btn sm', onclick: () => forgetMachine(m) }, 'Forget')
-        : icon('right')),
-      h('td', { 'data-l': 'Problems' }, issueLines(m)))));
+    tbody.replaceChildren(...list.map(f => {
+      const m = f.m;
+      return h('tr', { onclick: openRow },
+        h('td', { 'data-l': 'Machine' }, h('a', { href: machineHref(m), class: 'name', title: m.NAME || null,
+          'aria-label': m.NAME ? null : 'Unnamed, ' + m.INSTANCE_ID }, m.NAME || 'Unnamed')),
+        h('td', { 'data-l': 'Instance ID', class: 'mono' }, m.INSTANCE_ID),
+        h('td', { 'data-l': 'Status' }, fleetStatus(f)),
+        h('td', { 'data-l': 'Disks' }, bootSummary(m)),
+        h('td', { 'data-l': 'Pending' }, f.pending.length ? f.pending.map(text => h('span', { class: 'tag' }, text)) : faint('none')),
+        h('td', { class: 'c-act' }, m.EC2_STATE === 'terminated' ? actionButton({ class: 'btn sm', onclick: () => forgetMachine(m) }, 'Forget')
+          : icon('right')));
+    }));
     if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 6, class: 'none' }, 'No machine matches.')));
   };
   const openRow = event => {
     if (event.target.closest('a, button') || !window.getSelection().isCollapsed) return;
     $('.name', event.currentTarget).click();
   };
-  const counted = stateCounts(rows);
-  for (const [g, text] of Object.entries({ '': 'All', ...GROUPS })) {
-    chips.append(h('button', { class: 'chip', type: 'button', value: g, onclick: () => { view.state = g; keep(); draw(); } },
-      g === 'up' ? bar(counted, true) : g && h('span', { class: 'dot ' + g }), text + ' ', h('b', {}, counted[g] || 0)));
-  }
   const node = h('div', { class: 'machines' },
     h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines'), layouts),
-    admin, chips, tools, results);
-  return { title, crumbs, node, after: () => draw() };
+    admin, tools, results);
+  // A cached list can outlive the ten minute SSM window. Only a new read can restore Online.
+  const expire = () => {
+    const now = Date.now();
+    let next = Infinity;
+    for (const [i, { m }] of sorted.entries()) {
+      if (m.SSM !== 'Online') continue;
+      const until = Date.parse(m.SSM_LAST_PING) + 600000;
+      if (until >= now) next = Math.min(next, until);
+      else sorted[i] = entry({ ...m, SSM: Number.isFinite(until) ? 'Stale' : 'Unknown' });
+    }
+    if (next < Infinity) fleetExpiry = setTimeout(expire, next - now + 1);
+    draw();
+  };
+  return { title, crumbs, node, after: expire };
 }
 
 /* ---------- Machine ---------- */
 let following = null;
-function statusLogLines(m) {
-  const log = m.STATUS_LOG;
-  if (!log) return [];
-  return Array.isArray(log) ? log.map(String) : [];
-}
-
-function nextBootFacts(m) {
-  const installs = [1, 2].filter(n => m['DISK' + n + '_INSTALL']);
-  return h('div', { id: 's-next' },
-    h('div', { class: 'title' }, h('strong', {}, 'S3 requests ', diskBootName(m.REQUESTED_BOOT)),
-      m.HOLD && h('span', { class: 'parked' }, 'Hold set ', age(m.HOLD_SINCE)),
-      h('span', { class: m.SYNC === 'needs a reboot' ? 'parked' : 'soft' }, m.SYNC || 'Sync unknown')),
-    installs.length > 0 && h('div', { class: 'title phase-install' },
-      h('strong', {}, m.HOLD ? 'Hold blocks the wipe' : 'Wipe requested'),
-      installs.map(n => h('span', {}, diskLabel(n), ' ', age(m['DISK' + n + '_INSTALL_SINCE']))),
-      !m.HOLD && h('span', {}, 'After install · ', afterInstall(m))));
-}
 
 function forgetMachine(m) {
   return exclusive(async () => {
@@ -981,28 +999,20 @@ async function verifyMachine(page) {
     Object.assign(mine, await api('POST', 'machines/' + page.machine.INSTANCE_ID + '/verify', {}));
   } catch (e) {
     if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
-    Object.assign(mine, { VERIFICATION: 'unverified', REASON: e.message });
+    mine.VERIFICATION = 'unverified';
   }
   // The machine can boot another disk before Go asks it. That answer says nothing about the disk on the page.
   if (mine.VERIFICATION !== 'unverified' && (mine.DISK !== disk || !id || mine.INSTALLED_ID !== id
     || (mine.VERIFICATION === 'verified' && mine.RUNNING_ID !== id))) {
-    Object.assign(mine, { VERIFICATION: 'unverified', REASON: 'The answer is about another disk or installation than this page shows.' });
+    mine.VERIFICATION = 'unverified';
   }
   if (page.verification === mine && page.node.isConnected) paintMachine(page, page.machine);
 }
 
-function verificationNote(page) {
-  const v = page.verification;
-  if (!v || v.key !== verifyKey(page.machine)) return null;
-  const n = page.machine.ACTIVE.slice(-1);
-  if (!v.VERIFICATION) return note('info', 'clock', h('strong', {}, 'Verifying. '), 'The Go utility asks the running OS over SSM which installation it is.');
-  if (v.VERIFICATION === 'verified') {
-    return note('ok', 'check', h('strong', {}, 'Verified. '), `The running OS is the installation on disk ${n}: `, code(v.RUNNING_ID),
-      h('p', { class: 'soft' }, 'The health of the services on it needs its own check.'));
-  }
-  const mismatch = v.VERIFICATION === 'mismatch';
-  return note(mismatch ? 'bad' : 'warn', mismatch ? 'error' : 'warn', h('strong', {}, mismatch ? 'Mismatch. ' : 'Unverified. '),
-    h('span', { class: 'lines' }, v.REASON));
+// The answer counts only for the boot and the installation that the page shows now.
+function verificationOf(page) {
+  const key = verifyKey(page.machine);
+  return key && page.verification?.key === key ? page.verification : null;
 }
 
 async function machinePage(id, params) {
@@ -1038,176 +1048,124 @@ function machineReadFailed(page, e) {
     '\nThis page is old. The next read follows in 3 seconds.')));
 }
 
-// The progress of the last request, from S3 and SSM. It is the same after the page was closed and opened again.
-function progressNote(m) {
-  const known = m.PROGRESS_GOAL !== 'unknown';
-  const goal = m.PROGRESS_GOAL === 'disk0' ? 'the memory OS' : 'disk ' + (m.PROGRESS_GOAL || '').slice(-1);
-  const request = known ? 'The request to boot ' + goal : 'The last request';
-  const [kind, glyph, title, more] = {
-    pending: ['info', 'clock', known ? 'In progress, to boot ' + goal : 'In progress', 'It cannot be cancelled here. The page follows it by itself.'],
-    failed: ['bad', 'error', request + ' failed'],
-    timeout: ['warn', 'warn', request + ' took too long'],
-  }[m.PROGRESS] || [];
-  return kind && h('div', { id: 's-progress' }, note(kind, glyph, h('strong', {}, title + '. '), h('span', { class: 'lines' }, m.PROGRESS_REASON + '.'),
-    !known && h('p', {}, 'S3 no longer says which disk was requested. The boot destination is unknown.'),
-    more && h('p', { class: 'soft' }, more)));
+const diskPlace = n => h('span', { class: 'disk' + n }, n ? `Disk ${n} · ${COLORS[n]}` : 'Disk 0');
+const holdTag = m => m.HOLD && h('span', { class: 'parked' }, 'Hold');
+const reason = text => text && h('span', { class: 'sub lines' }, sentence(text));
+const knownImage = image => image && image !== 'unknown';
+const osName = image => (knownImage(image) ? imageOS(image) || osText(image) : 'Unknown OS');
+
+// Only ACTIVE from Go says what runs. After a mismatch the record of the disk is not the running OS, so only the answer of the OS counts.
+function runningFact(m, v) {
+  if (m.ACTIVE === 'disk0') return [h('strong', {}, icon('ram'), 'Memory OS'), diskPlace(0), holdTag(m)];
+  if (!OS[m.ACTIVE]) return [h('strong', {}, isGone(m) || m.EC2_STATE === 'stopped' ? 'Not running' : 'Unknown'), !m.PROGRESS && reason(m.ACTIVE_UNKNOWN)];
+  if (v?.VERIFICATION === 'mismatch') return h('strong', {}, osName(v.RUNNING_STAGE2));
+  const n = Number(m.ACTIVE.slice(-1));
+  return [h('strong', {}, osName(installedOn(m, n))), diskPlace(n)];
 }
 
-// The disks as they are. Nothing here can be changed, and a waiting request is a line of its own.
-function diskRows(m) {
-  const row = (n, facts) => {
-    const active = m.ACTIVE === 'disk' + n;
+// During an install S3 requests disk 0 first, so the goal comes from the request and not from that step. Hold wins over everything.
+function nextBootFact(m) {
+  const installs = installsOf(m).length > 0;
+  const goal = m.HOLD ? 'disk0' : m.PROGRESS ? m.PROGRESS_GOAL : installs ? m.NEXTBOOT || 'disk0' : m.REQUESTED_BOOT;
+  if (isGone(m) || (!m.PROGRESS && !installs && goal === m.ACTIVE)) return null;
+  if (goal === 'disk0') return [h('strong', {}, 'Memory OS'), diskPlace(0), holdTag(m)];
+  return OS[goal] ? h('strong', {}, diskPlace(Number(goal.slice(-1))))
+    : [h('strong', {}, 'Unknown'), reason('S3 does not say which disk was requested')];
+}
+
+function installationFact(m, v) {
+  if (m.PROGRESS || m.ACTIVE === 'disk0' || m.EC2_STATE !== 'running') return null;
+  if (OS[m.ACTIVE] && !v?.VERIFICATION) return h('span', { class: 'pill soft' }, icon('clock'), 'Checking');
+  const [text, cls, glyph] = { verified: ['Verified', 'online', 'check'], mismatch: ['Mismatch', 'needs', 'error'] }[v?.VERIFICATION]
+    || ['Unverified', 'parked', 'warn'];
+  return h('span', { class: 'pill ' + cls }, icon(glyph), text);
+}
+
+function pendingInstall(m, n) {
+  const next = m[`DISK${n}_REQUESTED_STAGE2`];
+  const since = m[`DISK${n}_INSTALL_SINCE`];
+  return [h('strong', { class: 'phase-install' }, `Erase disk ${n}, install ${next ? osText(next) : 'a new OS'}`),
+    (m.HOLD || since) && h('span', { class: 'sub' }, m.HOLD && 'Hold blocks it. ', since && ['Requested ', age(since)])];
+}
+
+function machineSummary(m, v) {
+  const row = (id, title, fact) => fact && h('div', { id }, h('dt', {}, title), h('dd', {}, fact));
+  return h('dl', { class: 'summary' },
+    row('s-running', 'Running', runningFact(m, v)),
+    row('s-next', 'Next boot', nextBootFact(m)),
+    !isGone(m) && installsOf(m).map(n => row('s-install-' + n, 'Pending install', pendingInstall(m, n))),
+    row('s-progress', 'Progress', m.PROGRESS === 'pending' && [h('span', { class: 'pill phase-boot' }, icon('clock'), 'In progress'), reason(m.PROGRESS_REASON)]),
+    row('s-installation', 'Installation', installationFact(m, v)));
+}
+
+// The page marks each machine that the list marks, and says no reason. The S3 map and the CLI have it. Only a request that
+// may still act on the machine gets a sentence here. The dialog has shown the answer of a failed action.
+function attentionNote(page, v) {
+  const m = page.machine;
+  // Until the first report after a request, the last one still says that the memory OS stayed.
+  const stayed = !m.PROGRESS && stateOf(m).group === 'needs';
+  const bad = m.PROGRESS === 'failed' || page.problem || v?.VERIFICATION === 'mismatch' || errorsOf(m).length > 0 || stayed;
+  // A timeout alone can still end well.
+  if (!bad && m.PROGRESS !== 'timeout' && !warningsOf(m).length) return null;
+  const erase = m.PROGRESS !== 'pending' && !m.HOLD && !isGone(m) && installsOf(m).length > 0;
+  const box = note(bad ? 'bad' : 'warn', bad ? 'error' : 'warn', h('strong', {}, 'Needs attention'),
+    page.problem && h('p', {}, 'The last request was not confirmed. It may still run at the next boot.'),
+    erase && h('p', {}, 'The pending install may still erase its disk at the next boot.'));
+  box.id = 's-attention';
+  return box;
+}
+
+// The disks as they are. Nothing here can be changed. The arrow marks the disk that runs, and a waiting request is a line of its own.
+function diskRows(m, v) {
+  const row = n => {
+    const runs = m.ACTIVE === 'disk' + n && v?.VERIFICATION !== 'mismatch';
     const image = n ? installedOn(m, n) : '';
-    const state = active ? 'Active' : !n ? '' : image === 'unknown' ? 'Unknown' : image ? 'Installed' : 'Empty';
-    return h('li', { id: 'disk-' + n, class: 'disk' + n + (active ? ' active' : '') },
-      h('span', { class: 'which' }, h('strong', {}, 'Disk ' + n), COLORS[n] && h('span', { class: 'sub' }, COLORS[n])),
-      h('div', { class: 'what' }, h('div', { class: 'os' }, n ? (image && image !== 'unknown' && imageOS(image)) || diskOS(m, n) : [icon('ram'), ' Memory OS']), facts),
-      h('span', { class: 'state' }, state));
-  };
-  const facts = n => {
+    const known = knownImage(image);
     const id = m[`DISK${n}_INSTALLED_ID`];
-    const image = installedOn(m, n);
     const next = m[`DISK${n}_REQUESTED_STAGE2`];
-    return [
-      image && image !== 'unknown' && h('span', { class: 'sub mono' }, image),
-      id ? h('span', { class: 'sub' }, 'Installation ', code(id)) : image && image !== 'unknown' && h('span', { class: 'sub' }, 'No installation identity. This is what the memory OS last reported.'),
-      m[`DISK${n}_INSTALL`] && h('span', { class: 'request phase-install' }, 'Install requested', next && [' · ', osText(next)], ' ', age(m[`DISK${n}_INSTALL_SINCE`])),
-      n === 2 && !disk2PhysicallyAttached(m) && h('span', { class: 'sub' }, 'Not attached')];
+    const definition = n > 0 && m[`DISK${n}_DEFINITION`];
+    return h('li', { id: 'disk-' + n, class: 'disk' + n },
+      h('span', { class: 'current' }, runs && h('span', { title: 'Running now' }, icon('right'), h('span', { class: 'sr' }, 'Running now'))),
+      h('strong', { class: 'which' }, 'Disk ' + n),
+      h('div', { class: 'what' },
+        h('div', { class: 'os' }, !n ? [icon('ram'), 'Memory OS'] : known ? osName(image) : diskOS(m, n)),
+        // Go adds the digest that it looked up. The tag names the image, and the title has all of it.
+        known && h('span', { class: 'sub mono', title: image }, releaseName(image)),
+        known && h('span', { class: 'sub' }, id ? ['Installation ', code(id)] : 'No installation ID. Last reported by the memory OS.'),
+        n === 2 && !disk2PhysicallyAttached(m) && h('span', { class: 'sub' }, 'Not attached'),
+        m[`DISK${n}_INSTALL`] && h('span', { class: 'sub phase-install' }, 'Install requested', next && ' · ' + osText(next)),
+        definition && h('span', { class: 'sub' }, 'Configured definition ',
+          h('a', { id: `disk-${n}-definition`, href: '#/definitions/' + definition }, definition))));
   };
-  return h('section', { id: 's-disks', 'aria-label': 'Disks' },
-    h('ul', {}, row(0), row(1, facts(1)), disk2OnPage(m) && row(2, facts(2))),
-    m.ACTIVE === 'unknown' && !m.PROGRESS && h('p', { class: 'soft' }, 'Nobody can tell which OS runs: ' + m.ACTIVE_UNKNOWN + '.'));
+  return h('ul', { id: 's-disks', 'aria-label': 'Disks' }, row(0), row(1), disk2OnPage(m) && row(2));
 }
 
 function paintMachine(page, m) {
-  // Follow the latest report until the operator chooses a stage. Restore the focus and the open sections by their IDs.
+  // A read replaces the page. The open details and the focus are found again by their IDs.
   const y = window.scrollY;
-  const panels = new Map([...page.node.querySelectorAll('details')].map(d => [d.id, d.open]));
-  const focused = $(':focus', page.node);
-  const linkIndex = focused?.matches('a') && [...page.node.querySelectorAll('a')].indexOf(focused);
+  const open = $('#s-details', page.node)?.open;
+  const focused = $(':focus', page.node)?.id;
   page.machine = m;
-  const id = m.INSTANCE_ID;
+  const v = verificationOf(page);
+  // A lost reply is no longer relevant once the requested disk has completed a new boot.
+  const lost = page.problem;
+  if (lost && !stale && !m.PROGRESS && !installsOf(m).length && m.ACTIVE === lost.disk &&
+      (lost.action === 'install' ? v?.VERIFICATION === 'verified' && v.INSTALLED_ID !== lost.installed
+        : m.STATUS_SINCE && m.STATUS_SINCE !== lost.reported)) page.problem = null;
   const button = (action, text, cls = '') => actionButton({ id: 'machine-' + action, class: 'btn ' + cls, disabled: m.PROGRESS === 'pending',
     onclick: () => startAction(page, action) }, text);
-  const running = m.EC2_STATE === 'running';
-  const state = stateOf(m);
-
-  const settingRow = (disk, key) => {
-    const p = `DISK${disk}_`;
-    const order = m[p + key + '_ORDER'];
-    const val = m[p + key];
-    return h('tr', {}, h('th', { scope: 'row' }, key),
-      h('td', { 'data-l': 'Value' }, val ? h('span', { class: 'mono' }, val) : faint('not set'),
-        order ? h('ol', { class: 'soft', style: 'margin:4px 0 0 18px' }, order.split(',').map(s => h('li', {}, s))) : null),
-      h('td', { 'data-l': 'Comes from' }, m[p + key + '_FROM'] ? code(m[p + key + '_FROM']) : faint('no file')));
-  };
-
-  const diskSettingsTable = disk => h('table', { class: 'tbl mx' }, h('caption', { class: 'sr' }, `Resolved settings on disk ${disk}`),
-    h('thead', {}, h('tr', {}, ['Key', 'Value', 'Comes from'].map(t => h('th', { scope: 'col' }, t)))),
-    h('tbody', {},
-      h('tr', {}, h('th', { scope: 'row' }, 'DEFINITION'),
-        h('td', { 'data-l': 'Value' }, m['DISK' + disk + '_DEFINITION'] ? link('#/definitions/' + m['DISK' + disk + '_DEFINITION'], m['DISK' + disk + '_DEFINITION']) : faint('not set')),
-        h('td', { 'data-l': 'Comes from' }, faint('lookup'))),
-      ...SETTING_KEYS.map(k => settingRow(disk, k))));
-
-  const requestRow = (file, set, since, about) => h('tr', {}, h('td', { 'data-l': 'File' }, code(file)),
-    h('td', { 'data-l': 'Now' }, set ? [h('span', { class: 'tag' }, 'set'), ' ', age(since)] : faint('not set')),
-    h('td', { class: 'wide full', 'data-l': 'What it does' }, about));
-
-  const waiting = running && (stale || m.PROGRESS === 'pending' || m.PROGRESS === 'timeout');
-  const phase = running && m.PROGRESS === 'pending' ? h('span', { class: 'pill moving phase-boot' }, icon('boot'), 'In progress')
-    : m.PROGRESS || state.glyph === 'warn' ? h('span', { class: 'pill needs' }, icon('warn'), 'Check the report')
-    : state.group !== 'up' && state.group !== 'off' && state.glyph !== 'ram' && pill(m);
-  const top = [
-    h('div', { class: 'head' }, h('div', {},
-      h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), phase),
-      h('div', { class: 'meta' }, m.NAME && code(id), 'EC2 ' + (m.EC2_STATE || 'unknown'), ssm(m))),
-      !isGone(m) && h('div', { class: 'btns' }, button('install', 'Install', 'bad'), button('boot', 'Boot'))),
-    diskRows(m), nextBootFacts(m), progressNote(m), page.problem && errorNote(page.problem), verificationNote(page),
-    m.ACTION_LIMIT && !errorsOf(m).includes(m.ACTION_LIMIT) && note('warn', 'info', actionLimit(m)),
-    errorsOf(m).map(p => note('bad', 'error', h('span', { class: 'lines' }, p))),
-    warningsOf(m).map(w => note('warn', 'warn', h('span', { class: 'lines' }, w))),
-  ];
-
-  const sections = [
-    report(page, m, !waiting && state.group === 'up'),
-    h('details', { class: 'fold', id: 's-request' }, h('summary', {}, 'Request files and membership'),
-      h('p', {}, code(`instances/${id}/`), ' Hold wins. Boot and install files must match one of the valid states.'),
-      h('dl', { class: 'kv' },
-        h('dt', {}, 'Membership'), h('dd', {}, link('#/standby', membership(m))),
-        h('dt', {}, 'Role'), h('dd', {}, m.ROLE || faint('none')),
-        h('dt', {}, 'Role ID'), h('dd', {}, m.ROLE_ID || faint('none')),
-        h('dt', {}, 'ID claimed'), h('dd', {}, claimed(m)),
-        h('dt', {}, 'Preparing'), h('dd', {}, m.PREPARING ? 'Yes' : 'No')),
-      h('table', { class: 'tbl' }, h('caption', { class: 'sr' }, 'Request files of ' + label(m)),
-        h('thead', {}, h('tr', {}, ['File', 'Now', 'What it does'].map(t => h('th', { scope: 'col' }, t)))),
-        h('tbody', {},
-          requestRow('hold', m.HOLD, m.HOLD_SINCE, 'Stay in the memory OS on the next boot. Wins over everything.'),
-          requestRow('disk1/install', m.DISK1_INSTALL, m.DISK1_INSTALL_SINCE, 'Wipe disk 1 and install stage 1 and stage 2 there.'),
-          disk2OnPage(m) ? requestRow('disk2/install', m.DISK2_INSTALL, m.DISK2_INSTALL_SINCE, 'Wipe disk 2 and install stage 1 and stage 2 there.') : null,
-          m.NEXTBOOT ? requestRow(m.NEXTBOOT === 'disk2' ? 'disk2/nextboot' : 'disk1/nextboot', true, null,
-            m.HOLD ? 'Hold blocks the install and the boot request.' : 'Boot this disk after every selected install finishes.') : null))),
-    h('details', { class: 'fold', id: 's-values' }, h('summary', {}, 'Disk settings and sources'),
-      h('p', {}, 'For an assigned machine, disk settings and the definition the disk names override role settings. The role overrides its named definition. Common defaults come from ', code('default'), '. These settings apply at the next install and say nothing about the OS that is installed now. ',
-        code('ec2-install-boot instance set'), ' changes them.'),
-      h('h3', {}, diskLabel(1)), diskSettingsTable(1),
-      disk2SettingsActive(m) ? h('div', {}, h('h3', {}, diskLabel(2)), diskSettingsTable(2)) : null),
-  ];
-  page.node.replaceChildren(...[top, sections].flat(Infinity).filter(Boolean));
-  for (const panel of page.node.querySelectorAll('details')) {
-    if (panel.classList.contains('stage') && !page.choseStage) continue;
-    if (panels.has(panel.id)) panel.open = panels.get(panel.id);
-  }
-  if (focused) {
-    const field = focused.matches('summary') ? $('#' + focused.parentElement.id + ' > summary')
-      : focused.matches('a') ? page.node.querySelectorAll('a')[linkIndex] : document.getElementById(focused.id);
-    field?.focus({ preventScroll: true });
-  }
+  // The dialogs say why an action is refused.
+  const preparing = m.ACTION_LIMIT && !errorsOf(m).includes(m.ACTION_LIMIT) && actionLimit(m) === preparation;
+  page.node.replaceChildren(...[
+    h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), m.NAME && code(m.INSTANCE_ID)),
+    machineSummary(m, v),
+    attentionNote(page, v),
+    preparing && note('info', 'info', 'Preparing for the first boot. Choose Install.'),
+    !isGone(m) && h('div', { class: 'btns actions' }, button('install', 'Install', 'bad'), button('boot', 'Boot')),
+    h('details', { class: 'fold', id: 's-details', open }, h('summary', { id: 's-details-title' }, 'Details'), diskRows(m, v)),
+  ].filter(Boolean));
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
   window.scrollTo(0, y);
-}
-
-function report(page, m, matched) {
-  const latest = attemptedOS(m) ? 1 : m.STATUS === 'runs' || m.STATUS === 'stays' ? 0 : null;
-  const lines = statusLogLines(m);
-  const disks = disk2OnPage(m) ? [1, 2] : [1];
-  const log = latest != null && [
-    !lines.length ? faint('No log lines in the report.') : latest === 0 &&
-      h('p', { class: 'lines tail' }, lines.filter(line => line.trim()).slice(-2).join('\n')),
-    h('details', { id: 's-log' }, h('summary', {}, 'Status log and build'),
-      h('p', { class: 'soft' }, 'Status ', code(m.STATUS), ' · Build ', code(m.STATUS_COMMIT || 'unknown'), m.STATUS_SINCE && [' · Uploaded ', code(m.STATUS_SINCE)]),
-      lines.length > 0 && h('pre', { class: 'lines raw', 'aria-label': 'Status log from the machine' }, lines.join('\n'))),
-  ];
-  const stage = (n, title, ...body) => {
-    const active = latest === n;
-    return h('details', { id: 's-stage' + n, class: 'stage', open: active },
-      h('summary', { class: 'title', onclick: () => { page.choseStage = true; } },
-        h('strong', {}, 'Stage ' + n), title,
-        active && h('span', { class: 'upload' }, 'Last report ', age(m.STATUS_SINCE))),
-      h('div', { class: 'stage-body' }, active && log, body));
-  };
-  const scripts = (n, stage) => {
-    const order = m['DISK' + n + '_STAGE' + stage + '_SCRIPTS_ORDER'];
-    return order == null ? faint('Unknown') : order ? code(order.split(',').join(' → ')) : faint(stage ? 'None' : 'Built in');
-  };
-  const diskFacts = rows => h('div', { class: 'stage-disks' }, disks.map(n =>
-    h('div', {}, h('h3', {}, diskLabel(n), n === 2 && !disk2PhysicallyAttached(m) && ' · detached'),
-      h('dl', { class: 'kv' }, rows(n).map(([key, value]) => [h('dt', {}, key), h('dd', {}, value)])))));
-  const configured = (n, key) => {
-    const value = m['DISK' + n + '_' + key];
-    return value ? code(value) : faint(value == null ? 'Unknown' : 'None');
-  };
-  return h('section', { id: 's-now', 'aria-label': 'Boot stages' },
-    stage(0, m.STATUS === 'stays' ? 'Memory OS stayed' : bootUnconfirmed(m) ? 'Memory OS · Boot unconfirmed' : 'Memory OS',
-      h('details', { id: 's-install-scripts' }, h('summary', {}, 'Configured install scripts'),
-        diskFacts(n => [['Install order', scripts(n, 0)]]))),
-    stage(1, latest === 1 ? h('span', { class: (matched ? 'pill ' : '') + 'phase-boot' },
-      icon('boot'), ' Tried to start ' + attemptedOS(m)) : 'Start an OS disk',
-      h('p', { class: 'soft' }, 'The memory OS can also answer SSM. Verify the OS and services separately.'),
-      diskFacts(n => [['Configured', configured(n, 'STAGE1_IMAGE')], ['Transition', configured(n, 'TRANSITION')], ['Kernel options', configured(n, 'KERNEL_OPTIONS')]])),
-    stage(2, 'Installed OS · ' + (page.verification?.key === verifyKey(m) && page.verification.VERIFICATION === 'verified' ? 'Verified' : 'Boot unverified'),
-      h('p', { class: 'soft' }, 'Stage 2 sends no boot report. The Go utility asks it over SSM which installation it is. The configured scripts are copied at install, and nothing here says how they ended.'),
-      m.HOLD && h('p', { class: 'parked' }, 'Under hold the memory OS carries forward previous images without checking the disks.'),
-      diskFacts(n => [['Last reported', installedImageLabel(m['DISK' + n])], ['Configured', installedImageLabel(m['DISK' + n + '_STAGE2_IMAGE'] ?? 'unknown')], ['Boot scripts', scripts(n, 2)]])));
 }
 
 // Only the PUT decides whether Go acknowledged a save. Never repeat it on a failed read.
@@ -1588,6 +1546,10 @@ async function newScriptPage() {
 
 /* ---------- Check ---------- */
 async function checkPage() {
+  // The check reads the whole bucket. This runs before the first await, so the page before it is gone at once.
+  document.title = 'Check - ec2-install-boot';
+  setCrumbs([['Check']]);
+  $('#main').replaceChildren(h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Bucket check'), h('p', { role: 'status' }, 'Checking…'))));
   const r = await api('GET', 'check');
   setCount('check', r.FINDINGS.length);
   const errors = r.FINDINGS.filter(f => f.LEVEL === 'ERROR').length;
@@ -1614,6 +1576,7 @@ const ROUTES = {
 let generation = 0;
 
 async function route(event) {
+  clearTimeout(fleetExpiry);
   // Back cancels any dialog belonging to the previous page.
   if ($('#dlg').open) $('#dlg').close('cancel');
   stopFollowing();

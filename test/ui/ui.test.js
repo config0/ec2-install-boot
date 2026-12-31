@@ -68,7 +68,6 @@ async function waitForServer() {
     await page.locator('main h1', { hasText: heading }).first().waitFor();
   };
   const dialog = page.locator('#dlg');
-  const statusLog = () => page.locator('#machine pre.lines.raw');
 
   // A failed save or refresh must never trigger a second write.
   async function saveOutcomes(path, readPath, field, button) {
@@ -138,7 +137,7 @@ async function waitForServer() {
     const pair = 'keeper-01,keeper-02';
     const check = async (name, names) => {
       await page.locator('#crumbs li:last-child').getByText(name, { exact: true }).waitFor();
-      same((await page.locator('#rows .name').allInnerTexts()).sort().join(), names, name + ' machines');
+      same((await page.locator('#rows .name').allInnerTexts()).join(), names, name + ' machines in name order');
       same(await nav.locator('[aria-current=page]').getAttribute('aria-label'), name, name + ' selected');
     };
     try {
@@ -160,9 +159,8 @@ async function waitForServer() {
       same(reads, 1, 'navigation reuses the list');
       same((await nav.locator('[aria-expanded=true] .num').allInnerTexts()).join(), '7,6,4', 'assigned, team and application totals');
       same(await item('keeper').locator('.num').innerText(), '2', 'role total');
-      same((await page.locator('.chip b').allInnerTexts()).join(), '2,2,0,0,0,0', 'state totals are local to the role');
+      same(await page.locator('#count').innerText(), '2 machines', 'the count is local to the role');
       same((await page.locator('#def option').allTextContents()).join(), 'All definitions,keeper', 'only role definitions');
-      same(await page.locator('.dot.up').getAttribute('title'), '1 tried OS 1, 1 tried OS 2', 'both attempted disks');
       await page.mouse.move(0, 0);
       await shot('teams');
       same(await page.locator('#rows button').count(), 0, 'the disks in the list can only be read');
@@ -182,7 +180,7 @@ async function waitForServer() {
       await check('keeper', 'keeper-01');
       same(await page.locator('#count').innerText(), '1 of 2 shown', 'refresh keeps search and scope');
       same(await page.locator('#rows .open').count(), 0, 'no duplicate Open link');
-      await page.locator('#rows [data-l="State"]').click();
+      await page.locator('#rows [data-l="Status"]').click();
       await page.locator('#machine h1', { hasText: 'keeper-01' }).waitFor();
       same(await item('keeper').getAttribute('aria-current'), 'page', 'detail keeps the selected role');
       await page.locator('#crumbs').getByRole('link', { name: 'keeper' }).click();
@@ -205,7 +203,7 @@ async function waitForServer() {
       await check('keeper', pair);
       same((await page.locator('#crumbs li:visible').allInnerTexts()).join(), keeper.split('/').join(), 'phone shows the selected path');
       same(await page.evaluate(() => document.documentElement.scrollWidth), 390, 'team list fits the phone');
-      await page.locator('#rows .mono.sub').first().click();
+      await page.locator('#rows [data-l="Instance ID"]').first().click();
       await page.locator('#machine h1', { hasText: 'keeper-01' }).waitFor();
       await page.goBack();
       await check('keeper', pair);
@@ -300,11 +298,13 @@ async function waitForServer() {
     const row = name => page.locator('.map-machine, #rows tr', { hasText: name });
     const boot = name => row(name).locator('.boot');
     const checkBoot = async () => {
+      const onMap = await page.locator('.s3-map').count() === 1;
       const visible = async (name, text) => same(await boot(name).getByText(text, { exact: true }).isVisible(), true, name + ' shows ' + text);
       for (const name of ['api-01', 'api-03', 'web-03', 'web-04']) await visible(name, 'Last 0 · Memory OS');
       for (const name of ['db-01', 'web-01', 'web-02']) {
         await visible(name, name === 'web-02' ? 'Last 2' : 'Last 1');
-        same(await row(name).locator('.pill').innerText(), name === 'web-02' ? 'Stage 1 tried OS 2' : 'Stage 1 tried OS 1', 'stage 1 attempts');
+        same(await row(name).locator('.pill').innerText(),
+          !onMap ? 'Online' : name === 'web-02' ? 'Stage 1 tried OS 2' : 'Stage 1 tried OS 1', 'stage 1 attempts');
         same(await boot(name).getByText(/^Next /).count(), 0, name + ' shows a single matched disk');
       }
       same(await boot('db-01').getByText('2', { exact: true }).count(), 0, 'single disk has no second slot');
@@ -313,16 +313,25 @@ async function waitForServer() {
       await visible('web-05', 'Last 1');
       await visible('web-05', 'Next 2');
       await visible('web-05', 'needs a reboot');
-      same(await row('web-05').locator('.pill').innerText(), 'Queued', 'requested OS 2 is not running');
+      same(await row('web-05').locator('.pill').innerText(), onMap ? 'Queued' : 'Online', 'requested OS 2 is not running');
       await visible('api-02', 'Last 1');
       same(await boot('api-02').getByText(/^Now /).count(), 0, 'stopped machine has no active disk');
       await visible('api-04', 'Last 0 · Memory OS');
       await visible('api-04', 'Next 1');
-      same(await row('api-04').locator('.pill').innerText(), 'Boot unconfirmed', 'old memory report during handoff');
+      same(await row('api-04').locator('.pill').innerText(), onMap ? 'Boot unconfirmed' : 'Online', 'old memory report during handoff');
+      if (!onMap) {
+        const pending = async name => (await row(name).locator('[data-l=Pending]').textContent());
+        same(await pending('api-04'), 'In progress', 'the handoff is in progress');
+        same(await pending('web-05'), 'Boot disk 2', 'a boot that waits');
+        same(await pending('web-01'), 'none', 'nothing waits');
+        same(await pending('api-03'), 'In progress', 'the memory OS works');
+        same(await pending('web-03'), 'HoldInstall disk 1', 'hold and install in words');
+        same(await page.locator('#rows').getByText(/stage|tried|unconfirmed/i).count(), 0, 'the list has no words of the boot stages');
+      }
       await visible('web-03', 'Hold blocks install');
       same(await boot('web-03').getByText(/After install|Next /).count(), 0, 'hold overrides nextboot');
-      same(await row('web-04').getByText('disk1/install', { exact: true }).isVisible(), true, 'install targets disk 1');
-      same(await row('web-04').locator('.pill').innerText(), 'Install pending', 'the install disk differs from nextboot');
+      same(await row('web-04').getByText(onMap ? 'disk1/install' : 'Install disk 1', { exact: true }).isVisible(), true, 'install targets disk 1');
+      same(await row('web-04').locator('.pill').innerText(), onMap ? 'Install pending' : 'Online', 'the install disk differs from nextboot');
       same((await boot('web-04').innerText()).includes('After install · disk 2'), true, 'nextboot targets disk 2');
       same(await boot('web-04').getByText(/Boot matches|Next /).count(), 0, 'install is still pending');
 
@@ -339,7 +348,6 @@ async function waitForServer() {
         'db-01': 'disk1', 'web-01': 'disk1', 'web-02': 'disk2', 'web-03': 'hold', 'web-04': 'install',
         'web-05': 'clock', 'api-01': 'warn', 'api-02': 'stop', 'api-03': 'ram',
       })) same(await row(name).locator('.pill use').getAttribute('href'), '#i-' + glyph, name + ' phase');
-      same(await page.locator('.dot.up').getAttribute('title'), '2 tried OS 1, 1 tried OS 2', 'matching attempts exclude queued requests');
       const web = page.locator('.branch', { hasText: 'teams/demo/app/web/' });
       same(await web.locator('.bar').getAttribute('aria-label'), '1 tried OS 1, 1 tried OS 2, 1 moving, 2 waiting', 'web summary');
       await checkBoot();
@@ -388,59 +396,68 @@ async function waitForServer() {
       await snapshot(patch);
       await open('#/machines/' + API1, 'api-01');
     };
-    const stage = n => page.locator('#s-stage' + n);
-    const openStages = () => page.locator('.stage[open]').evaluateAll(nodes => nodes.map(n => n.id).join());
+    const attention = page.locator('#s-attention');
+    const running = page.locator('#s-running');
     const writes = [];
     const record = req => { if (req.method() !== 'GET') writes.push(req.url()); };
     page.on('request', record);
-    await snapshot({ STATUS_LOG: ['disk 0 mounted', failure], SSM: 'ConnectionLost', SSM_LAST_PING: base.STATUS_SINCE,
-      DISK1_STAGE0_SCRIPTS: '50-install.sh,10-prepare.sh', DISK1_STAGE0_SCRIPTS_ORDER: '10-prepare.sh,50-install.sh' });
+    // The page says that the machine needs attention. It shows no reason, command, log, script or file of S3.
+    await snapshot({ STATUS_LOG: ['disk 0 mounted', failure], DISK1_STAGE0_SCRIPTS: '10-prepare.sh' });
     await open('#/machines', 'Machines');
-    await page.locator('#rows tr', { hasText: 'api-01' }).locator('[data-l=State]').click();
-    await stage(0).locator('.tail').waitFor();
-    same(await openStages(), 's-stage0', 'only the memory OS report opens');
-    same((await stage(0).locator('.tail').innerText()).includes(failure), true, 'last line keeps the complete failure reason');
-    same(await page.locator('.ssm', { hasText: 'ConnectionLost' }).locator('time').getAttribute('datetime'), base.STATUS_SINCE, 'ping age and state together');
-    same(await statusLog().isVisible(), false, 'full log starts folded');
+    await page.locator('#rows tr', { hasText: 'api-01' }).locator('[data-l=Status]').click();
+    const plain = async what => {
+      await attention.waitFor();
+      same((await attention.innerText()).trim(), 'Needs attention', what);
+    };
+    await plain('a failed boot');
+    same((await running.innerText()).replace(/\s+/g, ' ').trim(), 'Running Memory OS Disk 0', 'the memory OS runs without a hold');
+    same((await page.locator('#s-next').innerText()).replace(/\s+/g, ' ').trim(), 'Next boot Disk 1 · Blue', 'the disk that S3 requests');
+    const text = await page.locator('#machine').evaluate(el => el.textContent);
+    for (const raw of [failure, 'instance show', '10-prepare.sh', 'instances/', 'Stage 0', 'Stage 1', 'Stage 2']) same(text.includes(raw), false, 'the page leaves out ' + raw);
     await shot('machine-failure');
-    await stage(0).locator('#s-install-scripts > summary').click();
-    await stage(0).getByText('10-prepare.sh → 50-install.sh').waitFor();
-    await reopen({ STATUS_LOG: [],SSM: 'Unknown', SSM_LAST_PING: null,
-      ERRORS: ['Missing image pair'], WARNINGS: ['Check kernel options'] });
-    await page.locator('#machine .note', { hasText: 'Missing image pair' }).waitFor();
-    await page.locator('#machine .note', { hasText: 'Check kernel options' }).waitFor();
-    await stage(0).getByText('No log lines in the report.').waitFor();
-    same(await page.locator('.ssm').innerText(), 'SSM Unknown', 'missing ping time');
-    await reopen({ STATUS: '',STATUS_SINCE: '', CURRENT_BOOT: 'unknown', SYNC: '', SSM: null, SSM_LAST_PING: null });
-    same(await openStages(), '', 'no stage assumed without a report');
-    same(await page.locator('.ssm').innerText(), 'SSM not read', 'SSM read unavailable');
-    const attempt = { STATUS: 'starts', CURRENT_BOOT: 'disk1', SYNC: 'in sync', STATUS_SINCE: '2020-01-01T00:00:00Z',
-      SSM: 'Online', SSM_LAST_PING: new Date().toISOString(), STATUS_LOG: [] };
-    await reopen(attempt);
-    same(await openStages(), 's-stage1', 'the page follows the latest report');
-    await stage(1).getByText('Tried to start OS 1').waitFor();
-    same(await stage(1).locator('time').getAttribute('title'), attempt.STATUS_SINCE, 'report age uses the upload');
-    await stage(2).getByText(/Boot unverified/).waitFor();
-    same(await stage(2).locator('.kv').first().isVisible(), false, 'a recent ping cannot select stage 2');
-    await page.setViewportSize({ width: 360, height: 800 });
-    await stage(1).locator('summary').first().click();
-    await stage(2).locator('summary').press('Enter');
-    await stage(2).getByText('20-ssh-keys.sh').waitFor();
-    same(await openStages(), 's-stage2', 'keyboard selects the installed image details');
-    same(await page.evaluate(() => document.documentElement.scrollWidth), 360, 'stages fit the phone');
-    await shot('machine-stage2-phone', false);
-    await reopen({ ...attempt, EC2_STATE: 'stopped', SSM: 'Stale' });
-    same(await page.locator('.ssm').innerText().then(s => s.includes('Stale')), true, 'SSM state comes from Go');
-    await page.setViewportSize({ width: 1400, height: 900 });
-    await reopen({ STATUS: 'runs', SYNC: 'in sync', REQUESTED_BOOT: 'disk0', DISK1_INSTALL: true, NEXTBOOT: 'disk1',
-      DISK1_INSTALL_SINCE: base.STATUS_SINCE, STATUS_LOG: ['pulling the image', 'registry connection refused'] });
-    await stage(0).locator('.tail', { hasText: 'registry connection refused' }).waitFor();
-    await page.locator('#s-request > summary').click();
-    const next = page.locator('#s-request tr', { hasText: 'nextboot' });
-    same((await next.innerText()).includes('never'), false, 'nextboot has no reported time');
+    // A machine that the list marks is marked on its page too, also when Go gives no error and no progress.
+    await reopen({ PROGRESS: '', PROGRESS_GOAL: '', PROGRESS_REASON: '' });
+    await plain('the memory OS stayed without a hold');
+    // Right after a boot from the memory OS the last report still says that it stayed. That is no failure.
+    await reopen({ STATUS: 'stays', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk1', HOLD: false, ACTIVE: 'unknown',
+      PROGRESS: 'pending', PROGRESS_GOAL: 'disk1', PROGRESS_REASON: 'the request is in S3, and the machine has not reported since' });
+    await page.locator('#s-progress').waitFor();
+    same(await attention.count(), 0, 'a boot in progress needs no attention');
+    await reopen({ ERRORS: ['Missing image pair'], WARNINGS: ['Check kernel options'], ACTION_LIMIT: 'Missing image pair' });
+    await plain('an error and a warning');
+    same(await page.locator('#machine').getByText(/Missing image pair|Check kernel options/).count(), 0, 'the machine page shows no raw error');
+    await reopen({ STATUS: '', STATUS_SINCE: '', CURRENT_BOOT: 'unknown', SYNC: '', DISK1: 'unknown', PROGRESS: '',
+      ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'the machine has not reported a boot' });
+    await running.getByText('The machine has not reported a boot.').waitFor();
+    // A report of stage 1 and a fresh ping are no proof. Only ACTIVE of Go names the OS that runs.
+    await reopen({ STATUS: 'starts', CURRENT_BOOT: 'disk1', SYNC: 'in sync', SSM: 'Online', SSM_LAST_PING: new Date().toISOString(),
+      PROGRESS: '', ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'SSM has not heard from the machine since its last report' });
+    await running.getByText('Unknown', { exact: true }).waitFor();
+    same((await running.innerText()).includes('Ubuntu'), false, 'a boot attempt names no running OS');
+    await reopen({ EC2_STATE: 'stopped', PROGRESS: '', ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'EC2 says the machine is stopped' });
+    await running.getByText('Not running', { exact: true }).waitFor();
     same(writes.length, 0, 'inspection makes no changes');
     page.off('request', record);
-    console.log('ok: report, phone stage inspection and ages');
+    console.log('ok: what runs, what needs attention and why');
+  }
+
+  async function fleetExpiry() {
+    const tab = await browser.newPage();
+    watch(tab, 'fleet expiry');
+    const now = Date.now();
+    const m = await instanceApi(WEB1);
+    await tab.clock.install({ time: new Date(now - 60000) });
+    await tab.clock.pauseAt(new Date(now));
+    await tab.route('**/api/instances', route => route.fulfill({ json: [
+      { ...m, SSM: 'Online', SSM_LAST_PING: new Date(now - 599000).toISOString() },
+    ] }));
+    await tab.goto(BASE + '#/machines?q=online');
+    await tab.locator('#rows .online').waitFor();
+    await tab.clock.fastForward(2000);
+    same(await tab.locator('#rows .name').count(), 0, 'online search drops an expired ping');
+    await tab.fill('#q', '');
+    await tab.locator('#rows').getByText('SSM stale').waitFor();
+    await tab.close();
   }
 
   async function followInstall() {
@@ -458,29 +475,38 @@ async function waitForServer() {
       if (finished) return route.fulfill({ json: m });
       return route.fulfill({ json: { ...m, PROGRESS: 'pending', PROGRESS_GOAL: 'disk2', PROGRESS_REASON: 'the memory OS installs',STATUS: 'runs', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk0',
         SSM: 'Online', SSM_LAST_PING: ago(599), STATUS_SINCE: ago(10), DISK1_INSTALL: reads === 1, DISK2_INSTALL: true,
-        DISK1_INSTALL_SINCE: ago(150), DISK2_INSTALL_SINCE: ago(150), NEXTBOOT: 'disk2',
-        STATUS_LOG: reads === 1 ? ['looking up the images', 'writing the stage 1 files to disk 0'] : ['installed disk 1', 'preparing disk 2'] } });
+        ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'the memory OS is still working', DISK2_REQUESTED_STAGE2: 'docker.io/config0/ec2-boot-image-ubuntu:26.04-stage2',
+        DISK1_INSTALL_SINCE: ago(150), DISK2_INSTALL_SINCE: ago(150), NEXTBOOT: 'disk2' } });
     });
     await tab.goto(BASE + '#/machines/' + WEB1);
-    await tab.locator('#s-stage0[open] .tail', { hasText: 'writing the stage 1 files' }).waitFor();
-    same(await tab.locator('#s-next time').count(), 2, 'each pending wipe has a request age');
-    same(await tab.locator('#s-stage0 time').innerText(), '10s ago', 'report upload age is separate');
+    const wipes = tab.locator('[id^=s-install-]');
+    await wipes.nth(1).waitFor();
+    same(await wipes.locator('time').count(), 2, 'each pending wipe has a request age');
+    same(await tab.locator('#s-install-2 strong').innerText(), 'Erase disk 2, install Ubuntu 26.04', 'the target and the new OS');
+    same(await tab.locator('#s-next dd').innerText(), 'Disk 2 · Green', 'S3 requests disk 0 during an install, and the goal is disk 2');
+    await tab.locator('#s-progress', { hasText: 'The memory OS installs.' }).waitFor();
+    same(await tab.locator('#s-installation').count(), 0, 'nothing is verified during an install');
     await tab.screenshot({ path: '/shots/machine-install.png' });
     await tab.clock.fastForward(2000);
     same(await tab.locator('#read-age').innerText(), '2s ago', 'snapshot ages between reads');
-    same(await tab.locator('#s-stage0 time').innerText(), '12s ago', 'report ages locally');
-    same(await tab.locator('.ssm').innerText(), 'SSM Online · 10m ago', 'age changes without reclassifying SSM');
     same(reads, 1, 'age changes do not fetch the machine');
-    await tab.locator('#s-stage2 > summary').click();
-    const values = tab.locator('#s-values > summary');
-    await values.press('Enter');
-    const reading = () => values.evaluate(el => [el === document.activeElement, el.parentElement.open, scrollY].join());
+    const details = tab.locator('#s-details > summary');
+    await details.press('Enter');
+    const reading = () => details.evaluate(el => [el === document.activeElement, el.parentElement.open, scrollY].join());
     const before = await reading();
+    same(before.startsWith('true,true'), true, 'the keyboard opens Details');
     await tab.clock.fastForward(1000);
-    await tab.locator('.tail', { hasText: 'preparing disk 2' }).waitFor();
-    same(await reading(), before, 'a read keeps the focus, the open section and the scroll position');
-    same(await tab.locator('#s-next time').count(), 1, 'only disk 2 remains pending');
-    same(await tab.locator('#s-stage2 .kv').first().isVisible(), true, 'a read keeps the chosen stage open');
+    await tab.locator('#s-install-1').waitFor({ state: 'detached' });
+    same(await reading(), before, 'a read keeps the focus, the open Details and the scroll position');
+    same(await wipes.locator('time').count(), 1, 'only disk 2 remains pending');
+    // The link in Details keeps the focus too.
+    const definition = tab.locator('#disk-1-definition');
+    await definition.focus();
+    const again = reads;
+    await tab.clock.fastForward(3000);
+    await tab.waitForFunction(() => document.querySelector('#read-age').textContent === '0s ago');
+    same(reads, again + 1, 'the page read the machine again');
+    same(await definition.evaluate(el => el === document.activeElement), true, 'a read keeps the focus on a link');
 
     // A preview from before a failed read has expired, also after the next read works.
     finished = true;
@@ -513,6 +539,7 @@ async function waitForServer() {
   }
 
   try {
+    await fleetExpiry();
     await reportEvidence();
     await followInstall();
     await open('#/definitions/web', 'web');
@@ -526,9 +553,16 @@ async function waitForServer() {
     await open('#/machines', 'Machines');
     await page.locator('#rows tr').nth(6).waitFor();
     same(await page.locator('#rows tr').count(), 7, 'machines');
-    await page.locator('#rows tr', { hasText: 'api-02' }).getByText('SSM not registered').waitFor();
-    same(await page.locator('.dot.up').getAttribute('title'), '3 tried OS 1', 'only blue in the demo attempt total');
-    same(await page.locator('#rows tr').first().locator('.name').innerText(), 'api-01', 'the machine with a problem is first');
+    await page.locator('#rows tr', { hasText: 'api-02' }).getByText('Stopped', { exact: true }).waitFor();
+    const web01 = page.locator('#rows tr', { hasText: 'web-01' });
+    same(await web01.locator('[data-l="Machine"]').innerText(), 'web-01', 'the name stands alone, without a role or a path');
+    same(await web01.locator('[data-l="Instance ID"]').innerText(), WEB1, 'the full ID has its own column');
+    same(/^Online\s+SSM \d+[sm] ago$/.test(await web01.locator('[data-l="Status"]').innerText()), true, 'online with the age of the SSM evidence');
+    const names = async () => (await page.locator('#rows .name').allInnerTexts()).join();
+    same(await names(), 'api-01,api-02,db-01,web-01,web-02,web-03,web-04', 'name order, whatever the state');
+    const problem = page.locator('#rows tr', { hasText: 'api-01' });
+    same((await problem.locator('.pill').allInnerTexts()).join(), 'Online,Needs attention', 'a problem in plain words');
+    same(await page.locator('#rows .problem').count(), 0, 'the list has no troubleshooting text');
     const reported = page.locator('#rows tr', { hasText: 'web-01' }).locator('.rail .image-os');
     same((await reported.allTextContents()).join(), 'Rocky Linux 9,Rocky Linux 10', 'one definition, two reported disk images');
     await page.locator('nav#nav .num').first().waitFor();
@@ -539,6 +573,15 @@ async function waitForServer() {
     await page.setViewportSize({ width: 390, height: 844 });
     same(await page.evaluate(() => document.documentElement.scrollWidth), 390, 'machines fit the phone');
     await shot('machines-mobile');
+    // The narrowest list with columns, and the width where the menu comes next to it.
+    for (const width of [861, 1101]) {
+      await page.setViewportSize({ width, height: 844 });
+      same(await page.evaluate(() => document.documentElement.scrollWidth), width, 'machines fit ' + width);
+      const cut = await page.locator('#fleet, #fleet tr, #rows td').evaluateAll(all => all.filter(e => e.scrollWidth > e.clientWidth).map(e => e.innerText));
+      same(cut.join(), '', 'no cell is cut off at ' + width);
+    }
+    await shot('machines-1101');
+    await page.setViewportSize({ width: 390, height: 844 });
     const disk = page.locator('#rows tr', { hasText: 'api-01' }).locator('.rail > span').nth(1);
     const imageRef = 'docker.io/config0/ec2-boot-image-ubuntu:26.04-stage2';
     same((await disk.getAttribute('title')).includes(imageRef), true, 'hover shows the image');
@@ -555,14 +598,68 @@ async function waitForServer() {
     await page.selectOption('#def', 'api');
     same(await page.locator('#rows tr').count(), 2, 'filter by definition');
     await page.selectOption('#def', '');
-    await page.locator('.chip', { hasText: 'Need you' }).click();
-    same(await page.locator('#rows tr').count(), 1, 'filter by state');
-    await page.locator('.chip', { hasText: 'All' }).click();
+    await page.fill('#q', 'needs attention');
+    same(await names(), 'api-01', 'find by the words in the list');
+    await page.fill('#q', '');
     await page.check('#pending');
     same(await page.locator('#rows tr').count(), 3, 'only with a pending request');
-    same((await page.locator('#rows tr .name').allInnerTexts()).sort().join('\n'), 'api-01\nweb-03\nweb-04', 'pending request machines');
+    same(await names(), 'api-01,web-03,web-04', 'pending request machines');
     await page.uncheck('#pending');
     same(await page.locator('#fleet input, .tools [data-act]').count(), 0, 'no machine selection or group actions');
+
+    // An old link that names a state shows every machine of its scope.
+    await open('#/machines?scope=teams/demo/app/web&state=needs', 'Machines');
+    await page.locator('#crumbs li:last-child').getByText('web', { exact: true }).waitFor();
+    same(await names(), 'web-01,web-02,web-03,web-04', 'a state in the URL hides no machine');
+    same(await page.locator('#count').innerText(), '4 machines', 'nothing is filtered');
+
+    // Equal names are in the order of the instance ID. A stopped machine keeps its state next to the mark.
+    await page.route('**/api/instances', async route => {
+      const response = await route.fetch();
+      const rows = (await response.json()).sort((a, b) => b.INSTANCE_ID.localeCompare(a.INSTANCE_ID));
+      rows.find(m => m.INSTANCE_ID === WEB2).NAME = 'web-01';
+      rows.find(m => m.INSTANCE_ID === API2).ERRORS = ['Missing image pair'];
+      rows.find(m => m.INSTANCE_ID === DB1).WARNINGS = ['Check the image pair'];
+      await route.fulfill({ response, json: rows });
+    });
+    await open('#/check', 'Bucket check');
+    await open('#/machines', 'Machines');
+    await page.locator('#rows .name').nth(6).waitFor();
+    same(await names(), 'api-01,api-02,db-01,web-01,web-01,web-03,web-04', 'name order does not depend on the API');
+    same((await page.locator('#rows [data-l="Instance ID"]').allInnerTexts()).slice(3, 5).join(), [WEB1, WEB2].join(), 'equal names by instance ID');
+    const pills = async name => (await page.locator('#rows tr', { hasText: name }).locator('.pill').allInnerTexts()).join();
+    same(await pills('api-02'), 'Stopped,Needs attention', 'a stopped machine with an error');
+    same(await pills('db-01'), 'Online,Needs attention', 'a machine with a warning');
+    same(await page.getByText('Missing image pair').count(), 0, 'the list does not explain the error');
+    await page.getByRole('button', { name: 'S3 map', exact: true }).click();
+    await page.locator('.map-machine', { hasText: 'api-02' }).getByText('Missing image pair').waitFor();
+    await page.unroute('**/api/instances');
+
+    // Only a running machine that Go calls Online is online. A machine without a name does not repeat its ID.
+    const states = [['running', 'Stale', 'SSM stale'], ['running', 'ConnectionLost', 'SSM connection lost'], ['running', 'not registered', 'SSM not registered'],
+      ['running', 'Unknown', 'SSM unknown'], ['running', null, 'SSM unknown'], ['stopped', 'Online', 'Stopped'], ['gone', 'Online', 'Gone']];
+    await page.route('**/api/instances', async route => {
+      const response = await route.fetch();
+      const rows = await response.json();
+      rows.forEach((m, i) => Object.assign(m, { NAME: i ? 'm-' + i : '', EC2_STATE: states[i][0], SSM: states[i][1], TEST: i }));
+      await route.fulfill({ response, json: rows });
+    });
+    await open('#/check', 'Bucket check');
+    await open('#/machines', 'Machines');
+    await page.locator('#rows .name', { hasText: 'm-6' }).waitFor();
+    same(await page.locator('#rows').getByText('Online').count(), 0, 'no other state is online');
+    for (const [i, [, , want]] of states.entries()) {
+      const row = page.locator('#rows tr', { hasText: i ? 'm-' + i : 'Unnamed' });
+      same(await row.locator('.pill').first().innerText(), want, 'state of row ' + i);
+    }
+    const unnamed = page.locator('#rows tr', { hasText: 'Unnamed' });
+    const unnamedID = await unnamed.locator('[data-l="Instance ID"]').innerText();
+    same((await unnamed.innerText()).split(unnamedID).length, 2, 'the ID is there once');
+    same(await unnamed.locator('.name').getAttribute('aria-label'), 'Unnamed, ' + unnamedID, 'the link still says which machine');
+    await page.unroute('**/api/instances');
+    await open('#/check', 'Bucket check');
+    await open('#/machines', 'Machines');
+    await page.locator('#rows .name', { hasText: 'web-02' }).waitFor();
     console.log('ok: machines');
 
     // Both views use the same fleet read.
@@ -576,6 +673,7 @@ async function waitForServer() {
     await map.getByText('s3://my-bucket').waitFor();
     same(await page.locator('#fleet, .tools [data-act]').count(), 0, 'map has no bulk actions');
     same(await map.locator('.name').count(), 7, 'all machines on map');
+    await map.locator('.map-machine', { hasText: 'api-01' }).getByText('Hold is not set.', { exact: false }).waitFor();
     const web = map.locator('.branch', { hasText: 'teams/demo/app/web/' });
     same(await web.locator('.name').count(), 4, 'machines sharing the web role');
     await shot('s3-map');
@@ -609,15 +707,13 @@ async function waitForServer() {
     same(await map.locator('.name').count(), 3, 'pending on the map');
     await page.selectOption('#def', 'web');
     same(await map.locator('.name').count(), 2, 'definition on the map');
-    await page.locator('.chip', { hasText: 'Moving' }).click();
-    same(await map.locator('.name').innerText(), 'web-04', 'state on the map');
+    same((await map.locator('.name').allInnerTexts()).join(), 'web-03,web-04', 'both filters on the map');
     await page.fill('#q', 'missing');
     await page.getByText('No machine matches.').waitFor();
     await page.fill('#q', 'teams/demo/app/web/');
     await listView.click();
-    same(await page.locator('#rows .name').innerText(), 'web-04', 'filters kept across views');
+    same(await names(), 'web-03,web-04', 'filters kept across views');
     await page.uncheck('#pending');
-    await page.locator('.chip', { hasText: 'All' }).click();
     await shot('machines-laptop');
     await mapView.press('Enter');
     page.off('request', recordMap);
@@ -630,13 +726,45 @@ async function waitForServer() {
     await page.setViewportSize({ width: 1400, height: 900 });
     console.log('ok: S3 map, paths, filters and navigation');
 
-    // Check: one finding
-    await open('#/check', 'Bucket check');
-    await page.locator('.finds li').first().waitFor();
-    same(await page.locator('.finds li').count(), 1, 'findings');
+    // Check reads the whole bucket. Its page is there at once, and nothing of the page before stays while the answer is held.
+    const checkPath = '**/api/check';
+    const finds = page.locator('.finds li');
+    const nav = name => page.locator(`#nav [data-page=${name}]`);
+    const held = [];
+    const holdCheck = async button => {
+      const asked = page.waitForRequest(checkPath);
+      await button.click();
+      await asked;
+      await page.locator('#main [role=status]').getByText('Checking…', { exact: true }).waitFor({ timeout: 5000 });
+      same(await page.locator('#main').locator('button, input, a, .finds').count(), 0, 'nothing old can be used during a check');
+      same(await page.locator('#main h1').innerText(), 'Bucket check', 'the heading during a check');
+      same(await page.locator('#crumbs').innerText(), 'Check', 'the breadcrumb during a check');
+      same(await page.title(), 'Check - ec2-install-boot', 'the title during a check');
+    };
+    const answerCheck = async () => {
+      const answered = page.waitForResponse(checkPath);
+      await held.at(-1).continue();
+      await (await answered).finished();
+    };
+    await open('#/definitions/web', 'web');
+    await page.route(checkPath, route => { held.push(route); });
+    await holdCheck(nav('check'));
+    await nav('definitions').click();
+    await page.locator('.card').first().waitFor();
+    await answerCheck();
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+    same(await page.locator('#main h1').innerText(), 'Definitions', 'a late check does not replace a later page');
+    same(await page.title(), 'Definitions - ec2-install-boot', 'a late check does not change a later title');
+    await holdCheck(nav('check'));
+    await answerCheck();
+    await finds.first().waitFor();
+    same(await finds.count(), 1, 'findings');
     await shot('check');
-    await page.getByRole('button', { name: 'Check again' }).click();
-    await page.locator('.finds li').first().waitFor();
+    await holdCheck(page.getByRole('button', { name: 'Check again' }));
+    await answerCheck();
+    await finds.first().waitFor();
+    same(held.length, 3, 'one read for each check');
+    await page.unroute(checkPath);
     console.log('ok: check');
 
     // The pages that are only read
@@ -665,18 +793,18 @@ async function waitForServer() {
     await page.locator('#script-body').waitFor();
     await shot('script');
     await open('#/machines/' + WEB1, 'web-01');
-    same(await page.locator('#s-values table').first().isVisible(), false, 'settings start folded');
-    await page.locator('#s-stage1[open] .kv').getByText(/rocky:9-stage1/).first().waitFor();
-    same(await page.locator('#s-request table').isVisible(), false, 'requests start folded');
+    await page.locator('#s-installation').getByText('Verified', { exact: true }).waitFor();
+    same(await page.locator('#s-disks').isVisible(), false, 'Details starts closed');
     await shot('machine');
     await page.locator('#theme').click();
     await shot('machine-light');
+    await page.locator('#s-details > summary').click();
+    await shot('machine-details-light');
     await page.locator('#theme').click();
-    await page.locator('#s-log summary').click();
-    await page.locator('#machine pre.lines.raw', { hasText: 'install is done' }).waitFor();
-    await page.locator('#s-values > summary').click();
-    await page.locator('#s-values tr', { hasText: 'rocky:9-stage2' }).first().waitFor();
-    await page.locator('#s-values > summary').click();
+    // Admins read the log and the settings from the utility. The page does not repeat them.
+    const admin = await instanceApi(WEB1);
+    same(admin.STATUS_LOG.join('\n').includes('install is done'), true, 'the API has the boot log');
+    same(admin.DISK1_STAGE2_IMAGE.endsWith('rocky:9-stage2'), true, 'the API has the settings of the disk');
 
     // An answer that comes after the operator has gone to another page draws nothing there
     const bootPath = '**/api/machines/' + WEB2 + '/boot';
@@ -866,11 +994,9 @@ async function waitForServer() {
 
     // The machine that failed shows its report
     await open('#/machines/' + API1, 'api-01');
-    await page.locator('#s-stage0[open] > summary', { hasText: 'Memory OS stayed' }).waitFor();
-    await page.locator('.tail', { hasText: 'stage 1 could not boot stage 2' }).waitFor();
-    await page.locator('#s-log summary').click();
-    await page.locator('#machine pre.lines.raw', { hasText: 'staying in the memory OS' }).waitFor();
-    same(await page.locator('.head .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
+    await page.locator('#s-attention.is-bad').waitFor();
+    same((await instanceApi(API1)).STATUS_LOG.join('\n').includes('stage 1 could not boot stage 2'), true, 'the API has the reason');
+    same(await page.locator('.actions .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
     console.log('ok: a failed machine');
 
     // Mocked instance show for disk 2 participation vs attachment (no writes).
@@ -895,16 +1021,17 @@ async function waitForServer() {
       await open('#/machines/' + WEB2, 'web-02');
       await routeWeb1Get(body => Object.assign(body, patch));
       await open('#/machines/' + WEB1, 'web-01');
+      await page.locator('#s-details > summary').click();
       await page.locator('#disk-2').waitFor();
       same(await page.locator('#disk-2').getByText('Not attached').count(), detached, 'disk 2 with ' + JSON.stringify(patch));
       await page.unroute(web1Api);
     }
-    // Without evidence no disk is active, and the page says why.
+    // Without evidence no disk has the arrow, and the page says why.
     await open('#/machines/' + WEB2, 'web-02');
     await routeWeb1Get(body => Object.assign(body, { ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'the last SSM ping is old' }));
     await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#s-disks').getByText('Nobody can tell which OS runs: the last SSM ping is old.').waitFor();
-    same(await page.locator('#s-disks .active').count(), 0, 'no disk is active without evidence');
+    await page.locator('#s-running').getByText('The last SSM ping is old.').waitFor();
+    same(await page.locator('#s-disks .current > *').count(), 0, 'no disk is current without evidence');
     await page.unroute(web1Api);
     console.log('ok: disk 2 and an unknown OS');
 
@@ -914,7 +1041,7 @@ async function waitForServer() {
     await open('#/machines/' + WEB2, 'web-02');
     await routeWeb1Get(body => Object.assign(body, restricted, { ERRORS: [], INSTALL_CHOICES: [{ disk: 1, refusal: missing }] }));
     await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#machine .note', { hasText: missing }).waitFor();
+    same(await page.locator('#machine').getByText(missing).count(), 0, 'only the dialog has the refusal');
     await page.locator('#machine-install').click();
     await dialog.getByText(missing).waitFor();
     same(await dialog.locator('input[name=disk]:enabled').count(), 0, 'no install without a verified role');

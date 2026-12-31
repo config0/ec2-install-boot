@@ -64,7 +64,6 @@ async function waitForServer() {
     await page.goto(BASE + hash);
     await page.locator('main h1', { hasText: heading }).first().waitFor();
   };
-  const statusLog = () => page.locator('#machine pre.lines.raw');
   const button = (name, exact = true) => page.getByRole('button', { name, exact });
   const press = name => dialog.getByRole('button', { name, exact: true }).click();
   // choose fills in the first dialog of Install or Boot. The second one has the preview and the confirmation.
@@ -77,11 +76,11 @@ async function waitForServer() {
   };
   // The page follows the request by itself, up to the one check of the installation that runs.
   const verified = async disk => {
-    await page.locator('.note.is-ok', { hasText: 'Verified. The running OS is the installation on disk ' + disk }).waitFor({ timeout: SLOW });
+    await page.locator(`.summary:has(#s-running .disk${disk}) #s-installation`).getByText('Verified', { exact: true }).waitFor({ timeout: SLOW });
     same((await calls()).filter(c => c.startsWith('ssm:')).length, 1, 'one check after the boot of disk ' + disk);
   };
   const inMemory = async () => {
-    await page.locator('#disk-0 .state', { hasText: 'Active' }).waitFor({ timeout: SLOW });
+    await page.locator('#s-running', { hasText: 'Hold' }).locator('.disk0').waitFor({ timeout: SLOW });
   };
   const installCalls = (id, disk, ...more) => [`s3:PutObject instances/${id}/disk${disk}/definition.env`, `s3:PutObject instances/${id}/boot/disk0`,
     ...more, `s3:PutObject instances/${id}/disk${disk}/nextboot`, `s3:PutObject instances/${id}/disk${disk}/install`, `ec2:RebootInstances ${id}`];
@@ -97,7 +96,8 @@ async function waitForServer() {
     await open('#/machines', 'Machines');
     const row = name => page.locator('#rows tr', { hasText: name });
     await row('story-01').waitFor();
-    has(await row('story-01').innerText(), 'Memory OS stayed', 'story 1: the state of the new machine');
+    has(await row('story-01').innerText(), 'Memory OS', 'story 1: the disk of the new machine');
+    await row('story-01').getByText('Online', { exact: true }).waitFor();
     same(await keys('instances/' + m1 + '/'), [`instances/${m1}/assigned/demo/app/default`, `instances/${m1}/boot/disk0`, `instances/${m1}/status`], 'story 1: the files of the new machine');
     has(await file(`instances/${m1}/status`), 'disk 0 has no stage 1', 'story 1: the status');
     same(await calls(), [], 'story 1: the list changed nothing');
@@ -131,7 +131,8 @@ async function waitForServer() {
     await dialog.getByText('Erase disk 1 on story-01?').waitFor();
     has(await dialog.innerText(), m1, 'story 3: the question has the id');
     has(await dialog.innerText(), 'All data on disk 1 will be permanently erased', 'story 3: the question says what is lost');
-    has(await dialog.innerText(), `${ROCKY}:${COMMIT}-10-stage2`, 'story 3: the question has the image');
+    same(await dialog.locator('code[title]').innerText(), `ec2-boot-image-rocky:${COMMIT}-10-stage2`, 'story 3: the entire release tag is visible');
+    has(await dialog.locator('code[title]').getAttribute('title'), `${ROCKY}:${COMMIT}-10-stage2`, 'story 3: full image reference');
     await press('Cancel');
     same(await calls(), [], 'story 3: cancel makes no call');
     same(
@@ -151,11 +152,8 @@ async function waitForServer() {
       'story 3: the memory OS recorded the install and cleared the request',
     );
     same(await file(`instances/${m1}/disk1/definition.env`), 'DEFINITION=rocky10\n', 'story 3: the definition of the disk');
-    await page.locator('#s-values > summary').click();
-    await page.locator('#s-values tr', { hasText: 'STAGE2_SCRIPTS' }).filter({ hasText: 'story-hello.sh' }).first().waitFor();
-    await page.locator('#s-stage1[open] #s-log summary').click();
-    await statusLog().waitFor();
-    has(await statusLog().innerText(), `installed ${ROCKY}:${COMMIT}-10-stage2`, 'story 3: the status log names the image');
+    const settings = await (await fetch(BASE + 'api/instances/' + m1)).json();
+    has(settings.DISK1_STAGE2_SCRIPTS, 'story-hello.sh', 'story 3: the script of the disk');
     has(await file(`instances/${m1}/status`), `installed ${ROCKY}:${COMMIT}-10-stage2`, 'story 3: the status file');
     done('story 3: install disk 1 and boot it, with cancel first');
 
@@ -170,14 +168,11 @@ async function waitForServer() {
       'hold is in S3: staying in the memory OS. No disk is touched',
       'story 4: the status',
     );
-    await page.locator('#s-stage0[open] #s-log[open] pre.raw').waitFor();
-    has(await statusLog().innerText(), 'hold is in S3', 'story 4: the status log on the page');
-    await page.locator('#s-log summary').click();
-    await page.locator('#s-stage0 .tail', { hasText: 'hold is in S3' }).waitFor();
     same((await keys('instances/' + m1 + '/')).includes(`instances/${m1}/hold`), true, 'story 4: hold is in S3');
     await choose('Boot', 1);
     await press('Reboot into disk 1');
     await page.locator('#s-progress').waitFor();
+    same(await page.locator('#s-attention').count(), 0, 'story 4: a normal boot needs no attention');
     has((await calls()).join(), `s3:DeleteObject instances/${m1}/hold`, 'story 4: the boot removes hold');
     await verified(1);
     same((await keys('instances/' + m1 + '/')).includes(`instances/${m1}/hold`), false, 'story 4: hold is gone');
@@ -214,7 +209,7 @@ async function waitForServer() {
     await verified(1);
     const disk1Before = await file(`instances/${m1}/disk1/installed.json`);
     has(disk1Before, `${ROCKY}:${COMMIT}-10-stage2`, 'story 6: the changed definition does not rename disk 1');
-    await page.locator('#disk-1', { hasText: 'Rocky Linux 10' }).waitFor();
+    await page.locator('#s-running', { hasText: 'Rocky Linux 10' }).waitFor();
     await choose('Install', 2, 'rocky10');
     await press('Erase disk 2, install Ubuntu 26.04 and reboot');
     await page.locator('#s-progress').waitFor();
@@ -309,6 +304,7 @@ async function waitForServer() {
     await page.locator('.note.is-ok').waitFor();
     has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');
+    await page.getByRole('button', { name: 'Check again' }).waitFor();
     const checkFresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/api/check') && r.status() === 200);
     await page.getByRole('button', { name: 'Check again' }).click();
     await checkFresh;

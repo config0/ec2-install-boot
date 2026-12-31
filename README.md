@@ -13,6 +13,40 @@ an installed OS.
 > You can leave the bucket in an inconsistent state or trigger an unexpected boot or disk wipe.
 > Run `ec2-install-boot check` before removing `hold` or rebooting.
 
+## Nuke and redo
+
+**Machines are replaceable. Do not debug or repeatedly repair one in production.** S3 holds the current
+intent, the reports and the identity of each installation. The Go utility enforces consistency.
+There is no database or detailed history to maintain.
+
+**Prove the image pair before production.** The operator does this work. This project's CI does not do it for
+your images, and an SSM connection alone proves nothing about your service.
+
+1. Build and test a matching stage 1 and stage 2 OCI image pair together in your CI.
+   Give both images commit tags that never move.
+2. Choose hardware that matches the image architecture and has the devices and drivers you tested.
+3. Prove install, boot and the service in dev, then in staging, on hardware that represents production.
+4. Promote the same pair, settings and scripts to production. Keep the tested definition available.
+   Give each changed script a new name. The installer reads scripts at install time, so replacing a script
+   in place would change what the old definition installs.
+
+**In production, ask one question. Does it work?** If not, a person chooses one of two recoveries.
+
+| Choice | What you do | When |
+|---|---|---|
+| **Level 2** | Pick one disposable OS disk. Wipe it and install a known working, tested image pair through the memory OS. Replace the OS volume first if it is faulty. | The memory OS works and the hardware is good. |
+| **Level 0** | Replace the whole EC2 instance from a known good, compatible AMI. | Level 2 failed. Go straight here for bad hardware, an architecture mismatch or an unavailable disk 0. |
+
+The levels are policy names. They are not boot stages, disk numbers, commands or automation.
+Never wipe shared data to recover an OS. Reinstalling or rolling back an OS does not roll back data.
+
+For example, someone pairs an x86_64 (x64) OCI image with an ARM64 EC2 instance. The image cannot run there.
+Do not debug the production machine. Start over with a tested x86_64 Nitro instance and the matching AMI.
+This project does not support ARM guests.
+
+If a problem repeats, investigate it upstream in the image, the CI or the hardware selection.
+[Recover a broken machine](#recover-a-broken-machine) has the commands.
+
 ## Laptop quick start
 
 With Docker running, [install and test the CLI](#install-from-docker-hub) or give your agent
@@ -27,8 +61,9 @@ definition, and confirm. To return to Rocky, press **Boot** and choose disk **1*
 The memory OS lives on disk 0. The optional shared data volume uses the label `PERSISTENT` and
 mounts at `/data`. It has no boot number.
 
-Before deploying a new OCI image pair across a fleet, use the Go utility to install and boot the pair on a
-[disposable test instance](docs/aws-test-plan.md). Verify the application and recovery through the memory OS.
+Before a new OCI image pair reaches production, use the Go utility to install and boot it on a
+[disposable test instance](docs/aws-test-plan.md) in dev, then in staging. Verify the application and recovery
+through the memory OS. Then [promote the same pair](#nuke-and-redo).
 
 Use a new x86 Nitro instance from this project's AMI with at least 2 GB of RAM and
 [the required permissions](#iam-permissions). The AMI provides disk 0 and disk 1 (`/dev/sdb`).
@@ -94,8 +129,9 @@ After preparation, `workflow setup` wipes every attached OS disk and boots disk 
 `--definition` replaces each target disk's settings with the named definition. Setup, deploy and boot workflows
 each write the request and reboot the instance once through EC2.
 `--no-wait` skips waiting for status and SSM after requesting the reboot. Follow progress with
-`ec2-install-boot workflow watch i-0abc123`. For recovery, `ec2-install-boot workflow repair i-0abc123`
-sets `hold` and reboots into the memory OS with SSM, leaving both OS volumes untouched.
+`ec2-install-boot workflow watch i-0abc123`. `ec2-install-boot workflow repair i-0abc123` sets `hold` and
+reboots into the memory OS with SSM, leaving both OS volumes untouched. It repairs nothing by itself.
+When a machine does not work, [reinstall or replace it](#recover-a-broken-machine).
 
 ## The three stages
 
@@ -658,8 +694,46 @@ Enable bucket versioning to retain prior object versions. Restoring request file
 
 ## Recover a broken machine
 
-Every boot reads S3 in stage 1 or the memory OS. Start with `ec2-install-boot instance show i-0abc123` or
-`ec2-install-boot workflow i-0abc123`. `STATUS` is `runs`, `stays`, or `starts` from `instances/<id>/status`.
+Follow [nuke and redo](#nuke-and-redo). Do not debug the installed OS on a production machine. Run
+`ec2-install-boot instance show i-0abc123` once. If `ERRORS` names a mistake in S3, or S3 or the registry is
+down, fix that first. A reinstall does not help there. Otherwise choose Level 2 or Level 0.
+
+**Level 2. Wipe one OS disk and install a tested pair**
+
+1. Choose a disk that holds only a disposable OS. Confirm that nothing you need is on it.
+   If the broken OS is running and you have two OS disks, the UI offers only the other disk for installation.
+   To keep the other disk intact, choose **Boot** first. Start the working OS or disk 0, then install on the broken disk.
+2. Only if the OS volume is faulty, swap it. Run `workflow repair` to reach the memory OS under hold, detach the faulty
+   volume and attach a blank one under [the same device name](#os-disks-and-labels).
+3. Name the disk and a definition with a pair that already works in production or passed staging. S3 does not record
+   which pair last worked, so keep a definition with pinned tags for it and keep both images in the registry.
+
+This example assumes that disk 1 holds the broken OS. Name your own disk.
+
+```sh
+ec2-install-boot workflow deploy i-0abc123 --disk 1 --definition web-v41
+ec2-install-boot instance verify i-0abc123
+```
+
+Deploy goes through the memory OS by itself. It stops and asks for `--yes` when the wipe may hit the running OS.
+Read the warning before you add it. Then check the service, because `instance verify` proves only which OS runs.
+If the machine still does not work, go to Level 0. Do not keep reinstalling.
+
+**Level 0. Replace the EC2 instance**
+
+1. If you use shared data, confirm that its volume survives termination of the old instance.
+2. Launch a new x86_64 Nitro instance from a known good, compatible AMI, in the Availability Zone of the data volume.
+   [Enroll and assign it](#deploy-and-roll-back). It has a new instance ID. Leave the old ID in `used/`.
+3. Stop the old instance, then move the data volume to the new one if you use one.
+4. Install the tested pair, run `instance verify` and check the service with its data.
+5. Move the traffic, then terminate the old instance.
+
+The rest of this section is reference for the commands and the reports.
+
+**Read the state**
+
+Every boot reads S3 in stage 1 or the memory OS. `ec2-install-boot instance show i-0abc123` and
+`ec2-install-boot workflow i-0abc123` show it. `STATUS` is `runs`, `stays`, or `starts` from `instances/<id>/status`.
 `STATUS_LOG` is the tail of the boot service. `STATE` and `ERRORS` say whether the request in S3 is valid.
 
 **Reach the memory OS with SSM and leave OS disks alone**
@@ -670,10 +744,10 @@ lists `workflow boot`, `workflow deploy`, or `workflow resume` as next steps.
 
 `ec2-install-boot instance hold i-0abc123 --reboot` does the same hold write when you prefer the `instance` command.
 
-**After repair of a verified assignment, pick a next step once preparation is complete**
+**From the memory OS, pick the next step for a verified assignment once preparation is complete**
 
-- Boot the previous OS without reinstalling (rollback). `ec2-install-boot workflow boot i-0abc123 --disk 1` cancels pending installs on both disks.
-- Wipe one disk and install again. `ec2-install-boot workflow deploy i-0abc123 --disk 2 --definition web-v42`
+- Wipe one disk and install a tested pair with `workflow deploy`, as in Level 2.
+- Undo a deployment by booting the other OS that still works. `ec2-install-boot workflow boot i-0abc123 --disk 1` cancels pending installs on both disks.
 - Continue what S3 already asks. `ec2-install-boot workflow resume i-0abc123` clears `hold` when it is set. Use
   `--yes` to confirm a pending install. After a partial failure, resume retries the remaining install even without a hold.
 
@@ -699,9 +773,8 @@ Run `workflow watch` afterward to follow the same request.
 
 **Typical symptoms**
 
-- Stage 2 hangs or never answers SSM after it should be up. Use `workflow repair`, inspect on the memory OS, then
-  `workflow deploy` to the bad disk or `workflow boot` to the good one.
-- `STATUS` is `stays` and `STATUS_LOG` says stage 1 could not start the OS. Fix settings or redeploy that disk.
+- Stage 2 hangs or never answers SSM after it should be up. Use Level 2 on that disk.
+- `STATUS` is `stays` and `STATUS_LOG` says stage 1 could not start the OS. Use Level 2 on that disk.
 - EC2 refused the reboot after the request was written. The request is still in S3, and an install in it wipes its disk
   at any later reboot. Reboot again with `workflow resume`, or cancel it with `instance boot ID --disk 0`.
 - `STATUS` is `runs` and `STATUS_LOG` names the first registry or S3 error, such as `connection refused`,
@@ -711,9 +784,9 @@ Run `workflow watch` afterward to follow the same request.
   scans the bucket and names broken requests on live instances.
 - Many machines stuck in the memory OS after you changed a definition or script. Run `check`.
 - The machine flips between stage 1 and the memory OS. `workflow repair` or `instance hold` stops the loop at the
-  next memory OS pass.
-- No new status and no SSM progress ten minutes after reboot. Treat as failed watch. `workflow repair` again. If the
-  memory OS never appears, stage 1 or GRUB on disk 0 may be broken. Rebuild the instance from the AMI.
+  next memory OS pass. Then use Level 2.
+- No new status and no SSM progress ten minutes after reboot. Treat as failed watch. If the memory OS does not
+  appear after one `workflow repair`, stage 1, GRUB or the hardware may be broken. Use Level 0.
 
 ## The UI
 
@@ -732,8 +805,13 @@ The pictures show made-up machines of `task ui-demo`.
 
 ![Machines](docs/images/machines.png)
 
-The list shows the last boot report, the boot requested in S3, disk definitions and pending requests.
-Rows that need you come first. Check the SSM status and ping age separately from the boot report.
+The list shows the name, the instance ID, the status, the disks and what is pending. Machines are in the order of their names.
+
+* **Online** means that EC2 runs the machine and its SSM agent answered in the last 10 minutes. **SSM 4m ago** below it is the time since that answer.
+  The memory OS answers SSM too, so Online says nothing about the installed OS or its services. Other machines show **Stopped**,
+  **SSM stale**, **SSM not registered** or a similar status.
+* **Needs attention** marks a machine with a problem. The S3 map and `ec2-install-boot instance show ID` have the reason.
+* **Disks** shows the last reported disk and the next one. **Pending** shows a hold, an install or a boot that waits, the preparation or work in progress.
 
 Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
 links to its machines through membership. Each machine's files live under `instances/<instance id>/`.
@@ -743,24 +821,32 @@ Click a row in the list or a machine name on the map to open one machine. Switch
 
 ![S3 map grouping the demo machines by role](docs/images/s3-map.png)
 
-**Read a machine's last report.** Open a machine to compare the last reported disk with the next request in S3.
-`in sync` means the report matches the request and nothing newer is waiting. A matching report and a recent
-SSM ping still leave [the installed OS and application to verify](#deploy-and-roll-back).
+**Read one machine.** Open a machine to see what runs, what boots next and whether the installation was verified.
 
-The top of the page shows disk 0 and each OS disk with the OS that is installed on it. It cannot be changed there.
-**Active** marks the disk that runs now. Without a fresh report and a fresh SSM ping nothing is marked, and the page
-says why. An install that waits in S3 is a line of its own. A change of a definition does not change what is installed.
+```text
+keeper-01      i-example
+Running        Rocky Linux 10   Disk 1 · Blue
+Next boot      Disk 2 · Green
+Installation   Verified
 
-The page opens the stage associated with the last report. Without a report, all three stages start closed.
-Click a stage to inspect it. Opening a stage leaves the boot request unchanged.
+          [ Install ]   [ Boot ]
 
-* Stage 0 shows disk 0 reports and the configured install scripts. A `runs` report while S3 requests an OS disk leaves the boot unconfirmed. Stage 1 can also send `runs` before returning to the memory OS.
-* Stage 1 shows which disk it tried to start and the configured boot settings.
-* Stage 2 shows the last reported and configured OS images and the configured boot scripts. Stage 2 sends no boot report.
+> Details
+```
+
+* **Running** is the OS that runs now. Without a fresh report and a fresh SSM ping it says **Unknown** and why.
+* **Next boot** is there only when it differs from what runs, or while a request is not complete. During an install it is the disk that boots after it.
+* **Pending install** names the disk that will be erased and the new OS. It stays there as long as the request is in S3, also on a stopped machine.
+* **Installation** is [Verified, Mismatch or Unverified](#the-status). After a mismatch the page does not name the recorded OS as the running one.
+* **Needs attention** marks a problem and gives no reason. It warns when a request that failed may still run, or a pending install may still erase its disk.
+  `ec2-install-boot instance show ID` prints the reasons and the boot log.
+
+**Details** starts closed. It shows disk 0 and each OS disk with the installed OS, the image and the installation ID. An arrow marks the
+disk that runs. Disk 0 is always purple, disk 1 blue and disk 2 green. Hover an image to see its full reference. **Configured definition**
+opens the definition of that disk. A change of a definition does not change what is installed.
 
 The page reads the machine again by itself, every 3 seconds during a request and every 30 seconds otherwise.
-The report age measures time since the upload to S3. The SSM ping age measures time since the agent last contacted SSM.
-Neither age measures how long an install has been running.
+The files of the machine are on the S3 map under **Paths**. The CLI shows their content, the resolved settings and the scripts.
 
 **Teams, applications and roles.** Open **Teams** and press **Add team**. Open the team to add an application, and the
 application to add a role with its shared definition. Each page adds one child to the parent that is open, and deletes
@@ -810,8 +896,10 @@ and open it again. While a request is in progress both buttons are off. A reques
 its install in S3, and the page then says that the disk may be wiped at the next boot. If EC2 refuses the reboot, the
 request also stays in S3, and the page waits up to 10 minutes before it offers another action.
 
-When an installed OS runs, the page asks it once per boot which installation it is, as `instance verify` does, and shows
-[Verified, Mismatch or Unverified](#the-status).
+When an installed OS runs, the page asks it once per boot which installation it is, as `instance verify` does.
+A verified installation says nothing about its services. They need their own check.
+
+**Check** reads the whole bucket. Its page says **Checking…** until the answer is there, and you can leave it meanwhile.
 
 **Everything else is in the CLI**: hold without a reboot, both disks at once, a reboot alone, settings of one disk, batches.
 Open `#/machines?def=NAME` to find the machines that reference a definition.
@@ -1306,8 +1394,8 @@ ec2-install-boot workflow watch i-0abc123
 
 Use `ec2-install-boot instance list --definition web-v41 --ids` to find running instances that use the
 definition on **either** OS disk. Check which disk runs on every machine before choosing a target.
-Try the new pair on one machine first. Check [status](#the-status), the latest SSM ping and application
-health before continuing.
+Roll out only a pair that [passed staging](#nuke-and-redo), and start with one production machine.
+Check [status](#the-status), the latest SSM ping and application health before continuing.
 
 Batch installs require `--yes`. The CLI checks the batch before starting, then writes and reboots one
 machine at a time. An error partway through leaves earlier changes in place. Inspect each request before
@@ -1445,5 +1533,6 @@ EBS name selection for blank disks is tested with fixtures. QEMU uses a labelled
 The earlier single-OS layout ran on a `t3.small` in ap-northeast-1 on 2026-12-25, including ENA, private
 ECR and SSM Run Command. Those results do not establish that the two-disk layout works on EC2.
 Real IAM policies, a new AMI, live SSM sessions and long-running workloads still need validation.
+These tests do not replace [your own proof in dev and staging](#nuke-and-redo).
 
 License: Apache License 2.0, see [LICENSE](LICENSE).
