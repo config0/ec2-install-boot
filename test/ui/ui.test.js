@@ -138,7 +138,7 @@ async function waitForServer() {
     const pair = 'keeper-01,keeper-02';
     const check = async (name, names) => {
       await page.locator('#crumbs li:last-child').getByText(name, { exact: true }).waitFor();
-      same((await page.locator('#rows .name').allInnerTexts()).sort().join(), names, name + ' machines');
+      same((await page.locator('#rows .name').allInnerTexts()).join(), names, name + ' machines in name order');
       same(await nav.locator('[aria-current=page]').getAttribute('aria-label'), name, name + ' selected');
     };
     try {
@@ -160,9 +160,8 @@ async function waitForServer() {
       same(reads, 1, 'navigation reuses the list');
       same((await nav.locator('[aria-expanded=true] .num').allInnerTexts()).join(), '7,6,4', 'assigned, team and application totals');
       same(await item('keeper').locator('.num').innerText(), '2', 'role total');
-      same((await page.locator('.chip b').allInnerTexts()).join(), '2,2,0,0,0,0', 'state totals are local to the role');
+      same(await page.locator('#count').innerText(), '2 machines', 'the count is local to the role');
       same((await page.locator('#def option').allTextContents()).join(), 'All definitions,keeper', 'only role definitions');
-      same(await page.locator('.dot.up').getAttribute('title'), '1 tried OS 1, 1 tried OS 2', 'both attempted disks');
       await page.mouse.move(0, 0);
       await shot('teams');
       same(await page.locator('#rows button').count(), 0, 'the disks in the list can only be read');
@@ -300,11 +299,13 @@ async function waitForServer() {
     const row = name => page.locator('.map-machine, #rows tr', { hasText: name });
     const boot = name => row(name).locator('.boot');
     const checkBoot = async () => {
+      const onMap = await page.locator('.s3-map').count() === 1;
       const visible = async (name, text) => same(await boot(name).getByText(text, { exact: true }).isVisible(), true, name + ' shows ' + text);
       for (const name of ['api-01', 'api-03', 'web-03', 'web-04']) await visible(name, 'Last 0 · Memory OS');
       for (const name of ['db-01', 'web-01', 'web-02']) {
         await visible(name, name === 'web-02' ? 'Last 2' : 'Last 1');
-        same(await row(name).locator('.pill').innerText(), name === 'web-02' ? 'Stage 1 tried OS 2' : 'Stage 1 tried OS 1', 'stage 1 attempts');
+        same(await row(name).locator('.pill').innerText(),
+          !onMap ? 'Boot unconfirmed' : name === 'web-02' ? 'Stage 1 tried OS 2' : 'Stage 1 tried OS 1', 'stage 1 attempts');
         same(await boot(name).getByText(/^Next /).count(), 0, name + ' shows a single matched disk');
       }
       same(await boot('db-01').getByText('2', { exact: true }).count(), 0, 'single disk has no second slot');
@@ -339,7 +340,6 @@ async function waitForServer() {
         'db-01': 'disk1', 'web-01': 'disk1', 'web-02': 'disk2', 'web-03': 'hold', 'web-04': 'install',
         'web-05': 'clock', 'api-01': 'warn', 'api-02': 'stop', 'api-03': 'ram',
       })) same(await row(name).locator('.pill use').getAttribute('href'), '#i-' + glyph, name + ' phase');
-      same(await page.locator('.dot.up').getAttribute('title'), '2 tried OS 1, 1 tried OS 2', 'matching attempts exclude queued requests');
       const web = page.locator('.branch', { hasText: 'teams/demo/app/web/' });
       same(await web.locator('.bar').getAttribute('aria-label'), '1 tried OS 1, 1 tried OS 2, 1 moving, 2 waiting', 'web summary');
       await checkBoot();
@@ -527,8 +527,11 @@ async function waitForServer() {
     await page.locator('#rows tr').nth(6).waitFor();
     same(await page.locator('#rows tr').count(), 7, 'machines');
     await page.locator('#rows tr', { hasText: 'api-02' }).getByText('SSM not registered').waitFor();
-    same(await page.locator('.dot.up').getAttribute('title'), '3 tried OS 1', 'only blue in the demo attempt total');
-    same(await page.locator('#rows tr').first().locator('.name').innerText(), 'api-01', 'the machine with a problem is first');
+    const names = async () => (await page.locator('#rows .name').allInnerTexts()).join();
+    same(await names(), 'api-01,api-02,db-01,web-01,web-02,web-03,web-04', 'name order, whatever the state');
+    const problem = page.locator('#rows tr', { hasText: 'api-01' });
+    same(await problem.locator('.pill').innerText(), 'Needs attention', 'a problem in plain words');
+    same(await page.locator('#rows .problem').count(), 0, 'the list has no troubleshooting text');
     const reported = page.locator('#rows tr', { hasText: 'web-01' }).locator('.rail .image-os');
     same((await reported.allTextContents()).join(), 'Rocky Linux 9,Rocky Linux 10', 'one definition, two reported disk images');
     await page.locator('nav#nav .num').first().waitFor();
@@ -555,14 +558,45 @@ async function waitForServer() {
     await page.selectOption('#def', 'api');
     same(await page.locator('#rows tr').count(), 2, 'filter by definition');
     await page.selectOption('#def', '');
-    await page.locator('.chip', { hasText: 'Need you' }).click();
-    same(await page.locator('#rows tr').count(), 1, 'filter by state');
-    await page.locator('.chip', { hasText: 'All' }).click();
+    await page.fill('#q', 'needs attention');
+    same(await names(), 'api-01', 'find by the words in the list');
+    await page.fill('#q', '');
     await page.check('#pending');
     same(await page.locator('#rows tr').count(), 3, 'only with a pending request');
-    same((await page.locator('#rows tr .name').allInnerTexts()).sort().join('\n'), 'api-01\nweb-03\nweb-04', 'pending request machines');
+    same(await names(), 'api-01,web-03,web-04', 'pending request machines');
     await page.uncheck('#pending');
     same(await page.locator('#fleet input, .tools [data-act]').count(), 0, 'no machine selection or group actions');
+
+    // An old link that names a state shows every machine of its scope.
+    await open('#/machines?scope=teams/demo/app/web&state=needs', 'Machines');
+    await page.locator('#crumbs li:last-child').getByText('web', { exact: true }).waitFor();
+    same(await names(), 'web-01,web-02,web-03,web-04', 'a state in the URL hides no machine');
+    same(await page.locator('#count').innerText(), '4 machines', 'nothing is filtered');
+
+    // Equal names are in the order of the instance ID. A stopped machine keeps its state next to the mark.
+    await page.route('**/api/instances', async route => {
+      const response = await route.fetch();
+      const rows = (await response.json()).sort((a, b) => b.INSTANCE_ID.localeCompare(a.INSTANCE_ID));
+      rows.find(m => m.INSTANCE_ID === WEB2).NAME = 'web-01';
+      rows.find(m => m.INSTANCE_ID === API2).ERRORS = ['Missing image pair'];
+      rows.find(m => m.INSTANCE_ID === DB1).WARNINGS = ['Check the image pair'];
+      await route.fulfill({ response, json: rows });
+    });
+    await open('#/check', 'Bucket check');
+    await open('#/machines', 'Machines');
+    await page.locator('#rows .name').nth(6).waitFor();
+    same(await names(), 'api-01,api-02,db-01,web-01,web-01,web-03,web-04', 'name order does not depend on the API');
+    same((await page.locator('#rows .mono.sub').allInnerTexts()).slice(3, 5).join(), [WEB1, WEB2].join(), 'equal names by instance ID');
+    const pills = async name => (await page.locator('#rows tr', { hasText: name }).locator('.pill').allInnerTexts()).join();
+    same(await pills('api-02'), 'Stopped,Needs attention', 'a stopped machine with an error');
+    same(await pills('db-01'), 'Boot unconfirmed,Needs attention', 'a machine with a warning');
+    same(await page.getByText('Missing image pair').count(), 0, 'the list does not explain the error');
+    await page.getByRole('button', { name: 'S3 map', exact: true }).click();
+    await page.locator('.map-machine', { hasText: 'api-02' }).getByText('Missing image pair').waitFor();
+    await page.unroute('**/api/instances');
+    await open('#/check', 'Bucket check');
+    await open('#/machines', 'Machines');
+    await page.locator('#rows .name', { hasText: 'web-02' }).waitFor();
     console.log('ok: machines');
 
     // Both views use the same fleet read.
@@ -576,6 +610,7 @@ async function waitForServer() {
     await map.getByText('s3://my-bucket').waitFor();
     same(await page.locator('#fleet, .tools [data-act]').count(), 0, 'map has no bulk actions');
     same(await map.locator('.name').count(), 7, 'all machines on map');
+    await map.locator('.map-machine', { hasText: 'api-01' }).getByText('Hold is not set.', { exact: false }).waitFor();
     const web = map.locator('.branch', { hasText: 'teams/demo/app/web/' });
     same(await web.locator('.name').count(), 4, 'machines sharing the web role');
     await shot('s3-map');
@@ -609,15 +644,13 @@ async function waitForServer() {
     same(await map.locator('.name').count(), 3, 'pending on the map');
     await page.selectOption('#def', 'web');
     same(await map.locator('.name').count(), 2, 'definition on the map');
-    await page.locator('.chip', { hasText: 'Moving' }).click();
-    same(await map.locator('.name').innerText(), 'web-04', 'state on the map');
+    same((await map.locator('.name').allInnerTexts()).join(), 'web-03,web-04', 'both filters on the map');
     await page.fill('#q', 'missing');
     await page.getByText('No machine matches.').waitFor();
     await page.fill('#q', 'teams/demo/app/web/');
     await listView.click();
-    same(await page.locator('#rows .name').innerText(), 'web-04', 'filters kept across views');
+    same(await names(), 'web-03,web-04', 'filters kept across views');
     await page.uncheck('#pending');
-    await page.locator('.chip', { hasText: 'All' }).click();
     await shot('machines-laptop');
     await mapView.press('Enter');
     page.off('request', recordMap);

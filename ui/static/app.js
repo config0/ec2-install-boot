@@ -149,8 +149,9 @@ function ask({ title, parts = [], ok, danger, ready }) {
 }
 
 /* ---------- the states of a machine, from what the API says ---------- */
-const GROUPS = { up: 'Boot attempts', moving: 'Moving', parked: 'Waiting', needs: 'Need you', off: 'Off or unknown' };
 const OS = { disk1: 'OS 1', disk2: 'OS 2' };
+// The parts of a bar on the map and on a definition, in this order.
+const BAR_PARTS = { disk1: 'tried OS 1', disk2: 'tried OS 2', moving: 'moving', parked: 'waiting', needs: 'need you', off: 'off or unknown' };
 
 const errorsOf = m => [].concat(m.ERRORS || []).filter(Boolean);
 const warningsOf = m => [].concat(m.WARNINGS || []).filter(Boolean);
@@ -325,8 +326,25 @@ function stateOf(m) {
   return { label, group, glyph, tone: group === 'up' ? m.CURRENT_BOOT : group };
 }
 
-function pill(m) {
+// The list says only that a machine needs attention. The map and the machine page say why.
+// A report of stage 1 does not prove that the OS booted.
+function fleetState(m) {
   const s = stateOf(m);
+  if (s.group === 'needs') return { ...s, label: 'Needs attention' };
+  if (s.group === 'up') return { ...s, label: 'Boot unconfirmed', glyph: 'boot', tone: 'moving' };
+  return s;
+}
+
+const needsAttention = m => stateOf(m).group === 'needs' || errorsOf(m).length > 0 || warningsOf(m).length > 0;
+
+// A machine that is off, or has only a warning, keeps its state and gets the mark next to it.
+function fleetStatus(m) {
+  const s = fleetState(m);
+  return [pill(m, s), ssm(m), s.group !== 'needs' && needsAttention(m) &&
+    h('span', { class: 'pill needs' }, icon('warn'), 'Needs attention')];
+}
+
+function pill(m, s = stateOf(m)) {
   return h('span', { class: 'pill ' + s.tone + ' phase-' + s.glyph,
     title: s.group === 'up' ? 'Stage 1 reported a boot attempt matching S3. Stage 2 is unverified.' : null },
     icon(s.glyph), s.label);
@@ -343,22 +361,19 @@ function filePills(m) {
 
 // Count the Stage 1 attempts matching the request, split by disk.
 function stateCounts(rows) {
-  const count = { '': rows.length, disk1: 0, disk2: 0 };
+  const count = {};
   for (const m of rows) {
     const { tone } = stateOf(m);
     count[tone] = (count[tone] || 0) + 1;
   }
-  count.up = count.disk1 + count.disk2;
   return count;
 }
 
-function bar(count, disksOnly = false) {
-  const kinds = disksOnly ? Object.keys(OS) : Object.keys(GROUPS).flatMap(g => g === 'up' ? Object.keys(OS) : g);
-  const parts = kinds.filter(g => count[g]);
-  const describe = g => count[g] + ' ' + (OS[g] ? 'tried ' + OS[g] : GROUPS[g].toLowerCase());
+function bar(count) {
+  const parts = Object.keys(BAR_PARTS).filter(g => count[g]);
+  const describe = g => count[g] + ' ' + BAR_PARTS[g];
   const summary = parts.map(describe).join(', ') || 'No machines';
-  return h('span', disksOnly ? { class: 'dot up', title: summary, 'aria-hidden': 'true' }
-    : { class: 'bar', role: 'img', 'aria-label': summary },
+  return h('span', { class: 'bar', role: 'img', 'aria-label': summary },
     parts.map(g => h('span', { class: g, style: 'flex:' + count[g], title: describe(g) })));
 }
 
@@ -697,8 +712,6 @@ function teamAdmin(scope) {
 }
 
 /* ---------- Machines ---------- */
-const GROUP_ORDER = ['needs', 'moving', 'parked', 'up', 'off'];
-
 // Both roles and instances have prefixes at the root of the bucket. The branch
 // between them shows a membership reported by Go, not a nested S3 path.
 const rolePrefix = m => m.ROLE_ID && m.ROLE ? 'teams/' + m.ROLE + '/' : '';
@@ -807,20 +820,18 @@ async function machinesPage(params, reuse) {
     return { title, crumbs, node };
   }
   const view = {
-    layout: params.get('view') === 'map' ? 'map' : 'list', state: params.get('state') || '',
+    layout: params.get('view') === 'map' ? 'map' : 'list',
     q: params.get('q') || '', def: params.get('def') || '', pending: params.get('pending') === '1',
   };
   const defs = [...new Set(rows.flatMap(m => definitionsOf(m)))].sort();
-  const sorted = [...rows].sort((a, b) => GROUP_ORDER.indexOf(stateOf(a).group) - GROUP_ORDER.indexOf(stateOf(b).group) || label(a).localeCompare(label(b)));
+  const sorted = [...rows].sort((a, b) => label(a).localeCompare(label(b)) || a.INSTANCE_ID.localeCompare(b.INSTANCE_ID));
   const tools = h('div', { class: 'tools' });
   const count = h('span', { class: 'end', id: 'count', role: 'status' });
-  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Show machines by state' });
   const tbody = h('tbody', { id: 'rows' });
   const results = h('div');
   const table = h('table', { class: 'tbl', id: 'fleet' }, h('caption', { class: 'sr' }, 'Machines'),
     h('thead', {}, h('tr', {},
-      ['Machine', 'State', 'Disks', 'Hold / install'].map(t => h('th', { scope: 'col' }, t)), h('td'),
-      h('th', { class: 'sr', scope: 'col' }, 'Problems'))), tbody);
+      ['Machine', 'State', 'Disks', 'Hold / install'].map(t => h('th', { scope: 'col' }, t)), h('td'))), tbody);
   const layouts = h('div', { class: 'layouts', role: 'group', 'aria-label': 'Machines view' });
   for (const [value, title] of [['list', 'List'], ['map', 'S3 map']]) {
     layouts.append(h('button', { type: 'button', value, onclick: () => {
@@ -832,11 +843,11 @@ async function machinesPage(params, reuse) {
   }
 
   const shown = () => sorted.filter(m => {
-    const s = stateOf(m);
     const text = [label(m), ...Object.values(machinePaths(m)).flat(), rolePrefix(m), m.ROLE_ID,
-      ...definitionsOf(m).map(definitionPrefix), s.label, m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
+      ...definitionsOf(m).map(definitionPrefix), stateOf(m).label, fleetState(m).label, needsAttention(m) ? 'Needs attention' : '',
+      m.STATUS, m.SYNC, m.CURRENT_BOOT, m.REQUESTED_BOOT,
       m.DISK1, m.DISK2, m.NEXTBOOT, ...errorsOf(m), ...warningsOf(m)].join(' ').toLowerCase();
-    return (!view.state || s.group === view.state) && (!view.def || definitionsOf(m).includes(view.def)) &&
+    return (!view.def || definitionsOf(m).includes(view.def)) &&
       (!view.pending || pendingRequest(m)) && text.includes(view.q.toLowerCase().trim());
   });
 
@@ -844,7 +855,6 @@ async function machinesPage(params, reuse) {
     const p = new URLSearchParams();
     if (scope !== null) p.set('scope', scope);
     if (view.layout === 'map') p.set('view', 'map');
-    if (view.state) p.set('state', view.state);
     if (view.q) p.set('q', view.q);
     if (view.def) p.set('def', view.def);
     if (view.pending) p.set('pending', '1');
@@ -863,7 +873,6 @@ async function machinesPage(params, reuse) {
 
   const draw = () => {
     const list = shown();
-    for (const chip of chips.children) chip.setAttribute('aria-pressed', String(view.state === chip.value));
     for (const button of layouts.children) button.setAttribute('aria-pressed', String(view.layout === button.value));
     count.textContent = list.length === rows.length ? plural(list.length, 'machine') : `${list.length} of ${rows.length} shown`;
     if (view.layout === 'map') {
@@ -876,26 +885,20 @@ async function machinesPage(params, reuse) {
       h('td', { 'data-l': 'Machine' }, link(machineHref(m), label(m), 'name'), h('span', { class: 'sub mono', title: m.INSTANCE_ID }, m.INSTANCE_ID),
         scope !== 'teams/' + m.ROLE && h('span', { class: 'sub role', title: m.ROLE || membership(m) }, m.ROLE || membership(m)),
         m.PREPARING && h('span', { class: 'tag' }, 'Preparing')),
-      h('td', { 'data-l': 'State' }, pill(m), ssm(m)),
+      h('td', { 'data-l': 'State' }, fleetStatus(m)),
       h('td', { 'data-l': 'Disks' }, bootSummary(m)),
       h('td', { 'data-l': 'Hold / install' }, filePills(m)),
       h('td', { class: 'c-act' }, m.EC2_STATE === 'terminated' ? actionButton({ class: 'btn sm', onclick: () => forgetMachine(m) }, 'Forget')
-        : icon('right')),
-      h('td', { 'data-l': 'Problems' }, issueLines(m)))));
-    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 6, class: 'none' }, 'No machine matches.')));
+        : icon('right')))));
+    if (!list.length) tbody.replaceChildren(h('tr', {}, h('td', { colSpan: 5, class: 'none' }, 'No machine matches.')));
   };
   const openRow = event => {
     if (event.target.closest('a, button') || !window.getSelection().isCollapsed) return;
     $('.name', event.currentTarget).click();
   };
-  const counted = stateCounts(rows);
-  for (const [g, text] of Object.entries({ '': 'All', ...GROUPS })) {
-    chips.append(h('button', { class: 'chip', type: 'button', value: g, onclick: () => { view.state = g; keep(); draw(); } },
-      g === 'up' ? bar(counted, true) : g && h('span', { class: 'dot ' + g }), text + ' ', h('b', {}, counted[g] || 0)));
-  }
   const node = h('div', { class: 'machines' },
     h('div', { class: 'head' }, h('h1', { tabindex: -1 }, 'Machines'), layouts),
-    admin, chips, tools, results);
+    admin, tools, results);
   return { title, crumbs, node, after: () => draw() };
 }
 

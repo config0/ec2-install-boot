@@ -802,7 +802,9 @@ The pictures show made-up machines of `task ui-demo`.
 ![Machines](docs/images/machines.png)
 
 The list shows the last boot report, the boot requested in S3, disk definitions and pending requests.
-Rows that need you come first. Check the SSM status and ping age separately from the boot report.
+Machines are in the order of their names. **Needs attention** marks a machine with a problem. Open the machine or the S3 map
+to read the reason. **Boot unconfirmed** means that no report proves the installed OS started. Check the SSM status and ping
+age separately from the boot report.
 
 Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
 links to its machines through membership. Each machine's files live under `instances/<instance id>/`.
