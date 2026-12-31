@@ -56,7 +56,9 @@ Check again does the same. The operator can go to another page meanwhile, and th
 
 ## Standby acceptance story
 
-The operator confirms enrollment of a trusted new launch tagged for a pool. The UI shows the readiness and problems
+The operator confirms enrollment of a trusted new launch tagged for a pool. The launch has already reported, so the
+dialog says that EC2 reboots it once. The operator reboots nothing. The machine is ready after its report under the hold.
+A launch tagged with a role ID goes the same way, and its page then offers Install. The UI shows the readiness and problems
 reported by the Go utility, including any emergency hold. Once ready, the operator
 reserves the machine for the team and selects the role. Cancel leaves the pool unchanged.
 Confirmation names and submits the same instance ID. The UI shows the permanent claim

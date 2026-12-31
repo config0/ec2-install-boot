@@ -83,7 +83,8 @@ ec2-install-boot role create ops/web/server --definition web-v41
 
 Enable instance tags in metadata. Launch with `ec2-install-boot-bucket=my-bucket` and
 `ec2-install-boot-pool=unassigned/ops/web`. Verify the account, region, bucket and new EC2 ID.
-Enrollment with `--yes` confirms a new, clean, trusted launch. Wait for the memory OS to report
+Enrollment with `--yes` confirms a new, clean, trusted launch. It reboots the machine once through EC2 when
+the memory OS reported before the enrollment. Wait for the memory OS to report
 under the [standby hold](#standby-and-instance-reuse) and check `READY` before assigning the instance.
 
 ```sh
@@ -375,13 +376,23 @@ Read every page of raw keys, including trailing slashes. A failed read cannot pr
 Inspect errors even under hold. Keep a blocked machine in memory for inspection. Emergency
 hold remains available. Neither `--yes` nor a reboot repairs ownership.
 
-Pool enrollment writes a standby hold. Before reservation or assignment, the memory OS must
+Enrollment writes a standby hold. Before reservation or assignment, the memory OS must
 report `stays` on `disk0` with both OS images blank. In the same S3 listing, the `LastModified`
 time of `status` must be strictly later than the time of the current `hold`.
 
-If the instance already booted before enrollment, leave the standby hold unchanged. Wait for
-a fresh report or reboot the instance through EC2 so the memory OS reads the hold and reports
-again. Check `standby list` for `READY`. The instance must be running and the underlying request
+For a pool or a direct role, the enrollment preview warns that EC2 may reboot the selected machine once.
+If a report already exists, the Go utility checks permission to reboot before enrolling the machine.
+After verifying enrollment, the utility requests a reboot only when the report is older than the hold or has
+the same timestamp. Repeating a completed enrollment, `standby reserve` and `standby assign` never reboot.
+
+If there is no report, the utility lets the first boot finish. If the memory OS could not write its first
+report because S3 access was denied, restore access first. If the report is still missing or EC2 did not
+confirm the requested reboot, leave the standby hold unchanged and run `aws ec2 reboot-instances --instance-ids ID`.
+Use the same recovery if the first report arrived after verification with the same timestamp as the hold
+and the machine is still waiting for a newer report.
+
+For a pool, check `standby list` for `READY`. After a direct role enrollment, wait until the machine page allows **Install**.
+For pool readiness, the instance must be running and the underlying request
 must be state 2, with no OS selected, pending work or disk overrides. An emergency hold blocks allocation.
 Held status and SSM cannot prove clean disks or retired access. Verify both independently.
 
@@ -680,7 +691,7 @@ Treat access to change scripts and definitions as root access on the machines th
 - Allow `s3:GetObject` on `used/*`. Allow `s3:PutObject` only for conditional creation with
   `If-None-Match: *`. Never allow overwrite or deletion, including during retirement.
 - `ec2:DescribeInstances` for tags and state
-- `ec2:RebootInstances` for `--reboot`, `instance reboot`, and workflow commands that reboot
+- `ec2:RebootInstances` for `--reboot`, `instance reboot`, `standby enroll`, and workflow commands that reboot
 - `ssm:DescribeInstanceInformation`, optional for `instance list` and `instance show`. Without it `SSM` is
   `not read`. Workflows also use it to see that SSM pinged after a new status. That wait is not an SSM session.
 - `ssm:SendCommand` on the document `AWS-RunShellScript` and the authorized instances, and `ssm:GetCommandInvocation`,
@@ -853,7 +864,9 @@ The files of the machine are on the S3 map under **Paths**. The CLI shows their 
 application to add a role with its shared definition. Each page adds one child to the parent that is open, and deletes
 only what is empty. A role page also changes the default definition, after it shows the machines in scope.
 
-**Standby.** Open **Standby** and use **Enroll from tags** for a new, clean launch. On an **Unassigned · Ready** machine, use **Reserve** to change its pool or select an
+**Standby.** Open **Standby** and use **Enroll from tags** for a new, clean launch.
+The confirmation says if EC2 reboots the machine once. Open **Standby** again after the memory OS has reported.
+On an **Unassigned · Ready** machine, use **Reserve** to change its pool or select an
 **Application role** and press **Assign role**. Check the instance ID before confirming.
 
 ![Assigned machine before its first install](docs/images/standby-preparing.png)
@@ -983,7 +996,9 @@ For the three standby actions, send the body above to preview the change. A `409
 `"yes":true` and the same `confirmation` string. Missing confirmation returns `400`.
 If the move changes, the Go utility returns `412`. Preview again before approving.
 
-Enrollment confirms a new, clean, trusted launch at the EC2 pool or role ID tag.
+Enrollment confirms a new, clean, trusted launch at the EC2 pool or role ID tag. The first enrollment also reboots the
+machine once through EC2 when the memory OS reported before the standby hold. A `502` that says the machine is enrolled means that
+only this reboot is not confirmed. Another enrollment does not reboot it.
 Omit `id` for automatic assignment. If the Go utility selects a different instance
 when you confirm, the approval no longer applies.
 
@@ -1277,6 +1292,7 @@ LIST names scripts, with commas and no spaces: 10-disk.sh,50-install.sh. They ru
       Show membership and readiness for every known instance.
   standby enroll ID [--yes]
       Use the EC2 pool or role ID tag. --yes confirms a new, clean, trusted launch.
+      Reboots it once through EC2 when the memory OS reported before the standby hold.
   standby reserve ID POOL [--yes]
       POOL is unassigned, optionally followed by /team, /team/application or /team/application/role.
   standby assign ROLE [--id ID] [--yes]

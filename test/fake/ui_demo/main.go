@@ -506,6 +506,11 @@ func main() {
 		if r.URL.Query().Get("standby") == "1" {
 			id = "i-0ab100"
 			m.Tags["ec2-install-boot-pool"] = "unassigned/data/clickhouse"
+			if role := r.URL.Query().Get("role"); role != "" { // the ID of a role, for a direct assignment
+				id = "i-0ab101"
+				delete(m.Tags, "ec2-install-boot-pool")
+				m.Tags["ec2-install-boot-role-id"] = role
+			}
 			msg = "refusing the request: missing membership under instances/" + id + "/"
 		} else {
 			assign(id, "default")

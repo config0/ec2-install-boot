@@ -16,8 +16,8 @@ type standbyMachine struct {
 	id  string
 	ec2 instance
 	membership
-	hold, markerETag                        string
-	claimRead                               bool
+	hold, holdETag, markerETag              string
+	claimRead, reported                     bool
 	preparing, unregistered, awaitingStatus bool
 }
 
@@ -126,7 +126,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 	if err != nil {
 		return s, err
 	}
-	s.hold = string(hold.data)
+	s.hold, s.holdETag = string(hold.data), hold.etag
 	if s.Role != "" {
 		if slices.Contains(names, "prepare") {
 			key := instanceFile(id, "prepare")
@@ -150,6 +150,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 	if err != nil {
 		return s, err
 	}
+	s.reported = report.found
 	s.Problem = cleanStandby(id, names, report)
 	if s.Problem == "" && !s.unregistered && !standbyReportAfterHold(id, entries, hold, report) {
 		s.awaitingStatus = true
@@ -428,6 +429,11 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 			}
 			confirm := "Confirm authority and clean storage and access for both scopes"
 			if enroll {
+				if s.reported {
+					detail += ". The memory OS already reported before the standby hold, so EC2 reboots " + id + " once after the enrollment"
+				} else {
+					detail += ". If the memory OS reports before the standby hold is written, EC2 reboots " + id + " once after the enrollment"
+				}
 				confirm = "Confirm a new trusted launch with clean storage and access in the intended account, region and bucket"
 			} else if role != "" {
 				confirm += " for --id " + id
@@ -435,100 +441,128 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 			msg := fmt.Sprintf("%s in %s (%v): %s to %s%s. %s with --yes", id, c.account.name, s.ec2.volumes, source, target, detail, confirm)
 			return refusal{yes: true, confirmation: confirmation, msg: msg}
 		}
-		if err := c.commitStandby(ctx, s, target, roleID, def.name); err != nil {
+		if enroll && s.reported {
+			if err := c.account.reboot(ctx, true, id); err != nil {
+				return fmt.Errorf("nothing was enrolled: %w", err)
+			}
+		}
+		result, err := c.commitStandby(ctx, s, target, roleID, def.name)
+		if err != nil {
 			return fmt.Errorf("%s: could not verify transition to %s. Inspect membership and hold before retrying: %w", id, target, err)
 		}
 		c.say("%s: %s%s. Hold retained", id, target, detail)
+		if !enroll {
+			return nil
+		}
+		// A first report can arrive while we verify the membership. Compare both times in one final listing.
+		files, err := c.listObjects(ctx, instanceFile(id, ""), true)
+		if err != nil {
+			return fmt.Errorf("%s is enrolled, but could not check the first report before reboot: %w", id, err)
+		}
+		held, ok := entryForKey(files, instanceFile(id, "hold"))
+		if !ok || held.etag != result.holdETag {
+			return fmt.Errorf("%s is enrolled, but the hold changed. No reboot requested", id)
+		}
+		status, found := entryForKey(files, instanceFile(id, "status"))
+		if !found || status.modified.After(held.modified) {
+			return nil
+		}
+		if err := c.account.reboot(ctx, false, id); err != nil {
+			return fmt.Errorf("%s is enrolled as %s under the standby hold, but EC2 did not confirm the reboot. Enrolling it again does not reboot it. Run aws ec2 reboot-instances --instance-ids %s\n%w",
+				id, target, id, err)
+		}
+		c.say("%s: rebooted. Wait for the memory OS to report under the standby hold", id)
 		return nil
 	})
 }
 
-func (a *account) commitStandby(ctx context.Context, source standbyMachine, target, roleID, definitionName string) error {
+// commitStandby returns the machine as verified after the last write.
+func (a *account) commitStandby(ctx context.Context, source standbyMachine, target, roleID, definitionName string) (standbyMachine, error) {
 	id := source.id
 	role, assign := strings.CutPrefix(target, "assigned/")
 	if source.unregistered {
 		token, err := a.writeHold(ctx, id, "standby", object{})
 		if err != nil {
-			return err
+			return standbyMachine{}, err
 		}
 		if err := a.verifyWrittenHold(ctx, id, token); err != nil {
-			return err
+			return standbyMachine{}, err
 		}
 		source.hold = token
 	}
 	if assign {
 		if err := a.put(ctx, "used/"+id, nil, &object{}); err != nil {
-			return fmt.Errorf("cannot confirm exclusive claim of used/%s: %w", id, err)
+			return standbyMachine{}, fmt.Errorf("cannot confirm exclusive claim of used/%s: %w", id, err)
 		}
 	}
 	roles, err := a.roleCatalog(ctx)
 	if err != nil {
-		return err
+		return standbyMachine{}, err
 	}
 	if roles.targetRoleID(target) != roleID {
-		return fmt.Errorf("role ID changed for %s", target)
+		return standbyMachine{}, fmt.Errorf("role ID changed for %s", target)
 	}
 	if assign {
 		def, err := a.assignmentDefinition(ctx, role)
 		if err != nil {
-			return err
+			return standbyMachine{}, err
 		}
 		if def.name != definitionName {
-			return fmt.Errorf("%s changed", roleFile(role))
+			return standbyMachine{}, fmt.Errorf("%s changed", roleFile(role))
 		}
 	} else if err := roles.verifyPool(target); err != nil {
-		return err
+		return standbyMachine{}, err
 	}
 	current, err := a.inspectStandby(ctx, id, roles, assign)
 	if err != nil {
-		return err
+		return standbyMachine{}, err
 	}
 	if current.Problem != "" {
-		return errors.New(current.Problem)
+		return standbyMachine{}, errors.New(current.Problem)
 	}
 	if current.Marker != source.Marker || current.hold != source.hold || current.markerETag != source.markerETag {
-		return errors.New("membership or hold changed")
+		return standbyMachine{}, errors.New("membership or hold changed")
 	}
 	if source.unregistered {
 		pool, role, err := launchPlacement(current.ec2, roles)
 		if err != nil {
-			return err
+			return standbyMachine{}, err
 		}
 		if role != "" {
 			pool = "assigned/" + role
 		}
 		if pool != target {
-			return errors.New("launch placement changed")
+			return standbyMachine{}, errors.New("launch placement changed")
 		}
 	} else {
 		if source.markerETag == "" {
-			return fmt.Errorf("missing ETag for %s", source.Marker)
+			return standbyMachine{}, fmt.Errorf("missing ETag for %s", source.Marker)
 		}
 		if err := a.deleteIfMatch(ctx, instanceFile(id, source.Marker), source.markerETag); err != nil {
-			return err
+			return standbyMachine{}, err
 		}
 	}
 	if assign {
 		if err := a.put(ctx, instanceFile(id, "prepare"), nil, &object{}); err != nil {
-			return err
+			return standbyMachine{}, err
 		}
 	}
 	if err := a.put(ctx, instanceFile(id, target), nil, &object{}); err != nil {
-		return err
+		return standbyMachine{}, err
 	}
 	roles, err = a.roleCatalog(ctx)
 	if err != nil {
-		return err
+		return standbyMachine{}, err
 	}
 	result, err := a.inspectStandby(ctx, id, roles, false)
 	if err != nil {
-		return err
+		return standbyMachine{}, err
 	}
 	if result.Problem != "" && !(source.unregistered && result.awaitingStatus) {
-		return errors.New(result.Problem)
+		return standbyMachine{}, errors.New(result.Problem)
 	}
 	if result.Marker != target || roles.targetRoleID(target) != roleID || result.preparing != assign || result.hold != source.hold {
-		return errors.New("membership, preparation or hold changed during verification")
+		return standbyMachine{}, errors.New("membership, preparation or hold changed during verification")
 	}
-	return nil
+	return result, nil
 }

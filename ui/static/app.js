@@ -1267,7 +1267,13 @@ async function standbyAction(path, body, action) {
         await ask({ title: 'Standby preview expired', parts: actionFailure(e) });
         return;
       }
-      if (!e.needYes || body.yes) {
+      if (body.yes) {
+        // The change can be in S3 already, so the page behind the answer shows the machine as it is now.
+        await route();
+        await ask({ title: 'Check ' + target, parts: sentences(e) });
+        return;
+      }
+      if (!e.needYes) {
         await ask({ title: 'Not done', parts: sentences(e) });
         return;
       }

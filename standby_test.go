@@ -9,6 +9,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,9 +54,12 @@ func TestStandbyLaunchBeforeEnrollment(t *testing.T) {
 	w := standbyWorld(t)
 	report := statusBody(stays, "disk0", "", "")
 	w.aged("instances/i-1/status", report, time.Minute)
-	w.ok("standby enroll i-1 --yes")
+	w.refused("standby enroll i-1", "already reported", "reboots i-1 once")
+	w.ok("standby enroll i-1 --yes", "Hold retained", "i-1: rebooted")
+	w.rebooted("enroll", "i-1")
 	hold := w.bucket()["instances/i-1/hold"]
 	w.ok("standby enroll i-1 --yes", "already enrolled")
+	w.rebooted("a second enroll")
 	var rows []struct {
 		READY   bool
 		PROBLEM string
@@ -74,9 +80,123 @@ func TestStandbyLaunchBeforeEnrollment(t *testing.T) {
 	}
 	w.ok("standby reserve i-1 unassigned/data --yes")
 	w.ok("standby assign data/db/server --id i-1 --yes")
+	w.rebooted("reserve and assign")
 	if w.bucket()["instances/i-1/hold"] != hold {
 		t.Fatal("standby hold changed")
 	}
+}
+
+// The memory OS of a direct assignment was up before the operator enrolled it. Only the report after the reboot of
+// the enrollment allows Install.
+func TestStandbyDirectEnrollmentAfterLaunch(t *testing.T) {
+	w := standbyWorld(t)
+	i := w.Instances["i-1"]
+	delete(i.Tags, poolTag)
+	i.Tags[roleIDTag] = "role-1"
+	report := statusBody(stays, "disk0", "", "")
+	w.aged("instances/i-1/status", report, time.Minute)
+	i.Ping = time.Now()
+	install := func() string { return strJSON(w.show("i-1")["INSTALL_CHOICES"].([]any)[0].(map[string]any)["refusal"]) }
+
+	w.ok("standby enroll i-1 --yes", "Hold retained", "i-1: rebooted")
+	w.rebooted("enroll", "i-1")
+	hold := w.bucket()["instances/i-1/hold"]
+	if why := install(); !strings.Contains(why, "not complete") {
+		t.Fatalf("install before the report under hold: %s", why)
+	}
+	w.ok("standby enroll i-1 --yes", "already enrolled")
+	w.rebooted("a second enroll")
+
+	w.aged("instances/i-1/hold", hold, 3*time.Second)
+	w.aged("instances/i-1/status", report, 2*time.Second)
+	i.Ping = time.Now()
+	if why := install(); why != "" {
+		t.Fatalf("install after the report under hold: %s", why)
+	}
+	if w.bucket()["instances/i-1/hold"] != hold {
+		t.Fatal("standby hold changed")
+	}
+}
+
+func TestStandbyEnrollmentReboot(t *testing.T) {
+	report := statusBody(stays, "disk0", "", "")
+	const status, hold = "instances/i-1/status", "instances/i-1/hold"
+	for _, tc := range []struct {
+		name, at  string // the call that the report or the change comes with
+		do        func(w *world)
+		old, fail bool
+		reboots   int
+	}{
+		{name: "no report"},
+		{name: "report before hold", at: "s3:PutObject " + hold, reboots: 1,
+			do: func(w *world) { w.aged(status, report, time.Second) }},
+		// The first report lands after the membership listing, while Go verifies the new marker.
+		{name: "report during verification at the time of hold", at: "s3:GetObject instances/i-1/unassigned", reboots: 1,
+			do: func(w *world) {
+				w.write(status, report)
+				at, err := os.Stat(filepath.Join(w.Dir, hold))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := os.Chtimes(filepath.Join(w.Dir, status), at.ModTime(), at.ModTime()); err != nil {
+					t.Error(err)
+				}
+			}},
+		{name: "report after hold", old: true, at: "s3:PutObject instances/i-1/unassigned",
+			do: func(w *world) { w.aged(status, report, -time.Second) }},
+		{name: "emergency hold", old: true, fail: true, at: "s3:PutObject instances/i-1/unassigned",
+			do: func(w *world) { w.write(hold, "hold emergency") }},
+		{name: "new standby hold", old: true, fail: true, at: "s3:PutObject instances/i-1/unassigned",
+			do: func(w *world) { w.write(hold, "standby other") }},
+		{name: "conflict", old: true, fail: true, at: "s3:PutObject instances/i-1/unassigned",
+			do: func(w *world) { w.write("instances/i-1/unassigned/data", "") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := standbyWorld(t)
+			if tc.old {
+				w.aged(status, report, time.Minute)
+			}
+			w.Fail = func(call string) (int, string) {
+				if call == tc.at {
+					tc.do(w)
+				}
+				return 0, ""
+			}
+			if tc.fail {
+				w.fails("standby enroll i-1 --yes", "could not verify")
+			} else {
+				w.ok("standby enroll i-1 --yes")
+			}
+			w.rebooted(tc.name, slices.Repeat([]string{"i-1"}, tc.reboots)...)
+		})
+	}
+}
+
+func TestStandbyEnrollmentRebootRefused(t *testing.T) {
+	w := standbyWorld(t)
+	w.aged("instances/i-1/status", statusBody(stays, "disk0", "", ""), time.Minute)
+	deny := "ec2:RebootInstances(dry run) i-1"
+	w.Fail = func(call string) (int, string) {
+		if call == deny {
+			return http.StatusForbidden, "UnauthorizedOperation"
+		}
+		return 0, ""
+	}
+	w.refused("standby enroll i-1 --yes", "nothing was enrolled", "UnauthorizedOperation")
+
+	// The check passed, and EC2 refuses the reboot itself. The enrollment stays.
+	deny = "ec2:RebootInstances i-1"
+	w.fails("standby enroll i-1 --yes", "i-1: unassigned. Hold retained", "is enrolled", "did not confirm the reboot",
+		"aws ec2 reboot-instances --instance-ids i-1", "UnauthorizedOperation")
+	w.has("instances/i-1/unassigned", true)
+	w.has("instances/i-1/hold", true)
+	w.has("membership.lock", false)
+	w.Fail = nil
+	w.Calls()
+	w.refused("standby reserve i-1 unassigned/data --yes", "newer than the standby hold")
+	w.ok("standby enroll i-1 --yes", "already enrolled")
+	w.rebooted("a second enroll")
 }
 
 func TestStandbyDirectEnrollmentDuringLaunch(t *testing.T) {
@@ -91,12 +211,13 @@ func TestStandbyDirectEnrollmentDuringLaunch(t *testing.T) {
 			_, claimed := objects["used/i-1"]
 			_, assigned := objects["instances/i-1/assigned/"+standbyRole]
 			if claimed && !assigned {
-				w.write("instances/i-1/status", report)
+				w.aged("instances/i-1/status", report, -time.Second)
 			}
 		}
 		return 0, ""
 	}
 	w.ok("standby enroll i-1 --yes")
+	w.rebooted("a first report under hold")
 	if w.bucket()["instances/i-1/status"] != report {
 		t.Fatal("missing launch report during claim")
 	}
