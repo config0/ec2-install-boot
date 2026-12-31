@@ -57,7 +57,10 @@ async function slowAnswers(browser, id) {
     tab.on('request', record);
     await tab.route(url, seen, { times: 1 });
     await act();
+    const timer = setTimeout(() => seen(null), 10000);
     const route = await asked;
+    clearTimeout(timer);
+    assert.ok(route, 'no request for ' + path);
     await busy.getByText(text, { exact: true }).waitFor({ timeout: 5000 });
     assert.equal(await busy.getAttribute('role'), 'status');
     assert.equal(await busy.locator('.spinner').isVisible(), true);
@@ -182,11 +185,15 @@ async function slowAnswers(browser, id) {
     await tab.locator('#machine-boot:enabled').waitFor();
     await idle('a sent request');
     await question();
-    await (await hold(path, sending, () => press(confirm))).fulfill({ status: 412, json: { error: 'the machine changed' } });
-    await dialog.getByText('the machine changed').waitFor();
-    await idle('a refused request');
-    await press('Close');
+    const refused = await hold(path, sending, () => press(confirm));
+    const reading = await hold(read, 'Reading the machine…', async () => {
+      await refused.fulfill({ status: 412, json: { error: 'the machine changed' } });
+      await dialog.getByText('the machine changed').waitFor();
+      await press('Close');
+    });
+    await reading.continue();
     await tab.locator('#machine-boot:enabled').waitFor();
+    await idle('a refused request');
     await question();
     held = await hold(path, sending, () => press(confirm));
     await away();

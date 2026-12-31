@@ -519,6 +519,7 @@ function startAction(page, action) {
     const m = page.machine;
     const title = (action === 'install' ? 'Install on ' : 'Boot ') + label(m);
     const path = 'machines/' + m.INSTANCE_ID + '/' + action;
+    const reread = () => busy('Reading the machine…', readMachine(page));
     const definitions = action === 'install' ? await busy('Loading definitions…', readDefinitions()) : [];
     if (mine !== generation) return;
     const target = await askTarget(page.machine, action, definitions, verificationOf(page));
@@ -529,7 +530,7 @@ function startAction(page, action) {
     if (mine !== generation) return;
     if (!preview.needYes) {
       await ask({ title, parts: actionFailure(preview) });
-      if (mine === generation) await busy('Reading the machine…', readMachine(page));
+      if (mine === generation) await reread();
       return;
     }
     if (!await askConfirm(preview, target.definition) || !canSubmit()) return;
@@ -548,10 +549,10 @@ function startAction(page, action) {
       const failure = e instanceof ApiError ? e : new Error('The answer was lost. The request may be in S3. ' + e.message);
       const disk = 'disk' + target.disk;
       page.problem = e.status < 500 ? null : { disk, action, reported: m.STATUS_SINCE, installed: m[disk.toUpperCase() + '_INSTALLED_ID'] };
-      await Promise.all([readMachine(page), ask({ title, parts: actionFailure(failure) })]);
+      await Promise.all([reread(), ask({ title, parts: actionFailure(failure) })]);
       return;
     }
-    if (mine === generation) await busy('Reading the machine…', readMachine(page));
+    if (mine === generation) await reread();
     else if (listOpen) route();
   });
 }
