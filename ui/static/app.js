@@ -529,7 +529,8 @@ function startAction(page, action) {
     if (mine !== generation) return;
     if (!preview.needYes) {
       await ask({ title, parts: actionFailure(preview) });
-      return readMachine(page);
+      if (mine === generation) await busy('Reading the machine…', readMachine(page));
+      return;
     }
     if (!await askConfirm(preview, target.definition) || !canSubmit()) return;
     try {

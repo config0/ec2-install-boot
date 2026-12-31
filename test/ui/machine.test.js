@@ -105,7 +105,9 @@ async function slowAnswers(browser, id) {
   await list();
   held = await hold(read, 'Loading the machine…', click);
   await away();
+  const lateRead = tab.waitForResponse(BASE + 'api/' + read);
   await held.fulfill(failure);
+  await (await lateRead).finished();
   await tab.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
   assert.equal(await tab.locator('main h1').innerText(), 'Scripts', 'a late answer does not replace a later page');
 
@@ -140,7 +142,7 @@ async function slowAnswers(browser, id) {
 
   for (const action of ['Install', 'Boot']) {
     const path = `machines/${id}/${action.toLowerCase()}`;
-    const confirm = action === 'Install' ? 'Erase disk 2, install Rocky Linux 9 and reboot'.replace('2', target.Install) : 'Reboot into disk ' + target.Boot;
+    const confirm = action === 'Install' ? `Erase disk ${target.Install}, install Rocky Linux 9 and reboot` : 'Reboot into disk ' + target.Boot;
     const sending = `Sending the ${action.toLowerCase()} request…`;
     const preview = async () => {
       if (action === 'Install') {
@@ -159,7 +161,7 @@ async function slowAnswers(browser, id) {
     await (await preview()).fulfill({ status: 409, json: { error: 'refused now' } });
     await dialog.getByText('refused now').waitFor();
     await idle('a refused preview');
-    await press('Close');
+    await (await hold(read, 'Reading the machine…', () => press('Close'))).continue();
     await tab.locator('#machine-boot:enabled').waitFor();
 
     // A read that paints the page again keeps the task.
@@ -188,8 +190,9 @@ async function slowAnswers(browser, id) {
     await question();
     held = await hold(path, sending, () => press(confirm));
     await away();
-    await held.fulfill({ json: { output: 'request sent' } });
-    await tab.locator('.toast', { hasText: 'request sent' }).last().waitFor();
+    const lateMessage = `Late ${action} response`;
+    await held.fulfill({ json: { output: lateMessage } });
+    await tab.locator('.toast').getByText(lateMessage, { exact: true }).waitFor();
     assert.equal(await tab.locator('main h1').innerText(), 'Scripts', 'a late answer stays off the next page');
     await machine();
   }
