@@ -142,10 +142,11 @@ The launch template must enable instance tags in metadata.
 A launch racing ahead of enrollment must remain in memory. Its report is then older than the
 standby hold and proves nothing about it. After the Go utility has verified the new membership and the same
 hold, it asks EC2 to reboot this one machine, for a pool and for a direct role. The report counts as older
-when both have the same time. A machine that has not reported yet needs no reboot. The preview says so before
-the operator confirms. For a machine that has already reported, a missing right to reboot stops the
-enrollment before any write. When EC2 does not
-confirm the reboot, the enrollment stays and the operator reboots through EC2.
+when both have the same time. The preview warns the operator before confirmation. For a machine that
+has already reported, a missing right to reboot stops enrollment before the utility writes the hold.
+With no report the utility lets the first boot finish. If the first boot failed to report because S3
+access was denied, the operator restores access and reboots through EC2 if the report is still missing.
+If EC2 does not confirm a requested reboot, the enrollment stays in place.
 
 A retry of a completed enrollment
 is a read only result. An interrupted enrollment stays blocked for inspection.

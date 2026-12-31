@@ -380,14 +380,17 @@ Enrollment writes a standby hold. Before reservation or assignment, the memory O
 report `stays` on `disk0` with both OS images blank. In the same S3 listing, the `LastModified`
 time of `status` must be strictly later than the time of the current `hold`.
 
-If the memory OS already reported before the hold, the first enrollment ends with one EC2 reboot of that
-machine, for a pool and for a direct role. The memory OS then reads the hold and reports again. The preview says so
-first. For a machine that has already reported, nothing is enrolled without the right to reboot. A machine without a report is still in its first boot
-and is not rebooted. Repeating a completed enrollment, `standby reserve` and `standby assign` never reboot.
-If EC2 does not confirm the reboot, the machine stays enrolled under the hold. Leave the hold unchanged and
-reboot it with `aws ec2 reboot-instances --instance-ids ID`.
+For a pool or a direct role, the enrollment preview warns that EC2 may reboot the selected machine once.
+If a report already exists, the Go utility checks permission to reboot before enrolling the machine.
+After verifying enrollment, the utility requests a reboot only when the report is older than the hold or has
+the same timestamp. Repeating a completed enrollment, `standby reserve` and `standby assign` never reboot.
 
-Check `standby list` for `READY`. After a direct role enrollment, wait until the machine page allows **Install**. The instance must be running and the underlying request
+If there is no report, the utility lets the first boot finish. If the memory OS could not write its first
+report because S3 access was denied, restore access first. If the report is still missing or EC2 did not
+confirm the requested reboot, leave the standby hold unchanged and run `aws ec2 reboot-instances --instance-ids ID`.
+
+For a pool, check `standby list` for `READY`. After a direct role enrollment, wait until the machine page allows **Install**.
+For pool readiness, the instance must be running and the underlying request
 must be state 2, with no OS selected, pending work or disk overrides. An emergency hold blocks allocation.
 Held status and SSM cannot prove clean disks or retired access. Verify both independently.
 

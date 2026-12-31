@@ -1402,6 +1402,8 @@ $built_in"
       fail "the memory OS enrolled itself"
 
     cli standby enroll "$id" --yes
+    [ -e "$switches/$id/rebooted" ] || fail "enrollment did not ask EC2 to reboot"
+    rm "$switches/$id/rebooted"
     [ -f "$pool" ] && [ ! -s "$pool" ] && [ ! -e "$s3/used/$id" ] || fail "wrong reservation"
     grep -Eq '^standby [^[:space:]]+$' "$base/hold" || fail "missing standby hold token"
     holds
