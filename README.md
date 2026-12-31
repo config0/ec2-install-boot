@@ -811,7 +811,8 @@ The list shows the name, the instance ID, the status, the disks and what is pend
   The memory OS answers SSM too, so Online says nothing about the installed OS or its services. Other machines show **Stopped**,
   **SSM stale**, **SSM not registered** or a similar status.
 * **Needs attention** marks a machine with a problem. The S3 map and `ec2-install-boot instance show ID` have the reason.
-* **Disks** shows the last reported disk and the next one. **Pending** shows a hold, an install or a boot that waits, the preparation or work in progress.
+* **Disks** shows the last reported disk and the next one. Each OS disk shows the reported OS, **Empty** when nothing is installed, or **Unknown** when the report is missing or an install is pending. Hover over a disk to see its configured definition.
+* **Pending** shows a hold, an install or a boot that waits, the preparation or work in progress.
 
 Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
 links to its machines through membership. Each machine's files live under `instances/<instance id>/`.

@@ -33,7 +33,8 @@ mismatch it does not name the recorded OS as the running one. The services need 
 
 ## Find a machine
 
-The list has the name and the full instance ID in two columns, in name order. A machine is Online only when EC2 runs it and the
+The list has the full name and instance ID in two columns, in name order. Each OS disk shows the reported OS, Empty or Unknown.
+The operator can see the configured definition by hovering over the disk. A machine is Online only when EC2 runs it and the
 Go utility calls its SSM agent Online. A stopped, stale, unregistered or unknown machine is never Online. A machine with a problem
 also shows Needs attention. The age below the status is the time since SSM last heard from the machine. Hold, installs and work in progress are in plain words. The S3 map has the files.
 

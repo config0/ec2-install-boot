@@ -103,6 +103,26 @@ function toast(text) {
   setTimeout(() => t.remove(), 9000);
 }
 
+/* ---------- what the operator waits for. Reads in the background say nothing here. ---------- */
+const busyBox = h('div', { id: 'busy', role: 'status' });
+$('#dlg').before(busyBox);
+
+// busy names a task until its work ends. A later task or another page takes its place, and then the earlier end clears nothing.
+let busyTask = null;
+function clearBusy() {
+  busyTask = null;
+  busyBox.replaceChildren();
+}
+async function busy(text, work) {
+  const mine = busyTask = {};
+  busyBox.replaceChildren(h('span', { class: 'spinner', 'aria-hidden': 'true' }), text);
+  try {
+    return await work;
+  } finally {
+    if (busyTask === mine) clearBusy();
+  }
+}
+
 /* ---------- one action at a time. While one is asked about or runs, the action buttons are off. ---------- */
 let activeAction = null;
 let stale = false;
@@ -224,14 +244,16 @@ function bootSummary(m) {
     notes.map(note => h('span', { class: 'sub' }, note)));
 }
 
+// The OS is what Details names for the disk. The configured definition is only in the title, because it does not say what is installed.
 function diskSlot(m, n, text, cls) {
-  const img = m['DISK' + n];
+  if (!n) return h('span', { class: cls, title: 'Disk 0 · Memory OS' }, h('span', {}, text), icon('ram'));
+  const image = installedOn(m, n);
+  const known = knownImage(image);
+  const state = image ? 'Unknown' : 'Empty';
   const def = m['DISK' + n + '_DEFINITION'];
-  const os = imageOS(img);
-  const title = n ? ['Disk ' + n + ' · ' + (def || 'No definition'), os && os.textContent,
-    img ? 'Reported image: ' + img : 'No image reported'].filter(Boolean).join('\n') : 'Disk 0 · Memory OS';
-  return h('span', { class: cls, title },
-    h('span', {}, text), n ? [os, h('span', { class: 'disk-def' }, def || 'No definition')] : icon('ram'));
+  const title = ['Disk ' + n + ' · ' + (known ? osText(image) : state), known && 'Installed image: ' + image,
+    'Configured definition: ' + (def || 'none')].filter(Boolean).join('\n');
+  return h('span', { class: cls, title }, h('span', {}, text), h('span', { class: 'disk-os' }, known ? osName(image) : state));
 }
 
 // Show which machines a shared change reaches. The Go utility resolves inheritance and overrides.
@@ -399,7 +421,7 @@ function installedOn(m, n) {
 const imageOnDisk = (image, n) => (!n ? 'Memory OS' : !image ? 'Nothing installed' : image === 'unknown' ? 'Unknown' : osText(image));
 const diskOS = (m, n) => imageOnDisk(installedOn(m, n), n);
 
-const sentence = text => text[0].toUpperCase() + text.slice(1) + '.';
+const sentence = text => text[0].toUpperCase() + text.slice(1) + (text.endsWith('.') ? '' : '.');
 
 function machineIdentity(m) {
   return h('p', { class: 'who' }, m.NAME && [m.NAME, ' '], code(m.INSTANCE_ID));
@@ -434,6 +456,24 @@ async function askTarget(m, action, definitions, verification) {
   return go ? { disk: picked(), ...(os && { definition: os.value }) } : null;
 }
 
+// Lines of the preview that the dialog says in its own words.
+const ROUTINE = /^(planned request: |the memory OS installs, then |boot disk \d \(|writes hold and reboots once$|disk \d (installs|wipes \S+ and installs) stage 1 )/;
+
+// The rest of the preview, such as settings that the disk loses or an install that stops. A line that the page does not know is a risk too.
+function otherRisks({ message, output, preview: p }) {
+  const n = p.disk;
+  const said = [
+    `all data on disk ${n} is erased. The machine then boots disk ${n}. You cannot cancel after the confirmation`,
+    `the machine reboots into disk ${n}`,
+    'writes hold. The machine reboots into the memory OS and stays there',
+    p.active && `disk ${n} runs now, and the install wipes it`,
+  ];
+  const from = p.instance_id + (p.name ? ` (${p.name})` : '') + ': ';
+  const reasons = message.replace(/^nothing was written:\nconfirmation needed: /, '').split('; ').filter(text => !said.includes(text));
+  const lines = (output || '').split('\n').map(line => (line.startsWith(from) ? line.slice(from.length) : line)).filter(line => !ROUTINE.test(line));
+  return [!p.active && p.warning, ...reasons, ...lines].filter(Boolean);
+}
+
 // What the operator agrees to. Every fact comes from the preview of Go, never from the page behind the dialog, because the
 // machine or the definition can have changed since the page read them. The confirmation holds only for these facts.
 function askConfirm(answer, definition) {
@@ -441,6 +481,9 @@ function askConfirm(answer, definition) {
   const n = p.disk;
   const m = { INSTANCE_ID: p.instance_id, NAME: p.name };
   const change = to => h('p', { class: 'change' }, diskLabel(n), ' ', imageOnDisk(p.installed, n), to && [' → ', h('strong', {}, to)]);
+  const risks = otherRisks(answer).map(text => h('p', { class: 'lines' }, sentence(text)));
+  const final = h('p', {}, 'You cannot cancel after confirmation.');
+  const details = h('details', { class: 'fold' }, h('summary', {}, 'Details'), sentences(answer));
   if (p.replacement) {
     const os = osText(p.replacement);
     const release = image => h('code', { title: image }, releaseName(image));
@@ -449,14 +492,15 @@ function askConfirm(answer, definition) {
         h('p', {}, 'Definition ', h('strong', {}, definition)),
         h('p', { class: 'lines' }, knownImage(p.installed) && [release(p.installed), ' → '], release(p.replacement)),
         note('bad', 'warn', p.active && h('p', {}, h('strong', {}, `Disk ${n} is the running OS.`)),
-          h('p', {}, `All data on disk ${n} will be permanently erased.`),
-          h('p', {}, `After installation the machine will boot disk ${n}.`),
-          h('p', {}, 'You cannot cancel after confirmation.')),
-        h('pre', { class: 'lines' }, answer.message),
-        answer.output && h('details', {}, h('summary', {}, 'Details'), h('pre', { class: 'lines soft' }, answer.output))] });
+          h('p', {}, `All data on disk ${n} will be permanently erased.`), risks,
+          h('p', {}, `After installation the machine will boot disk ${n}.`), final),
+        details] });
   }
   return ask({ title: `Boot ${label(m)} from disk ${n}?`, ok: n ? `Reboot into disk ${n}` : 'Hold and reboot into the memory OS',
-    parts: [machineIdentity(m), change(), p.warning && note('bad', 'warn', h('span', { class: 'lines' }, sentence(p.warning))), sentences(answer)] });
+    parts: [machineIdentity(m), change(), risks.length > 0 && note('bad', 'warn', risks),
+      h('div', {}, h('p', {}, n ? `The machine reboots into disk ${n}. Hold is removed if it is set.`
+        : 'The machine reboots into the memory OS with hold set. It stays there until you boot an installed OS.'), final),
+      details] });
 }
 
 async function readDefinitions() {
@@ -475,21 +519,24 @@ function startAction(page, action) {
     const m = page.machine;
     const title = (action === 'install' ? 'Install on ' : 'Boot ') + label(m);
     const path = 'machines/' + m.INSTANCE_ID + '/' + action;
-    const definitions = action === 'install' ? await readDefinitions() : [];
+    const reread = () => busy('Reading the machine…', readMachine(page));
+    const definitions = action === 'install' ? await busy('Loading definitions…', readDefinitions()) : [];
     if (mine !== generation) return;
     const target = await askTarget(page.machine, action, definitions, verificationOf(page));
     if (!target || !canSubmit()) return;
     // The first request writes nothing. Go always answers it with the preview and its confirmation.
-    const preview = await api('POST', path, target).catch(e => e);
+    const preview = await busy('Preparing the confirmation…', api('POST', path, target).catch(e => e));
     if (!(preview instanceof ApiError)) throw preview;
     if (mine !== generation) return;
     if (!preview.needYes) {
       await ask({ title, parts: actionFailure(preview) });
-      return readMachine(page);
+      if (mine === generation) await reread();
+      return;
     }
     if (!await askConfirm(preview, target.definition) || !canSubmit()) return;
     try {
-      toast((await api('POST', path, { ...target, yes: true, confirmation: preview.confirmation })).output);
+      const sent = api('POST', path, { ...target, yes: true, confirmation: preview.confirmation });
+      toast((await busy(`Sending the ${action} request…`, sent)).output);
       page.problem = null;
     } catch (e) {
       if (!(e instanceof ApiError || e instanceof UnreadableResponse)) throw e;
@@ -502,10 +549,10 @@ function startAction(page, action) {
       const failure = e instanceof ApiError ? e : new Error('The answer was lost. The request may be in S3. ' + e.message);
       const disk = 'disk' + target.disk;
       page.problem = e.status < 500 ? null : { disk, action, reported: m.STATUS_SINCE, installed: m[disk.toUpperCase() + '_INSTALLED_ID'] };
-      await Promise.all([readMachine(page), ask({ title, parts: actionFailure(failure) })]);
+      await Promise.all([reread(), ask({ title, parts: actionFailure(failure) })]);
       return;
     }
-    if (mine === generation) await readMachine(page);
+    if (mine === generation) await reread();
     else if (listOpen) route();
   });
 }
@@ -1577,6 +1624,7 @@ let generation = 0;
 
 async function route(event) {
   clearTimeout(fleetExpiry);
+  clearBusy();
   // Back cancels any dialog belonging to the previous page.
   if ($('#dlg').open) $('#dlg').close('cancel');
   stopFollowing();
@@ -1601,7 +1649,10 @@ async function route(event) {
   drawNav();
   try {
     if (!ROUTES[page]) throw new Error(`There is no page ${path}.`);
-    const p = await ROUTES[page](name, params, reuse);
+    const work = ROUTES[page](name, params, reuse);
+    // Check has its own words, and a change inside the list reads nothing.
+    const p = await (page === 'check' || reuse ? work
+      : busy(page !== 'machines' ? 'Loading the page…' : name ? 'Loading the machine…' : 'Loading machines…', work));
     if (mine !== generation) return;
     if (!reuse) read();
     document.title = p.title + ' - ec2-install-boot';
