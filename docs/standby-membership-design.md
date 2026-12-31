@@ -139,7 +139,15 @@ The launch template must enable instance tags in metadata.
 | Proven new launch, neither placement tag | Refuse enrollment. Use `ec2-install-boot-pool=unassigned` for the global pool. |
 | Present but empty tag, malformed value, missing scope or ambiguous role ID | Refuse enrollment. Never fall back to a broader pool. |
 
-A launch racing ahead of enrollment must remain in memory. A retry of a completed enrollment
+A launch racing ahead of enrollment must remain in memory. Its report is then older than the
+standby hold and proves nothing about it. After the Go utility has verified the new membership and the same
+hold, it asks EC2 to reboot this one machine, for a pool and for a direct role. The report counts as older
+when both have the same time. A machine that has not reported yet needs no reboot. The preview says so before
+the operator confirms. For a machine that has already reported, a missing right to reboot stops the
+enrollment before any write. When EC2 does not
+confirm the reboot, the enrollment stays and the operator reboots through EC2.
+
+A retry of a completed enrollment
 is a read only result. An interrupted enrollment stays blocked for inspection.
 No group tag or existing disk definition establishes ownership.
 
@@ -235,6 +243,8 @@ intended bucket with one valid pool, no use marker and a standby hold can be rea
 Under hold the request must be state 2 with no install, nextboot, `installed.json`, preparation or local
 definition overrides. Enrollment can precede the first report. Reservation and assignment
 from a pool must wait for the memory OS to report `stays` on `disk0` with both images blank.
+The report must be newer than the hold. Enrollment reboots a machine that reported earlier, and the
+machine is not ready before the new report. Install and Boot of a direct assignment wait for it too.
 
 The operator verifies storage, credentials and network access independently. A memory OS
 under hold skips disk access. Neither a blank report nor SSM contact proves clean volumes.
@@ -293,7 +303,7 @@ writer must use the original ETag when removing a hold so a newer hold survives.
 4. Under hold the Go utility rechecks the source and target, conditionally removes the
    old pool marker if present, creates empty `instances/<id>/prepare` for an assignment
    and writes the new membership. It verifies the result and retains hold. Neither
-   assignment nor reservation installs or reboots. Inspect an interrupted change
+   assignment from a pool nor reservation installs or reboots. Inspect an interrupted change
    under hold. Never delete the use marker to retry.
 
 ### First install

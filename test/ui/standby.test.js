@@ -19,6 +19,17 @@ async function waitForServer() {
   throw new Error('The UI did not start in 3 minutes');
 }
 
+// until polls until read answers true, and fails after the deadline.
+async function until(what, read) {
+  const deadline = Date.now() + 30000;
+  while (!await read()) {
+    if (Date.now() > deadline) throw new Error('Not after 30 seconds: ' + what);
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
+
+const file = async (id, key) => (await fetch(fakeAWS + 'control/file?key=instances/' + id + '/' + key)).text();
+
 (async () => {
   await waitForServer();
   const launch = await fetch(fakeAWS + 'control/launch?name=clickhouse-01&standby=1', { method: 'POST' });
@@ -40,6 +51,7 @@ async function waitForServer() {
     assert.equal(need_yes, true);
     assert.ok(typeof confirmation === 'string' && confirmation.length);
     await dialog.getByRole('heading', { name: name + ' ' + id + '?' }).waitFor();
+    assert.equal(await dialog.getByText('EC2 reboots ' + id + ' once').count(), verb === 'enroll' ? 1 : 0);
     const second = posted();
     await dialog.getByRole('button', { name, exact: true }).click();
     const result = await second;
@@ -89,13 +101,14 @@ async function waitForServer() {
     assert.deepEqual(await dialog.getByRole('button').allTextContents(), ['Close']);
     await dialog.getByRole('button', { name: 'Close' }).click();
     assert.equal(await confirm('Enroll from tags', 'enroll'), 200);
-    await machine.getByText(/status must be newer than the standby hold, waiting for the memory OS/).waitFor();
-    assert.equal(await machine.getByRole('button').count(), 0);
+    await page.getByText(id + ': rebooted').waitFor();
 
-    // The launch already reported stays. Reboot through fake EC2 under the same hold.
-    const file = async key => (await fetch(fakeAWS + 'control/file?key=instances/' + id + '/' + key)).text();
-    const hold = await file('hold');
+    // The launch reported before its enrollment. Only the report after the reboot of the enrollment makes it ready.
+    const hold = await file(id, 'hold');
     assert.match(hold, /^standby /);
+    await until(id + ' is ready', async () => (await (await fetch(base + 'api/standby')).json()).find(m => m.INSTANCE_ID === id).READY);
+    assert.match(await file(id, 'status'), /hold is in S3/);
+    assert.equal(await file(id, 'hold'), hold);
 
     // Boot disk 0 replaces the standby hold. Review the warning and leave the machine eligible.
     await page.goto(base + '#/machines/' + id);
@@ -105,23 +118,9 @@ async function waitForServer() {
     await dialog.getByRole('button', { name: 'Continue' }).click();
     await dialog.locator('.note.is-bad', { hasText: 'Nobody can then enroll, reserve or assign this machine' }).waitFor();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
-    assert.equal(await file('hold'), hold);
+    assert.equal(await file(id, 'hold'), hold);
     await page.goto(base + '#/standby');
 
-    const reboot = await fetch(fakeAWS, {
-      method: 'POST',
-      headers: { Authorization: 'Credential=AKIDOPERATOR/' },
-      body: new URLSearchParams({ Action: 'RebootInstances', 'InstanceId.1': id }),
-    });
-    assert.ok(reboot.ok, await reboot.text());
-    const deadline = Date.now() + 30000;
-    let status = await file('status');
-    while (!status.includes('hold is in S3') && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      status = await file('status');
-    }
-    assert.match(status, /hold is in S3/);
-    assert.equal(await file('hold'), hold);
     await page.reload();
     await machine.getByText('Unassigned · Ready', { exact: true }).waitFor();
     await machine.getByLabel('Reservation pool').fill(pool);
@@ -132,6 +131,9 @@ async function waitForServer() {
     await machine.getByText('Assigned · Preparing').waitFor();
     await machine.getByText(role, { exact: true }).waitFor();
     assert.equal(await machine.getByRole('button').count(), 0);
+
+    const reboots = (await (await fetch(fakeAWS + 'control/calls')).json()).filter(c => c.startsWith('ec2:RebootInstances '));
+    assert.deepEqual(reboots.filter(c => c.includes(id)), ['ec2:RebootInstances ' + id], 'Only the enrollment reboots');
 
     // The role page shows the machine that a change of the shared definition reaches. Cancel writes nothing.
     const writes = [];
@@ -179,6 +181,36 @@ async function waitForServer() {
     await button('Hold and reboot into the memory OS').click();
     await detail.locator('#s-running .disk0').waitFor({ timeout: 60000 });
     assert.equal((await instance()).PREPARING, false);
+
+    // A launch for one role goes the same way. The answer of the enrollment is replaced by a refused reboot, and the
+    // page behind it already shows the assignment.
+    const direct = 'i-0ab101';
+    const second = await fetch(fakeAWS + 'control/launch?name=clickhouse-02&standby=1&role=role-server', { method: 'POST' });
+    assert.equal(await second.text(), direct);
+    await page.goto(base + '#/standby');
+    const card = page.locator('#standby-' + direct);
+    await card.getByRole('button', { name: 'Enroll from tags' }).click();
+    await dialog.getByText('EC2 reboots ' + direct + ' once').waitFor();
+    const refusal = direct + ' is enrolled, but EC2 did not confirm the reboot';
+    await page.route(base + 'api/standby/enroll', async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.fulfill({ status: 502, json: { error: refusal } });
+    }, { times: 1 });
+    await dialog.getByRole('button', { name: 'Enroll from tags' }).click();
+    await dialog.getByRole('heading', { name: 'Check ' + direct }).waitFor();
+    await dialog.getByText(refusal).waitFor();
+    await card.getByText('Assigned · Preparing').waitFor();
+    assert.equal(await card.getByRole('button').count(), 0);
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await until(direct + ' can install', async () =>
+      (await (await fetch(base + 'api/instances/' + direct)).json()).INSTALL_CHOICES[0].refusal === '');
+    assert.match(await file(direct, 'status'), /hold is in S3/);
+    assert.match(await file(direct, 'hold'), /^standby /);
+    await page.goto(base + '#/machines/' + direct);
+    await detail.getByRole('button', { name: 'Install', exact: true }).click();
+    assert.equal(await dialog.locator('input[name=disk][value="1"]').isDisabled(), false);
+    await button('Cancel').click();
     assert.deepEqual(errors, []);
   } catch (e) {
     await page.screenshot({ path: '/shots/standby-failure.png', fullPage: true }).catch(() => {});

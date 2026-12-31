@@ -57,7 +57,7 @@ func init() {
 		{"role set", "ROLE --definition NAME", "", "named-definition", roleSet, nil},
 		{"role delete", "ROLE [--yes]", "", "yes", roleDelete, nil},
 		{"standby list", "[--json]", "Show membership and readiness for every known instance.", "json", standbyList, nil},
-		{"standby enroll", "ID [--yes]", "Use the EC2 pool or role ID tag. --yes confirms a new, clean, trusted launch.", "yes", standbyEnroll, nil},
+		{"standby enroll", "ID [--yes]", "Use the EC2 pool or role ID tag. --yes confirms a new, clean, trusted launch.\nReboots it once through EC2 when the memory OS reported before the standby hold.", "yes", standbyEnroll, nil},
 		{"standby reserve", "ID POOL [--yes]", "POOL is unassigned, optionally followed by /team, /team/application or /team/application/role.", "yes", standbyReserve, nil},
 		{"standby assign", "ROLE [--id ID] [--yes]", "Without --id the Go utility selects a matching standby instance.", "id yes", standbyAssign, nil},
 		{"script list", "[--json]", "", "json", scriptList, nil},

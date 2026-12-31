@@ -156,6 +156,29 @@ func TestStandbyAPIConfirmation(t *testing.T) {
 		i.Tags[poolTag] = "unassigned/test"
 		stale(u, enroll, approval)
 	})
+	t.Run("enrollment reboots once", func(t *testing.T) {
+		u := newUI(t)
+		u.Instances["i-2"] = fakeaws.New("")
+		u.Instances["i-2"].Tags[poolTag] = "unassigned"
+		u.aged("instances/i-2/status", statusBody(stays, "disk0", "", ""), time.Minute)
+		approval := preview(u, enroll, `{"id":"i-2"}`)
+		u.Instances["i-2"].Tags[poolTag] = "unassigned/test"
+		stale(u, enroll, approval)
+		approval = preview(u, enroll, `{"id":"i-2"}`)
+		u.rebooted("preview")
+		u.Fail = func(call string) (int, string) {
+			if call == "ec2:RebootInstances i-2" {
+				return http.StatusForbidden, "UnauthorizedOperation"
+			}
+			return 0, ""
+		}
+		u.want(u.call("POST", enroll, approval), http.StatusBadGateway, "is enrolled as unassigned/test", "did not confirm the reboot")
+		u.has("instances/i-2/unassigned/test", true)
+		u.Fail = nil
+		u.Calls()
+		u.want(u.call("POST", enroll, approval), http.StatusOK, "already enrolled")
+		u.rebooted("a second approval")
+	})
 	t.Run("automatic selection changed", func(t *testing.T) {
 		u := newUI(t)
 		standbyFixture(u.world, "i-2", "unassigned")

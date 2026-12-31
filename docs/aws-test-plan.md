@@ -101,11 +101,10 @@ If the memory OS later gets AccessDenied for a missing `used/<id>` or settings o
 
 ## Enroll once and prove readiness
 
-Return to the verified operator identity. Enroll only the trusted new launch. Leave the standby hold intact. After enrollment succeeds and IAM changes propagate, reboot through EC2 so the memory OS reads the hold and reports again.
+Return to the verified operator identity. Enroll only the trusted new launch. Leave the standby hold intact. Wait until the IAM changes have propagated before you enroll. If the memory OS already reported, enrollment reboots the machine once through EC2, so that it reads the hold and reports again.
 
 ```bash
 "$eib" standby enroll "$id" --yes
-aws ec2 reboot-instances --instance-ids "$id"
 ```
 
 Repeat the reads until ready. Check S3 timestamps in the same listing.
