@@ -401,28 +401,31 @@ async function waitForServer() {
     const writes = [];
     const record = req => { if (req.method() !== 'GET') writes.push(req.url()); };
     page.on('request', record);
-    // The page says that something failed and which command has the log. It shows no log, script or file of S3 itself.
+    // The page says that the machine needs attention. It shows no reason, command, log, script or file of S3.
     await snapshot({ STATUS_LOG: ['disk 0 mounted', failure], DISK1_STAGE0_SCRIPTS: '10-prepare.sh' });
     await open('#/machines', 'Machines');
     await page.locator('#rows tr', { hasText: 'api-01' }).locator('[data-l=Status]').click();
-    await attention.getByText('The last request to boot disk 1 failed.', { exact: false }).waitFor();
-    await attention.getByText('ec2-install-boot instance show ' + API1, { exact: true }).waitFor();
+    const plain = async what => {
+      await attention.waitFor();
+      same((await attention.innerText()).trim(), 'Needs attention', what);
+    };
+    await plain('a failed boot');
     same((await running.innerText()).replace(/\s+/g, ' ').trim(), 'Running Memory OS Disk 0', 'the memory OS runs without a hold');
     same((await page.locator('#s-next').innerText()).replace(/\s+/g, ' ').trim(), 'Next boot Disk 1 · Blue', 'the disk that S3 requests');
     const text = await page.locator('#machine').evaluate(el => el.textContent);
-    for (const raw of [failure, '10-prepare.sh', 'instances/', 'Stage 0', 'Stage 1', 'Stage 2']) same(text.includes(raw), false, 'the page leaves out ' + raw);
+    for (const raw of [failure, 'instance show', '10-prepare.sh', 'instances/', 'Stage 0', 'Stage 1', 'Stage 2']) same(text.includes(raw), false, 'the page leaves out ' + raw);
     await shot('machine-failure');
-    // A machine that the list marks says why on its page, also when Go gives no error and no progress.
+    // A machine that the list marks is marked on its page too, also when Go gives no error and no progress.
     await reopen({ PROGRESS: '', PROGRESS_GOAL: '', PROGRESS_REASON: '' });
-    await attention.getByText('The memory OS stayed, and no hold asks for it.').waitFor();
+    await plain('the memory OS stayed without a hold');
     // Right after a boot from the memory OS the last report still says that it stayed. That is no failure.
     await reopen({ STATUS: 'stays', CURRENT_BOOT: 'disk0', REQUESTED_BOOT: 'disk1', HOLD: false, ACTIVE: 'unknown',
       PROGRESS: 'pending', PROGRESS_GOAL: 'disk1', PROGRESS_REASON: 'the request is in S3, and the machine has not reported since' });
     await page.locator('#s-progress').waitFor();
     same(await attention.count(), 0, 'a boot in progress needs no attention');
     await reopen({ ERRORS: ['Missing image pair'], WARNINGS: ['Check kernel options'], ACTION_LIMIT: 'Missing image pair' });
-    await attention.getByText('Check kernel options').waitFor();
-    same(await page.locator('#machine').getByText('Missing image pair').count(), 1, 'an error is shown once');
+    await plain('an error and a warning');
+    same(await page.locator('#machine').getByText(/Missing image pair|Check kernel options/).count(), 0, 'the machine page shows no raw error');
     await reopen({ STATUS: '', STATUS_SINCE: '', CURRENT_BOOT: 'unknown', SYNC: '', DISK1: 'unknown', PROGRESS: '',
       ACTIVE: 'unknown', ACTIVE_UNKNOWN: 'the machine has not reported a boot' });
     await running.getByText('The machine has not reported a boot.').waitFor();
@@ -534,7 +537,7 @@ async function waitForServer() {
     const web01 = page.locator('#rows tr', { hasText: 'web-01' });
     same(await web01.locator('[data-l="Machine"]').innerText(), 'web-01', 'the name stands alone, without a role or a path');
     same(await web01.locator('[data-l="Instance ID"]').innerText(), WEB1, 'the full ID has its own column');
-    same(/^Online\s+Ping \d+[sm] ago$/.test(await web01.locator('[data-l="Status"]').innerText()), true, 'online with the age of the ping');
+    same(/^Online\s+SSM \d+[sm] ago$/.test(await web01.locator('[data-l="Status"]').innerText()), true, 'online with the age of the SSM evidence');
     const names = async () => (await page.locator('#rows .name').allInnerTexts()).join();
     same(await names(), 'api-01,api-02,db-01,web-01,web-02,web-03,web-04', 'name order, whatever the state');
     const problem = page.locator('#rows tr', { hasText: 'api-01' });
@@ -703,13 +706,45 @@ async function waitForServer() {
     await page.setViewportSize({ width: 1400, height: 900 });
     console.log('ok: S3 map, paths, filters and navigation');
 
-    // Check: one finding
-    await open('#/check', 'Bucket check');
-    await page.locator('.finds li').first().waitFor();
-    same(await page.locator('.finds li').count(), 1, 'findings');
+    // Check reads the whole bucket. Its page is there at once, and nothing of the page before stays while the answer is held.
+    const checkPath = '**/api/check';
+    const finds = page.locator('.finds li');
+    const nav = name => page.locator(`#nav [data-page=${name}]`);
+    const held = [];
+    const holdCheck = async button => {
+      const asked = page.waitForRequest(checkPath);
+      await button.click();
+      await asked;
+      await page.locator('#main [role=status]').getByText('Checking…', { exact: true }).waitFor({ timeout: 5000 });
+      same(await page.locator('#main').locator('button, input, a, .finds').count(), 0, 'nothing old can be used during a check');
+      same(await page.locator('#main h1').innerText(), 'Bucket check', 'the heading during a check');
+      same(await page.locator('#crumbs').innerText(), 'Check', 'the breadcrumb during a check');
+      same(await page.title(), 'Check - ec2-install-boot', 'the title during a check');
+    };
+    const answerCheck = async () => {
+      const answered = page.waitForResponse(checkPath);
+      await held.at(-1).continue();
+      await (await answered).finished();
+    };
+    await open('#/definitions/web', 'web');
+    await page.route(checkPath, route => { held.push(route); });
+    await holdCheck(nav('check'));
+    await nav('definitions').click();
+    await page.locator('.card').first().waitFor();
+    await answerCheck();
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+    same(await page.locator('#main h1').innerText(), 'Definitions', 'a late check does not replace a later page');
+    same(await page.title(), 'Definitions - ec2-install-boot', 'a late check does not change a later title');
+    await holdCheck(nav('check'));
+    await answerCheck();
+    await finds.first().waitFor();
+    same(await finds.count(), 1, 'findings');
     await shot('check');
-    await page.getByRole('button', { name: 'Check again' }).click();
-    await page.locator('.finds li').first().waitFor();
+    await holdCheck(page.getByRole('button', { name: 'Check again' }));
+    await answerCheck();
+    await finds.first().waitFor();
+    same(held.length, 3, 'one read for each check');
+    await page.unroute(checkPath);
     console.log('ok: check');
 
     // The pages that are only read
@@ -939,7 +974,7 @@ async function waitForServer() {
 
     // The machine that failed shows its report
     await open('#/machines/' + API1, 'api-01');
-    await page.locator('#s-attention', { hasText: 'failed' }).waitFor();
+    await page.locator('#s-attention.is-bad').waitFor();
     same((await instanceApi(API1)).STATUS_LOG.join('\n').includes('stage 1 could not boot stage 2'), true, 'the API has the reason');
     same(await page.locator('.actions .btn.bad').innerText(), 'Install', 'install warns on a failed machine');
     console.log('ok: a failed machine');
@@ -986,7 +1021,7 @@ async function waitForServer() {
     await open('#/machines/' + WEB2, 'web-02');
     await routeWeb1Get(body => Object.assign(body, restricted, { ERRORS: [], INSTALL_CHOICES: [{ disk: 1, refusal: missing }] }));
     await open('#/machines/' + WEB1, 'web-01');
-    await page.locator('#machine .note', { hasText: missing }).waitFor();
+    same(await page.locator('#machine').getByText(missing).count(), 0, 'only the dialog has the refusal');
     await page.locator('#machine-install').click();
     await dialog.getByText(missing).waitFor();
     same(await dialog.locator('input[name=disk]:enabled').count(), 0, 'no install without a verified role');

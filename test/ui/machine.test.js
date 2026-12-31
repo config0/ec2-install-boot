@@ -251,7 +251,7 @@ async function waitForServer() {
       assert.equal(await running.locator('.disk1').count(), mismatch ? 0 : 1);
       assert.equal(await current(), mismatch ? '' : 'disk-1 Running now', 'no arrow on a disk that does not match');
       assert.equal(await attention.count(), mismatch ? 1 : 0);
-      if (mismatch) await attention.getByText('The running OS is not the installation recorded for disk 1.').waitFor();
+      if (mismatch) await attention.getByText('Needs attention', { exact: true }).waitFor();
       if (os === 'Ubuntu 26.04') await shot('machine-mismatch');
     }
     let asked = 0;
@@ -280,7 +280,8 @@ async function waitForServer() {
     await press('Erase disk 2, install Rocky Linux 9 and reboot');
     await dialog.getByText(refused).waitFor();
     await press('Close');
-    await attention.getByText(refused).waitFor();
+    await attention.getByText('The last request was not confirmed. It may still run at the next boot.').waitFor();
+    assert.equal(await page.locator('#machine').getByText(refused).count(), 0, 'only the dialog has the raw error');
     await open(id, 'two-disks');
     await progress.getByText('has not reported since').waitFor();
     assert.match(await running.innerText(), /Unknown/);
@@ -288,12 +289,12 @@ async function waitForServer() {
     assert.equal(await button('Install').isDisabled(), true);
     // The page follows without a click. After a timeout another action is possible.
     now = { ...waiting, PROGRESS: 'timeout', PROGRESS_REASON: 'no report in 10 minutes. The install is still in S3 and may wipe its disk at the next boot' };
-    await page.locator('#s-attention.is-warn', { hasText: 'may wipe its disk' }).waitFor({ timeout: 8000 });
+    await page.locator('#s-attention.is-warn', { hasText: 'The pending install may still erase its disk at the next boot.' }).waitFor({ timeout: 8000 });
     await page.locator('#s-install-2', { hasText: 'Erase disk 2' }).waitFor();
     assert.equal(await button('Boot').isEnabled(), true);
     now = { ...waiting, PROGRESS: 'failed', PROGRESS_REASON: 'the memory OS stayed' };
     await open(id, 'two-disks');
-    await page.locator('#s-attention.is-bad', { hasText: 'The last request to boot disk 2 failed. The memory OS stayed.' }).waitFor();
+    await page.locator('#s-attention.is-bad', { hasText: 'The pending install may still erase its disk at the next boot.' }).waitFor();
     await shot('machine-failed');
     // Between two boot files S3 names no disk. The page says so, and a failure there leaves the actions on.
     now = { ...settled, ACTIVE: 'unknown', PROGRESS: 'pending', PROGRESS_GOAL: 'unknown', PROGRESS_REASON: 'the memory OS works, and S3 names no disk to boot' };
@@ -301,7 +302,8 @@ async function waitForServer() {
     await next.getByText('Unknown', { exact: true }).waitFor();
     assert.equal(await button('Boot').isDisabled(), true);
     now = { ...now, PROGRESS: 'failed', PROGRESS_REASON: 'the memory OS stayed' };
-    await page.locator('#s-attention.is-bad', { hasText: 'The last request failed' }).waitFor({ timeout: 8000 });
+    await page.locator('#s-attention.is-bad').waitFor({ timeout: 8000 });
+    assert.equal((await attention.innerText()).trim(), 'Needs attention', 'no erase warning without a pending install');
     assert.equal(await button('Boot').isEnabled(), true);
     // A machine without progress can still have a wipe in S3. Hold blocks it and is the next boot.
     const quiet = { ...settled, PROGRESS: '', PROGRESS_GOAL: '', ACTIVE: 'unknown', REQUESTED_BOOT: 'disk0', DISK2_INSTALL: true, NEXTBOOT: 'disk2' };

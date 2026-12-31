@@ -23,7 +23,7 @@ the others. No disk is selected. With two OS disks the operator can install only
 either one is possible. When nobody can tell which OS runs, no install is possible.
 
 After the confirmation both buttons are off until the request is complete, has failed or took too long. The operator can close the
-page and open it again. When EC2 refuses the reboot, the page says that the request is still in S3. When the machine or the
+page and open it again. When EC2 refuses the reboot, the dialog shows the error and the page says that the request may still run at the next boot. When the machine or the
 images changed since the preview, nothing is written and the operator starts again. The confirmation shows the current and
 the new OS as the Go utility reads them then, also when the page behind it is older. On a standby machine, Boot disk 0 warns
 that the machine can no longer be assigned.
@@ -35,7 +35,7 @@ mismatch it does not name the recorded OS as the running one. The services need 
 
 The list has the name and the full instance ID in two columns, in name order. A machine is Online only when EC2 runs it and the
 Go utility calls its SSM agent Online. A stopped, stale, unregistered or unknown machine is never Online. A machine with a problem
-also shows Needs attention. Hold, installs and work in progress are in plain words. The S3 map has the files.
+also shows Needs attention. The age below the status is the time since SSM last heard from the machine. Hold, installs and work in progress are in plain words. The S3 map has the files.
 
 ## Inspect one machine
 
@@ -45,8 +45,13 @@ is there only when it differs or a request is not complete. Neither a boot attem
 The operator opens Details. An arrow marks the disk that runs. Disk 0 is purple, disk 1 blue and disk 2 green, whichever runs. Each disk
 shows its installed OS, the short image name with its whole tag, the installation ID and a link to the configured definition.
 
-During an install the operator sees the disk that boots after it, each pending wipe with its age and a short progress line. A failure says what
-failed and which command prints the boot log. Automatic reads keep Details open, the focus and the scroll. After a failed read the page says that it is old and turns both buttons off until the next read works. A preview from before the failed read cannot be confirmed.
+During an install the operator sees the disk that boots after it, each pending wipe with its age and a short progress line. After a failure the page
+says only Needs attention, and warns when a pending install may still erase its disk. Automatic reads keep Details open, the focus and the scroll. After a failed read the page says that it is old and turns both buttons off until the next read works. A preview from before the failed read cannot be confirmed.
+
+## Check the bucket
+
+The operator presses Check, also from a page with a form. The Check page opens at once and says Checking… until the answer is there.
+Check again does the same. The operator can go to another page meanwhile, and the late answer does not replace that page.
 
 ## Standby acceptance story
 

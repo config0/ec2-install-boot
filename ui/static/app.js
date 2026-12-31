@@ -326,7 +326,7 @@ function stateOf(m) {
 const SSM_WORDS = { ConnectionLost: 'connection lost', Stale: 'stale', Unknown: 'unknown' };
 
 // What the list says about one machine. Go has judged the age of the ping, so only its word Online counts here.
-// The list says only that a machine needs attention. The map and the machine page say why.
+// The list says only that a machine needs attention. The S3 map says why.
 function fleetFacts(m) {
   const state = stateOf(m);
   const running = m.EC2_STATE === 'running';
@@ -346,7 +346,7 @@ function fleetFacts(m) {
 
 const fleetStatus = f => [
   h('span', { class: 'pill ' + f.tone }, icon(f.glyph), f.label),
-  f.m.SSM_LAST_PING && h('span', { class: 'sub ping' }, 'Ping ', age(f.m.SSM_LAST_PING)),
+  f.m.SSM_LAST_PING && h('span', { class: 'sub ping' }, 'SSM ', age(f.m.SSM_LAST_PING)),
   f.attention && h('span', { class: 'pill needs' }, icon('warn'), 'Needs attention')];
 
 function pill(m) {
@@ -1081,27 +1081,19 @@ function machineSummary(m, v) {
     row('s-installation', 'Installation', installationFact(m, v)));
 }
 
-// One place says what is wrong. Every machine that the list marks has its reason here.
+// The page marks each machine that the list marks, and says no reason. The S3 map and the CLI have it. Only a request that
+// may still act on the machine gets a sentence here. The dialog has shown the answer of a failed action.
 function attentionNote(page, v) {
   const m = page.machine;
-  const failed = { failed: 'failed', timeout: 'took too long' }[m.PROGRESS];
-  const goal = m.PROGRESS_GOAL === 'disk0' ? ' to boot the memory OS' : OS[m.PROGRESS_GOAL] ? ' to boot disk ' + m.PROGRESS_GOAL.slice(-1) : '';
   // Until the first report after a request, the last one still says that the memory OS stayed.
-  const stayed = !m.PROGRESS && !errorsOf(m).length && stateOf(m).group === 'needs';
-  const line = text => h('p', { class: 'lines' }, text);
-  const bad = [
-    failed && line(`The last request${goal} ${failed}. ${sentence(m.PROGRESS_REASON)}`),
-    page.problem && sentences(page.problem),
-    v?.VERIFICATION === 'mismatch' && line(`The running OS is not the installation recorded for disk ${m.ACTIVE.slice(-1)}.`),
-    errorsOf(m).map(line),
-    stayed && line(m.STATUS === 'stays' ? 'The memory OS stayed, and no hold asks for it.' : 'The files in S3 do not form a valid request.'),
-  ].flat(Infinity).filter(Boolean);
-  const all = [...bad, ...warningsOf(m).map(line)];
-  if (!all.length) return null;
+  const stayed = !m.PROGRESS && stateOf(m).group === 'needs';
+  const bad = m.PROGRESS === 'failed' || page.problem || v?.VERIFICATION === 'mismatch' || errorsOf(m).length > 0 || stayed;
   // A timeout alone can still end well.
-  const kind = bad.length > (m.PROGRESS === 'timeout' ? 1 : 0) ? 'bad' : 'warn';
-  const box = note(kind, kind === 'bad' ? 'error' : 'warn', h('strong', {}, 'Needs attention'), all,
-    (failed || stayed) && h('p', { class: 'sub' }, 'Read the boot log with ', code('ec2-install-boot instance show ' + m.INSTANCE_ID)));
+  if (!bad && m.PROGRESS !== 'timeout' && !warningsOf(m).length) return null;
+  const erase = m.PROGRESS !== 'pending' && !m.HOLD && !isGone(m) && installsOf(m).length > 0;
+  const box = note(bad ? 'bad' : 'warn', bad ? 'error' : 'warn', h('strong', {}, 'Needs attention'),
+    page.problem && h('p', {}, 'The last request was not confirmed. It may still run at the next boot.'),
+    erase && h('p', {}, 'The pending install may still erase its disk at the next boot.'));
   box.id = 's-attention';
   return box;
 }
@@ -1140,12 +1132,13 @@ function paintMachine(page, m) {
   const v = verificationOf(page);
   const button = (action, text, cls = '') => actionButton({ id: 'machine-' + action, class: 'btn ' + cls, disabled: m.PROGRESS === 'pending',
     onclick: () => startAction(page, action) }, text);
-  const limit = m.ACTION_LIMIT && !errorsOf(m).includes(m.ACTION_LIMIT) && actionLimit(m);
+  // The dialogs say why an action is refused.
+  const preparing = m.ACTION_LIMIT && !errorsOf(m).includes(m.ACTION_LIMIT) && actionLimit(m) === preparation;
   page.node.replaceChildren(...[
     h('div', { class: 'title' }, h('h1', { tabindex: -1 }, label(m)), m.NAME && code(m.INSTANCE_ID)),
     machineSummary(m, v),
     attentionNote(page, v),
-    limit && note('info', 'info', limit === preparation ? 'Preparing for the first boot. Choose Install.' : limit),
+    preparing && note('info', 'info', 'Preparing for the first boot. Choose Install.'),
     !isGone(m) && h('div', { class: 'btns actions' }, button('install', 'Install', 'bad'), button('boot', 'Boot')),
     h('details', { class: 'fold', id: 's-details', open }, h('summary', { id: 's-details-title' }, 'Details'), diskRows(m, v)),
   ].filter(Boolean));
@@ -1531,6 +1524,10 @@ async function newScriptPage() {
 
 /* ---------- Check ---------- */
 async function checkPage() {
+  // The check reads the whole bucket. This runs before the first await, so the page before it is gone at once.
+  document.title = 'Check - ec2-install-boot';
+  setCrumbs([['Check']]);
+  $('#main').replaceChildren(h('div', { class: 'head' }, h('div', {}, h('h1', { tabindex: -1 }, 'Bucket check'), h('p', { role: 'status' }, 'Checking…'))));
   const r = await api('GET', 'check');
   setCount('check', r.FINDINGS.length);
   const errors = r.FINDINGS.filter(f => f.LEVEL === 'ERROR').length;

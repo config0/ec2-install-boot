@@ -807,10 +807,10 @@ The pictures show made-up machines of `task ui-demo`.
 
 The list shows the name, the instance ID, the status, the disks and what is pending. Machines are in the order of their names.
 
-* **Online** means that EC2 runs the machine and its SSM agent answered in the last 10 minutes. The age of the last ping is below it.
+* **Online** means that EC2 runs the machine and its SSM agent answered in the last 10 minutes. **SSM 4m ago** below it is the time since that answer.
   The memory OS answers SSM too, so Online says nothing about the installed OS or its services. Other machines show **Stopped**,
   **SSM stale**, **SSM not registered** or a similar status.
-* **Needs attention** marks a machine with a problem. Open the machine or the S3 map to read the reason.
+* **Needs attention** marks a machine with a problem. The S3 map and `ec2-install-boot instance show ID` have the reason.
 * **Disks** shows the last reported disk and the next one. **Pending** shows a hold, an install or a boot that waits, the preparation or work in progress.
 
 Choose **S3 map** to see which machines share a role or a standby pool. A role like `teams/demo/app/web/`
@@ -838,7 +838,8 @@ Installation   Verified
 * **Next boot** is there only when it differs from what runs, or while a request is not complete. During an install it is the disk that boots after it.
 * **Pending install** names the disk that will be erased and the new OS. It stays there as long as the request is in S3, also on a stopped machine.
 * **Installation** is [Verified, Mismatch or Unverified](#the-status). After a mismatch the page does not name the recorded OS as the running one.
-* **Needs attention** says what failed. `ec2-install-boot instance show ID` prints the boot log.
+* **Needs attention** marks a problem and gives no reason. It warns when a request that failed may still run, or a pending install may still erase its disk.
+  `ec2-install-boot instance show ID` prints the reasons and the boot log.
 
 **Details** starts closed. It shows disk 0 and each OS disk with the installed OS, the image and the installation ID. An arrow marks the
 disk that runs. Disk 0 is always purple, disk 1 blue and disk 2 green. Hover an image to see its full reference. **Configured definition**
@@ -897,6 +898,8 @@ request also stays in S3, and the page waits up to 10 minutes before it offers a
 
 When an installed OS runs, the page asks it once per boot which installation it is, as `instance verify` does.
 A verified installation says nothing about its services. They need their own check.
+
+**Check** reads the whole bucket. Its page says **Checking…** until the answer is there, and you can leave it meanwhile.
 
 **Everything else is in the CLI**: hold without a reboot, both disks at once, a reboot alone, settings of one disk, batches.
 Open `#/machines?def=NAME` to find the machines that reference a definition.

@@ -49,7 +49,8 @@ async function waitForServer() {
 
   try {
     await page.goto(base + '#/machines/' + id);
-    await page.locator('#machine .note', { hasText: 'missing membership under instances/' + id }).waitFor();
+    await page.locator('#machine-install').waitFor();
+    assert.equal(await page.locator('#machine').getByText('missing membership').count(), 0);
     await page.waitForLoadState('networkidle');
     await page.route(base + 'api/standby', async route => {
       const response = await route.fetch();

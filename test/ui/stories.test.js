@@ -304,6 +304,7 @@ async function waitForServer() {
     await page.locator('.note.is-ok').waitFor();
     has(await file('definitions/typo/definition.env'), `STAGE2_IMAGE=${ROCKY}:10-stage2`, 'story 9: the image repair');
     await open('#/check', 'Bucket check');
+    await page.getByRole('button', { name: 'Check again' }).waitFor();
     const checkFresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/api/check') && r.status() === 200);
     await page.getByRole('button', { name: 'Check again' }).click();
     await checkFresh;

@@ -107,10 +107,10 @@
 <div id="fresh" popover class="pop">
   <h2 style="font-size:14px;margin-bottom:8px">How fresh this is</h2>
   <dl>
-    <dt>Snapshot</dt><dd>The clock shows the last page read. Workflow watch checks progress separately.</dd>
+    <dt>Snapshot</dt><dd>The clock shows when this page was last read.</dd>
     <dt>EC2</dt><dd>Read with the machines. It says running during a reboot too.</dd>
-    <dt>SSM</dt><dd>The state comes from the last read. The age is the time since the last ping. The memory OS can ping too.</dd>
-    <dt>Report</dt><dd>The memory OS reports work or a wait. Stage 1 reports a boot attempt. Stage 2 sends no boot report.</dd>
+    <dt>SSM</dt><dd>The age is the time since SSM last heard from the machine. The memory OS answers SSM too.</dd>
+    <dt>Report</dt><dd>The memory OS reports its work, and each start of an installed OS is reported. The installed OS itself sends no report.</dd>
   </dl>
 </div>
 <dialog id="dlg" aria-labelledby="dlg-t"></dialog>
