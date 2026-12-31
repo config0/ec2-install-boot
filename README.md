@@ -388,6 +388,8 @@ the same timestamp. Repeating a completed enrollment, `standby reserve` and `sta
 If there is no report, the utility lets the first boot finish. If the memory OS could not write its first
 report because S3 access was denied, restore access first. If the report is still missing or EC2 did not
 confirm the requested reboot, leave the standby hold unchanged and run `aws ec2 reboot-instances --instance-ids ID`.
+Use the same recovery if the first report arrived after verification with the same timestamp as the hold
+and the machine is still waiting for a newer report.
 
 For a pool, check `standby list` for `READY`. After a direct role enrollment, wait until the machine page allows **Install**.
 For pool readiness, the instance must be running and the underlying request

@@ -16,10 +16,9 @@ type standbyMachine struct {
 	id  string
 	ec2 instance
 	membership
-	hold, markerETag                        string
-	claimRead                               bool
+	hold, holdETag, markerETag              string
+	claimRead, reported                     bool
 	preparing, unregistered, awaitingStatus bool
-	reported, reportedBeforeHold            bool // from the times of one S3 listing, also for an assigned machine
 }
 
 func (s standbyMachine) ready() bool {
@@ -83,9 +82,6 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 		return s, err
 	}
 	names := namesFromListing(id, entries)
-	held, _ := entryForKey(entries, instanceFile(id, "hold"))
-	status, reported := entryForKey(entries, instanceFile(id, "status"))
-	s.reported, s.reportedBeforeHold = reported, reported && !status.modified.After(held.modified)
 	used, err := a.bucket.read(ctx, "used/"+id)
 	if err != nil {
 		return s, err
@@ -130,7 +126,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 	if err != nil {
 		return s, err
 	}
-	s.hold = string(hold.data)
+	s.hold, s.holdETag = string(hold.data), hold.etag
 	if s.Role != "" {
 		if slices.Contains(names, "prepare") {
 			key := instanceFile(id, "prepare")
@@ -154,6 +150,7 @@ func (a *account) inspectStandby(ctx context.Context, id string, roles roleCatal
 	if err != nil {
 		return s, err
 	}
+	s.reported = report.found
 	s.Problem = cleanStandby(id, names, report)
 	if s.Problem == "" && !s.unregistered && !standbyReportAfterHold(id, entries, hold, report) {
 		s.awaitingStatus = true
@@ -454,8 +451,21 @@ func (c *call) changeStandby(ctx context.Context, id, pool, role string) error {
 			return fmt.Errorf("%s: could not verify transition to %s. Inspect membership and hold before retrying: %w", id, target, err)
 		}
 		c.say("%s: %s%s. Hold retained", id, target, detail)
-		if !enroll || !result.reportedBeforeHold {
-			return nil // a first report that is still to come sees the hold
+		if !enroll {
+			return nil
+		}
+		// A first report can arrive while we verify the membership. Compare both times in one final listing.
+		files, err := c.listObjects(ctx, instanceFile(id, ""), true)
+		if err != nil {
+			return fmt.Errorf("%s is enrolled, but could not check the first report before reboot: %w", id, err)
+		}
+		held, ok := entryForKey(files, instanceFile(id, "hold"))
+		if !ok || held.etag != result.holdETag {
+			return fmt.Errorf("%s is enrolled, but the hold changed. No reboot requested", id)
+		}
+		status, found := entryForKey(files, instanceFile(id, "status"))
+		if !found || status.modified.After(held.modified) {
+			return nil
 		}
 		if err := c.account.reboot(ctx, false, id); err != nil {
 			return fmt.Errorf("%s is enrolled as %s under the standby hold, but EC2 did not confirm the reboot. Enrolling it again does not reboot it. Run aws ec2 reboot-instances --instance-ids %s\n%w",

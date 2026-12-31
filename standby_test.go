@@ -130,7 +130,8 @@ func TestStandbyEnrollmentReboot(t *testing.T) {
 		{name: "no report"},
 		{name: "report before hold", at: "s3:PutObject " + hold, reboots: 1,
 			do: func(w *world) { w.aged(status, report, time.Second) }},
-		{name: "report at the time of hold", at: "s3:PutObject instances/i-1/unassigned", reboots: 1,
+		// The first report lands after the membership listing, while Go verifies the new marker.
+		{name: "report during verification at the time of hold", at: "s3:GetObject instances/i-1/unassigned", reboots: 1,
 			do: func(w *world) {
 				w.write(status, report)
 				at, err := os.Stat(filepath.Join(w.Dir, hold))
