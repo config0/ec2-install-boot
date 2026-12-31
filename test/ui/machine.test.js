@@ -122,7 +122,7 @@ async function waitForServer() {
     await dialog.getByText('Erase disk 1 on two-disks?').waitFor();
     const text = await dialog.innerText();
     for (const part of [id, 'Nothing installed → Rocky Linux 9', 'All data on disk 1 will be permanently erased.',
-      'After installation the machine will boot disk 1.', 'You cannot cancel after confirmation.', ROCKY9 + '-stage2']) {
+      'After installation the machine will boot disk 1.', 'You cannot cancel after confirmation.', 'Definition web', 'ec2-boot-image-rocky:9-stage2']) {
       assert.ok(text.includes(part), `the confirmation has no ${part}: ${text}`);
     }
     await shot('machine-confirm');
@@ -345,6 +345,7 @@ async function waitForServer() {
     await pick('Install', 1, 'api');
     await dialog.getByText('Disk 1 is the running OS.', { exact: true }).waitFor();
     await dialog.getByText('Rocky Linux 9 → Ubuntu 26.04').waitFor();
+    assert.deepEqual(await dialog.locator('code[title]').allTextContents(), ['ec2-boot-image-rocky:9-stage2', 'ec2-boot-image-ubuntu:26.04-stage2']);
     await press('Cancel');
     assert.deepEqual(await calls(), []);
 

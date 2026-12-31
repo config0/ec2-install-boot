@@ -34,6 +34,7 @@ const faint = text => h('span', { class: 'faint' }, text);
 const code = text => h('code', {}, text);
 // The final name with its whole tag. Only the registry and the parent path go, and the full reference stays in a title.
 const shortImage = image => (image || '').split('/').pop();
+const releaseName = image => shortImage(image.replace(/(:[^:@/]+)@[^@]+$/, '$1'));
 
 // Only the repository name and its tag can identify the OS. Ignore registry ports and digests.
 function imageOS(image) {
@@ -434,20 +435,24 @@ async function askTarget(m, action, definitions) {
 
 // What the operator agrees to. Every fact comes from the preview of Go, never from the page behind the dialog, because the
 // machine or the definition can have changed since the page read them. The confirmation holds only for these facts.
-function askConfirm(answer) {
+function askConfirm(answer, definition) {
   const p = answer.preview;
   const n = p.disk;
   const m = { INSTANCE_ID: p.instance_id, NAME: p.name };
   const change = to => h('p', { class: 'change' }, diskLabel(n), ' ', imageOnDisk(p.installed, n), to && [' → ', h('strong', {}, to)]);
   if (p.replacement) {
     const os = osText(p.replacement);
+    const release = image => h('code', { title: image }, releaseName(image));
     return ask({ title: `Erase disk ${n} on ${label(m)}?`, danger: true, ok: `Erase disk ${n}, install ${os} and reboot`,
       parts: [machineIdentity(m), change(os),
+        h('p', {}, 'Definition ', h('strong', {}, definition)),
+        h('p', { class: 'lines' }, knownImage(p.installed) && [release(p.installed), ' → '], release(p.replacement)),
         note('bad', 'warn', p.active && h('p', {}, h('strong', {}, `Disk ${n} is the running OS.`)),
           h('p', {}, `All data on disk ${n} will be permanently erased.`),
           h('p', {}, `After installation the machine will boot disk ${n}.`),
           h('p', {}, 'You cannot cancel after confirmation.')),
-        sentences(answer)] });
+        h('pre', { class: 'lines' }, answer.message),
+        answer.output && h('details', {}, h('summary', {}, 'Details'), h('pre', { class: 'lines soft' }, answer.output))] });
   }
   return ask({ title: `Boot ${label(m)} from disk ${n}?`, ok: n ? `Reboot into disk ${n}` : 'Hold and reboot into the memory OS',
     parts: [machineIdentity(m), change(), p.warning && note('bad', 'warn', h('span', { class: 'lines' }, sentence(p.warning))), sentences(answer)] });
@@ -481,7 +486,7 @@ function startAction(page, action) {
       await ask({ title, parts: actionFailure(preview) });
       return readMachine(page);
     }
-    if (!await askConfirm(preview) || !canSubmit()) return;
+    if (!await askConfirm(preview, target.definition) || !canSubmit()) return;
     try {
       toast((await api('POST', path, { ...target, yes: true, confirmation: preview.confirmation })).output);
       page.problem = null;
@@ -1116,7 +1121,7 @@ function diskRows(m, v) {
       h('div', { class: 'what' },
         h('div', { class: 'os' }, !n ? [icon('ram'), 'Memory OS'] : known ? osName(image) : diskOS(m, n)),
         // Go adds the digest that it looked up. The tag names the image, and the title has all of it.
-        known && h('span', { class: 'sub mono', title: image }, shortImage(image.replace(/(:[^:@/]+)@[^@]+$/, '$1'))),
+        known && h('span', { class: 'sub mono', title: image }, releaseName(image)),
         known && h('span', { class: 'sub' }, id ? ['Installation ', code(id)] : 'No installation ID. Last reported by the memory OS.'),
         n === 2 && !disk2PhysicallyAttached(m) && h('span', { class: 'sub' }, 'Not attached'),
         m[`DISK${n}_INSTALL`] && h('span', { class: 'sub phase-install' }, 'Install requested', next && ' · ' + osText(next)),

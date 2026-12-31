@@ -26,7 +26,9 @@ your images, and an SSM connection alone proves nothing about your service.
    Give both images commit tags that never move.
 2. Choose hardware that matches the image architecture and has the devices and drivers you tested.
 3. Prove install, boot and the service in dev, then in staging, on hardware that represents production.
-4. Promote the same tested pair to production. Do not rebuild it on the way.
+4. Promote the same pair, settings and scripts to production. Keep the tested definition available.
+   Give each changed script a new name. The installer reads scripts at install time, so replacing a script
+   in place would change what the old definition installs.
 
 **In production, ask one question. Does it work?** If not, a person chooses one of two recoveries.
 
@@ -699,6 +701,8 @@ down, fix that first. A reinstall does not help there. Otherwise choose Level 2 
 **Level 2. Wipe one OS disk and install a tested pair**
 
 1. Choose a disk that holds only a disposable OS. Confirm that nothing you need is on it.
+   If the broken OS is running and you have two OS disks, the UI offers only the other disk for installation.
+   To keep the other disk intact, choose **Boot** first. Start the working OS or disk 0, then install on the broken disk.
 2. Only if the OS volume is faulty, swap it. Run `workflow repair` to reach the memory OS under hold, detach the faulty
    volume and attach a blank one under [the same device name](#os-disks-and-labels).
 3. Name the disk and a definition with a pair that already works in production or passed staging. S3 does not record
@@ -717,10 +721,10 @@ If the machine still does not work, go to Level 0. Do not keep reinstalling.
 
 **Level 0. Replace the EC2 instance**
 
-1. Confirm that shared data is on its own volume and that the volume survives termination of the old instance.
+1. If you use shared data, confirm that its volume survives termination of the old instance.
 2. Launch a new x86_64 Nitro instance from a known good, compatible AMI, in the Availability Zone of the data volume.
    [Enroll and assign it](#deploy-and-roll-back). It has a new instance ID. Leave the old ID in `used/`.
-3. Stop the old instance, then move the data volume to the new one.
+3. Stop the old instance, then move the data volume to the new one if you use one.
 4. Install the tested pair, run `instance verify` and check the service with its data.
 5. Move the traffic, then terminate the old instance.
 

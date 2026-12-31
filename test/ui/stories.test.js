@@ -131,7 +131,8 @@ async function waitForServer() {
     await dialog.getByText('Erase disk 1 on story-01?').waitFor();
     has(await dialog.innerText(), m1, 'story 3: the question has the id');
     has(await dialog.innerText(), 'All data on disk 1 will be permanently erased', 'story 3: the question says what is lost');
-    has(await dialog.innerText(), `${ROCKY}:${COMMIT}-10-stage2`, 'story 3: the question has the image');
+    same(await dialog.locator('code[title]').innerText(), `ec2-boot-image-rocky:${COMMIT}-10-stage2`, 'story 3: the entire release tag is visible');
+    has(await dialog.locator('code[title]').getAttribute('title'), `${ROCKY}:${COMMIT}-10-stage2`, 'story 3: full image reference');
     await press('Cancel');
     same(await calls(), [], 'story 3: cancel makes no call');
     same(
